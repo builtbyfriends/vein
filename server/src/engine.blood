@@ -21,6 +21,8 @@ pub struct ServerRuntime {
     pub quarantine_agent: str,
     pub central_runner_id: str,
     pub allow_unsigned_dev: bool,
+    pub doomed_updates_url: str = "",
+    pub doomed_publish_token: str = "",
 }
 
 /// Outcome of a central Tier-2 rolling batch verification + optional culprit bisection.
@@ -524,9 +526,19 @@ pub fn land_git_bundle_to_remote(
         fail EngineError.TestTampered { detail: "tree_sha mismatch between unpacked git bundle and submitted bundle" }
     }
     let actual_test_sha = eng_tree_test_suite_sha_at(stage_dir, "refs/remotes/candidate/head")?
-    if actual_test_sha != req.bundle.test_suite_sha {
+    let doomed_sha256_ok = req.bundle.test_suite_sha.starts_with("sha256:") && !req.receipts.is_empty()
+    if doomed_sha256_ok {
+        for i in 0..req.receipts.len() {
+            let r = req.receipts[i]
+            if r.provider != "doomed" || r.tree_sha != actual_tree || r.test_suite_sha != req.bundle.test_suite_sha {
+                doomed_sha256_ok = false
+            }
+        }
+    }
+    if !doomed_sha256_ok && actual_test_sha != req.bundle.test_suite_sha {
         fail EngineError.TestTampered { detail: "test_suite_sha mismatch between unpacked git bundle and submitted bundle" }
     }
+    let effective_test_sha = if doomed_sha256_ok { req.bundle.test_suite_sha.clone() } else { actual_test_sha }
 
     let base_sha = eng_git_optional(["merge-base", "HEAD", "refs/remotes/candidate/head"], stage_dir)?
     let diff_raw = if base_sha.is_empty() {
@@ -563,7 +575,7 @@ pub fn land_git_bundle_to_remote(
         commit_sha: req.bundle.commit_sha.clone(),
         parent_sha: req.bundle.parent_sha.clone(),
         tree_sha: actual_tree,
-        test_suite_sha: actual_test_sha,
+        test_suite_sha: effective_test_sha,
         irreversible: server_irr,
         entangled: false,
         fix_attempts: 0,
@@ -1393,6 +1405,9 @@ pub fn run_quarantine_recovery(
 
 /// Returns true if any domain has pending bundles waiting for Tier-2 or quarantined bundles ready for recovery.
 pub fn has_pending_train_work(rt: ServerRuntime) -> bool needs { sql.Db } fails { sql.Error } {
+    if !rt.doomed_updates_url.trim().is_empty() {
+        return true
+    }
     for i in 0..rt.config.domains.len() {
         let pending = list_pending_domain_bundles(rt.config.domains[i].name)?
         if !pending.is_empty() {
@@ -1433,6 +1448,12 @@ pub fn run_train_tick(
     let domain_results: Vec<vein_core.TrainTickDomainResult> = []
     let recovery_results: Vec<vein_core.TrainTickRecoveryResult> = []
 
+    // Step 0 (Reverse Bridge): Poll Doomed update server for any open live crash rollback incidents
+    // BEFORE advancing LKGR so crashing releases are immediately quarantined & auto-reverted!
+    let incidents_synced = sync_doomed_open_incidents(rt)?
+    let any_lkgr_advanced = false
+    let any_failed = false
+
     for i in 0..rt.config.domains.len() {
         let dom = rt.config.domains[i]
         let pending = try { list_pending_domain_bundles(dom.name)? } catch {
@@ -1454,6 +1475,11 @@ pub fn run_train_tick(
             })
         } else {
             let out = run_tier2_batch(rt.origin_bare, rt.scratch_dir, rt.config, dom.name, rt.central_runner_id)?
+            if out.passed {
+                any_lkgr_advanced = true
+            } else {
+                any_failed = true
+            }
             domain_results.push(vein_core.TrainTickDomainResult {
                 domain: out.domain.clone(),
                 ran: true,
@@ -1485,6 +1511,11 @@ pub fn run_train_tick(
                 })
                 if rec.final_state == vein_core.BundleState.ReQueued {
                     let post = run_tier2_batch(rt.origin_bare, rt.scratch_dir, rt.config, qb.domain, rt.central_runner_id)?
+                    if post.passed {
+                        any_lkgr_advanced = true
+                    } else {
+                        any_failed = true
+                    }
                     domain_results.push(vein_core.TrainTickDomainResult {
                         domain: post.domain.clone(),
                         ran: true,
@@ -1500,8 +1531,102 @@ pub fn run_train_tick(
         }
     }
 
+    // Step 3 (Forward Bridge): When central Tier-2 promoted LKGR cleanly with no failures or synced incidents,
+    // promote Doomed's canary -> lkgr channel automatically; if Doomed returns 409 (quarantined), re-sync incidents!
+    let doomed_promoted = false
+    if any_lkgr_advanced && !any_failed && incidents_synced == 0 && !rt.doomed_updates_url.trim().is_empty() {
+        doomed_promoted = promote_doomed_lkgr(rt)?
+        if !doomed_promoted {
+            incidents_synced += sync_doomed_open_incidents(rt)?
+        }
+    }
+
     vein_core.TrainTickResponse {
         domains: domain_results,
         recoveries: recovery_results,
+        incidents_synced,
+        doomed_promoted,
+    }
+}
+
+/// 8. Non-blocking live HTTP + single-flight out-of-process background Tier-2 worker.
+///    The HTTP reactor thread NEVER executes heavy Tier-2/Quarantine subprocesses synchronously;
+///    it signals a shareable background worker fork to spawn `worker_program worker_args`
+///    (e.g. `vein-server --worker-once ...`) with its own WAL SQLite connection.
+pub fn serve_live_on_listener(
+    listener: std.os.Fd,
+    db_path: str,
+    rt: ServerRuntime,
+    interval_ms: u64,
+    manual: bool,
+    worker_program: str,
+    worker_args: Vec<str>,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict, sql.Error } {
+    let worker_busy = std.sync.Atomic.new(false)
+    let worker_kick = std.sync.Atomic.new(false)
+    let w_prog = worker_program.clone()
+    let w_args = worker_args.clone()
+
+    scope {
+        let bg_worker = fork {
+            while !stop_flag.load(.Acquire) {
+                let (was_kicked, _) = worker_kick.compare_exchange(true, false, .AcqRel, .Acquire)
+                if was_kicked {
+                    if !w_prog.is_empty() {
+                        let res = try { eng_run(w_prog.clone(), w_args.clone(), "")? } catch {
+                            _ => ProcOut { exit_code: 1, elapsed_ms: 0, stdout: "", stderr: "[vein-worker] spawn failed" }
+                        }
+                        if !res.stderr.trim().is_empty() {
+                            std.sys.Stdio.eprintln(res.stderr.trim())
+                        }
+                    }
+                    worker_busy.store(false, .Release)
+                } else {
+                    std.sys.Clock.sleep(std.time.millis(40))
+                }
+            }
+        }
+
+        let srv_res: Result<(), str> = try {
+            provide { sql.sqlite.Open(db_path, .{ readers: 2u64, busy_ms: 5000u64 }), VeinEngineLive(rt.clone()), VeinApi.App } {
+                init_schema()?
+                let last_tick_ms: u64 = 0
+                let have_base: bool = false
+                let opts = http.ServeOptions {
+                    config: http.Config { max_body: 16777216 },
+                    tick_ms: .Some(150u64),
+                }
+                http.serve_on(listener, opts, { now_ms =>
+                    if stop_flag.load(.Acquire) {
+                        return .Stop
+                    }
+                    if !manual && !worker_program.is_empty() && !worker_busy.load(.Acquire) {
+                        if !have_base {
+                            last_tick_ms = now_ms
+                            have_base = true
+                        }
+                        let elapsed = if now_ms >= last_tick_ms { now_ms - last_tick_ms } else { 0u64 }
+                        let due_time = elapsed >= interval_ms
+                        let due_batch = try { should_flush_train_batch(rt)? } catch { _ => false }
+                        if due_time || due_batch {
+                            let work = try { has_pending_train_work(rt)? } catch { _ => false }
+                            if work {
+                                worker_busy.store(true, .Release)
+                                worker_kick.store(true, .Release)
+                            }
+                            last_tick_ms = now_ms
+                        }
+                    }
+                    .Continue
+                })?
+            }
+            .Ok(())
+        } catch {
+            _ => .Err("serve_live_on_listener stopped with error"),
+        }
+        stop_flag.store(true, .Release)
+        let _ = std.tasks.Task.join_ok(move bg_worker)
+        let _ = srv_res
     }
 }

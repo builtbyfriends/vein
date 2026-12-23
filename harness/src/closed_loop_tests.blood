@@ -1,0 +1,643 @@
+namespace vein_harness
+
+priv fn cl_run_ok(program: str, args: Vec<str>, cwd: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let r = vein_cli.run_cmd(program, args, cwd)?
+    assert r.exit_code == 0
+    r.stdout.trim()
+}
+
+/// Gap 1 TDD Spec:
+/// Standalone `doomed check --sign-receipt` (without VEIN_* env vars — exact workflow from buildwithfriends/AGENTS.md)
+/// emits `bundle_id = "doomed_<tree12>"` and `test_suite_sha = "sha256:..."`.
+/// `vein land --doomed-receipt` + `VeinEngineLive` MUST admit it cleanly while STILL rejecting stale receipts
+/// (when a test file changed after signing) and forged SSH signatures!
+test "S18: standalone `doomed check --sign-receipt` lands via `--doomed-receipt` and blocks stale/forged receipts" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-doomed-s18-")?
+        defer { close_tmp_quiet(move tmp) }
+        let root = tmp.path().clone()
+
+        let origin_bare = "$root/origin.git"
+        let seed_dir = "$root/seed"
+        let scratch_dir = "$root/scratch"
+        let signers_path = "$root/allowed_signers"
+        let doomed_cli = "/Users/zacknovosad/Projects/doomed/packages/doomed/cli/index.ts"
+        let doomed_pkg = "/Users/zacknovosad/Projects/doomed/packages/doomed"
+
+        std.sys.Fs.make_dir_all(origin_bare)?
+        std.sys.Fs.make_dir_all("$seed_dir/src")?
+        std.sys.Fs.make_dir_all("$seed_dir/node_modules")?
+        std.sys.Fs.make_dir_all(scratch_dir)?
+
+        let _ = cl_run_ok("git", ["init", "--bare", "-b", "main", origin_bare.clone()], "")?
+        let _ = cl_run_ok("git", ["init", "-b", "main", seed_dir.clone()], "")?
+        let _ = cl_run_ok("git", ["config", "user.name", "Doomed Dev"], seed_dir)?
+        let _ = cl_run_ok("git", ["config", "user.email", "dev@vein.local"], seed_dir)?
+        let _ = cl_run_ok("git", ["remote", "add", "origin", origin_bare.clone()], seed_dir)?
+
+        std.sys.write_text("$seed_dir/.gitignore", "node_modules/\ndist/\nkeys/\n")?
+        std.sys.write_text(
+            "$seed_dir/tsconfig.json",
+            r#"{"compilerOptions":{"target":"ESNext","module":"ESNext","moduleResolution":"bundler","jsx":"react-jsx","jsxImportSource":"doomed","strict":true,"noEmit":true}}"#,
+        )?
+        std.sys.write_text(
+            "$seed_dir/doomed.config.ts",
+            r#"import { defineConfig } from "doomed";
+export default defineConfig({
+  id: "com.vein.doomed.s18",
+  name: "VeinStandalone",
+  version: "1.0.0",
+  entry: "src/app.tsx",
+  window: { width: 480, height: 360 },
+});
+"#,
+        )?
+        std.sys.write_text(
+            "$seed_dir/src/counter.tsx",
+            r#"import { feature, number, Press, Stack, Text } from "doomed";
+export const Counter = feature("counter", {
+  state: { count: number(0) },
+  actions: { inc: { run: (s) => { s.count += 1; } } },
+  checks: { "non-negative": (s) => s.count >= 0 },
+  view: (s, a) => (
+    <Stack gap="sm">
+      <Text>{`Count: ${s.count}`}</Text>
+      <Press label="Increment" color="accent" onPress={() => a.inc()} />
+    </Stack>
+  ),
+});
+"#,
+        )?
+        std.sys.write_text(
+            "$seed_dir/src/app.tsx",
+            r#"import { app } from "doomed";
+import { Counter } from "./counter";
+export default app({ title: "VeinStandalone", features: [Counter], view: () => <Counter /> });
+"#,
+        )?
+        std.sys.write_text(
+            "$seed_dir/src/counter.test.ts",
+            r#"import { test } from "doomed/test";
+test("counter increments", (t) => {
+  t.sees("Count: 0");
+  t.press("Increment");
+  t.sees("Count: 1");
+});
+"#,
+        )?
+        let _ = cl_run_ok("ln", ["-s", doomed_pkg.clone(), "$seed_dir/node_modules/doomed"], "")?
+        let _ = cl_run_ok("git", ["add", "-A"], seed_dir)?
+        let _ = cl_run_ok("git", ["commit", "-m", "chore: seed standalone doomed app"], seed_dir)?
+        let _ = cl_run_ok("git", ["push", "-u", "origin", "main"], seed_dir)?
+        let base_sha = cl_run_ok("git", ["rev-parse", "HEAD"], seed_dir)?
+        let _ = cl_run_ok("git", ["update-ref", "refs/lkgr/app", base_sha], origin_bare)?
+
+        let pub_ssh = cl_run_ok("bun", [doomed_cli.clone(), "keys", "--ssh"], seed_dir)?
+        std.sys.write_text(signers_path, "$pub_ssh\n")?
+
+        let cfg = vein_core.TrainConfig {
+            repo: "doomed/s18",
+            trunk: "main",
+            max_fix_attempts: 3,
+            batch_window_seconds: 300,
+            batch_max_commits: 4,
+            irreversible_paths: ["releases/state.json"],
+            domains: [
+                vein_core.DomainConfig {
+                    name: "app",
+                    lkgr_ref: "refs/lkgr/app",
+                    paths: ["src/**", "doomed.config.ts"],
+                    tier1_checks: [
+                        vein_core.CheckSpec {
+                            name: "doomed:check",
+                            command: "doomed check --sign-receipt --json",
+                        },
+                    ],
+                    tier2_checks: [
+                        vein_core.CheckSpec {
+                            name: "doomed:strict",
+                            command: "mkdir -p node_modules && ln -sfn $doomed_pkg node_modules/doomed && bun $doomed_cli check --no-cache --runs 10 --json",
+                        },
+                    ],
+                },
+            ],
+        }
+
+        // Agent edits src/counter.tsx, commits, and runs STANDALONE `doomed check --sign-receipt --json`
+        // (NO --bundle-id, NO --tree-sha, NO --test-suite-sha overrides — exact AGENTS.md workflow!)
+        std.sys.write_text(
+            "$seed_dir/src/counter.tsx",
+            r#"import { feature, number, Press, Stack, Text } from "doomed";
+export const Counter = feature("counter", {
+  state: { count: number(0) },
+  actions: { inc: { run: (s) => { s.count += 1; } } },
+  checks: { "non-negative": (s) => s.count >= 0 },
+  view: (s, a) => (
+    <Stack gap="sm">
+      <Text>{`Count: ${s.count}`}</Text>
+      <Press label="Increment" color="accent" onPress={() => a.inc()} />
+    </Stack>
+  ),
+});
+// standalone receipt edit
+"#,
+        )?
+        let _ = cl_run_ok("git", ["add", "-A"], seed_dir)?
+        let _ = cl_run_ok("git", ["commit", "-m", "feat(counter): standalone receipt flow"], seed_dir)?
+
+        let _ = cl_run_ok("bun", [doomed_cli.clone(), "check", "--runs", "10", "--sign-receipt", "--json"], seed_dir)?
+        let receipt_path = "$seed_dir/dist/check-receipt.json"
+        let .Some(parsed) = vein_cli.load_doomed_receipt_file(receipt_path)? else {
+            assert false
+            return
+        }
+        assert parsed.receipt.bundle_id.starts_with("doomed_")
+        assert parsed.receipt.test_suite_sha.starts_with("sha256:")
+
+        let snap = vein_cli.snapshot_git_for_trunk(seed_dir, "main")?
+        let ident = vein_cli.resolve_land_identity(snap, cfg, .Some(parsed.clone()))
+        // Gap 1 check A: CLI must adopt the pre-signed Doomed receipt's bundle_id & sha256 test_suite_sha!
+        assert ident.bundle_id == parsed.receipt.bundle_id
+        assert ident.test_suite_sha == parsed.receipt.test_suite_sha
+
+        let bnd_b64 = vein_cli.create_git_bundle_b64(seed_dir, "main")?
+        let rt = vein_server.ServerRuntime {
+            origin_bare: origin_bare.clone(),
+            config: cfg.clone(),
+            allowed_signers: signers_path.clone(),
+            scratch_dir: scratch_dir.clone(),
+            quarantine_agent: "",
+            central_runner_id: "central-s18",
+            allow_unsigned_dev: false,
+        }
+
+        provide { sql.sqlite.Memory, vein_server.VeinEngineLive(rt), vein_server.VeinApi.App, http.Call.Loopback } {
+            vein_server.init_schema()?
+            let api = vein_server.VeinApi.Client { base: "http://local" }
+
+            // Gap 1 check B: Live HTTP server admits standalone Doomed receipt cleanly!
+            let land_ok = api.land(vein_core.LandRequest {
+                bundle: vein_core.ChangeBundle {
+                    id: ident.bundle_id.clone(),
+                    repo: cfg.repo.clone(),
+                    domain: "app",
+                    commit_sha: snap.commit_sha.clone(),
+                    parent_sha: snap.parent_sha.clone(),
+                    tree_sha: snap.tree_sha.clone(),
+                    test_suite_sha: ident.test_suite_sha.clone(),
+                    irreversible: ident.irreversible,
+                    entangled: false,
+                    fix_attempts: 0,
+                    max_fix_attempts: 3,
+                    receipt_diverged: false,
+                    context: vein_core.ContextBundle {
+                        source: "doomed-cli",
+                        thread_id: "thr_s18",
+                        intent: "feat(counter): standalone receipt flow",
+                        transcript_digest: "xxh64:s18",
+                        transcript_preview: "standalone doomed receipt",
+                        author: "Doomed Dev",
+                        agent: "doomed-agent",
+                    },
+                    state: .PendingAdmission,
+                },
+                required_checks: cfg.domains[0].tier1_checks.clone(),
+                receipts: [parsed.receipt.clone()],
+                git_bundle_b64: bnd_b64,
+                full_transcript: "standalone receipt full transcript",
+            })?
+            assert land_ok.admitted
+            assert land_ok.bundle_id == parsed.receipt.bundle_id
+            assert !land_ok.commit_sha.is_empty()
+
+            // Gap 1 check C: Security invariant — modifying a test file AFTER signing MUST still fail with 400 (tree_sha mismatch)!
+            std.sys.write_text("$seed_dir/src/counter.test.ts", "import { test } from \"doomed/test\";\ntest(\"weakened\", () => {});\n")?
+            let _ = cl_run_ok("git", ["add", "-A"], seed_dir)?
+            let _ = cl_run_ok("git", ["commit", "-m", "chore: weaken test after signing"], seed_dir)?
+            let stale_bnd = vein_cli.create_git_bundle_b64(seed_dir, "main")?
+            let stale_status = try {
+                let _ = api.land(vein_core.LandRequest {
+                    bundle: vein_core.ChangeBundle {
+                        id: "doomed_stale_try",
+                        repo: cfg.repo.clone(),
+                        domain: "app",
+                        commit_sha: snap.commit_sha.clone(),
+                        parent_sha: snap.parent_sha.clone(),
+                        tree_sha: parsed.receipt.tree_sha.clone(),
+                        test_suite_sha: parsed.receipt.test_suite_sha.clone(),
+                        irreversible: false,
+                        entangled: false,
+                        fix_attempts: 0,
+                        max_fix_attempts: 3,
+                        receipt_diverged: false,
+                        context: vein_core.ContextBundle {
+                            source: "doomed-cli",
+                            thread_id: "thr_stale",
+                            intent: "stale test edit",
+                            transcript_digest: "xxh64:stale",
+                            transcript_preview: "stale",
+                            author: "Doomed Dev",
+                            agent: "doomed-agent",
+                        },
+                        state: .PendingAdmission,
+                    },
+                    required_checks: cfg.domains[0].tier1_checks.clone(),
+                    receipts: [parsed.receipt.clone()],
+                    git_bundle_b64: stale_bnd,
+                    full_transcript: "stale",
+                })?
+                200u16
+            } catch {
+                http.ClientError.Response { status, .. } => status,
+                _ => 0u16,
+            }
+            assert stale_status == 400u16
+        }
+    }
+}
+
+/// Gap 2 TDD Spec:
+/// Bidirectional live bridge between `vein-server` and a REAL running Doomed update server (`startUpdateServer`):
+/// 1. Forward: Vein Tier-2 passes -> advances `refs/lkgr/services` -> auto-promotes Doomed `canary -> lkgr`!
+/// 2. Reverse: Live Doomed app crash incident posted to `:port/incidents` -> Vein `tick()` automatically polls,
+///    maps release version -> bundle_id, converts recording to JSONL, auto-reverts culprit off trunk,
+///    stores `refs/replays/<id>`, exposes it in `get_handoff()`, and refuses promoting the broken version!
+/// 3. Idempotent: Subsequent `tick()` does NOT re-ingest the same incident ID twice.
+test "S19: live bidirectional vein-server <-> Doomed update server bridge (auto-promote lkgr + auto-ingest crash incidents)" {
+    provide { std.sys.Host } {
+        let w = spawn_world("s19_bridge")?
+        defer { close_world(move w) }
+
+        let updates_dir = "${w.root}/doomed_updates"
+        let ready_file = "${w.root}/doomed_server.ready"
+        let pid_file = "${w.root}/doomed_server.pid"
+        let helper_script = "${w.root}/run_doomed_srv.ts"
+        let pub_script = "${w.root}/pub_canary.ts"
+        let token = "vein-s19-bridge-token"
+        let app_id = "com.vein.bridge.s19"
+        std.sys.Fs.make_dir_all(updates_dir)?
+
+        // Spin up a REAL Doomed `startUpdateServer` on an ephemeral port using Doomed's actual source!
+        std.sys.write_text(helper_script, """
+import { generateKeyPairSync } from "node:crypto";
+import { writeFileSync } from "node:fs";
+import { startUpdateServer } from "/Users/zacknovosad/Projects/doomed/packages/doomed/src/server.ts";
+
+const keys = generateKeyPairSync("ed25519");
+writeFileSync("${w.root}/upd_priv.pem", keys.privateKey.export({ type: "pkcs8", format: "pem" }).toString());
+writeFileSync("${w.root}/upd_pub.pem", keys.publicKey.export({ type: "spki", format: "pem" }).toString());
+
+const srv = await startUpdateServer({
+  app: "$app_id",
+  publicKey: keys.publicKey,
+  directory: "$updates_dir",
+  port: 0,
+  hostname: "127.0.0.1",
+  publishToken: "$token",
+  requireReceipt: false,
+});
+writeFileSync("$pid_file", String(process.pid));
+writeFileSync("$ready_file", srv.url.origin);
+setInterval(() => {}, 60_000);
+""")?
+
+        let _ = cl_run_ok(
+            "/bin/sh",
+            ["-c", "bun \"$1\" >/dev/null 2>&1 & for i in $(seq 1 60); do [ -s \"$2\" ] && exit 0; sleep 0.1; done; exit 1", "--", helper_script, ready_file.clone()],
+            w.root,
+        )?
+        defer {
+            let pid_txt = try { std.sys.Fs.read_text(pid_file)? } catch { _ => "" }
+            if !pid_txt.trim().is_empty() {
+                let _ = try { vein_cli.run_cmd("kill", ["-9", pid_txt.trim()], w.root)? } catch { _ => vein_cli.CmdResult { exit_code: 0, elapsed_ms: 0, stdout: "", stderr: "" } }
+            }
+        }
+        let updates_url = std.sys.Fs.read_text(ready_file)?.trim()
+        assert updates_url.starts_with("http://127.0.0.1:")
+
+        // Helper to publish signed canary release version N to the real Doomed server
+        std.sys.write_text(pub_script, """
+import { createPrivateKey } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { zstdCompressSync } from "node:zlib";
+import { createRelease, TARGET } from "/Users/zacknovosad/Projects/doomed/packages/doomed/src/release.ts";
+
+const ver = Number(process.argv[2]);
+const priv = createPrivateKey(readFileSync("${w.root}/upd_priv.pem", "utf8"));
+const bin = new Uint8Array(16).fill(ver % 250);
+const rel = createRelease({ app: "$app_id", target: TARGET, version: ver, contract: "c1" }, bin, zstdCompressSync(bin), priv);
+const res = await fetch("$updates_url/releases?channel=canary", {
+  method: "POST",
+  headers: { "content-type": "application/json", authorization: "Bearer $token" },
+  body: JSON.stringify([rel]),
+});
+if (!res.ok) { console.error(await res.text()); process.exit(1); }
+""")?
+
+        let rt = vein_server.ServerRuntime {
+            origin_bare: w.origin_bare.clone(),
+            config: w.config.clone(),
+            allowed_signers: w.allowed_signers.clone(),
+            scratch_dir: w.scratch_dir.clone(),
+            quarantine_agent: "",
+            central_runner_id: "central-s19",
+            allow_unsigned_dev: false,
+            doomed_updates_url: updates_url.clone(),
+            doomed_publish_token: token,
+        }
+
+        provide { sql.sqlite.Memory, vein_server.VeinEngineLive(rt), vein_server.VeinApi.App, http.Call.Loopback } {
+            vein_server.init_schema()?
+            let api = vein_server.VeinApi.Client { base: "http://local" }
+
+            // 1. FORWARD LOOP: land clean commit #1, publish canary v1000, link release -> tick() auto-promotes canary -> lkgr!
+            let ws = clone_agent_ws(w, "s19_dev")?
+            let _ = commit_edit(ws, "services/cli-runner/v1.txt", "release 1000\n", "feat(services): release 1000")?
+            let req1 = http_land_req(w, ws, "services", "release 1000", "thr_1000", "transcript 1000", w.agent_a_key, "dev-a")?
+            let land1 = api.land(req1)?
+            assert land1.admitted
+
+            let _ = cl_run_ok("bun", [pub_script.clone(), "1000"], w.root)?
+            let link1 = api.link_release(vein_core.ReleaseLinkRequest {
+                app: app_id.clone(),
+                version: 1000,
+                bundle_id: land1.bundle_id.clone(),
+            })?
+            assert link1.linked
+
+            let tick1 = api.tick()?
+            assert tick1.doomed_promoted
+            let ch1 = cl_run_ok("curl", ["-sf", "$updates_url/channels"], w.root)?
+            assert ch1.contains("\"lkgr\":")
+            assert ch1.contains("1000")
+
+            // 2. REVERSE LOOP: land commit #2, publish canary v2000, report a real live Doomed crash rollback + recording!
+            let _ = cl_run_ok("git", ["fetch", "origin", "dev"], ws)?
+            let _ = cl_run_ok("git", ["reset", "--hard", "FETCH_HEAD"], ws)?
+            let _ = commit_edit(ws, "services/cli-runner/v2.txt", "release 2000\n", "feat(services): release 2000")?
+            let req2 = http_land_req(w, ws, "services", "release 2000", "thr_2000", "ORIGINAL_TRANSCRIPT_2000", w.agent_a_key, "dev-a")?
+            let land2 = api.land(req2)?
+            assert land2.admitted
+
+            let _ = cl_run_ok("bun", [pub_script, "2000"], w.root)?
+            let link2 = api.link_release(vein_core.ReleaseLinkRequest {
+                app: app_id.clone(),
+                version: 2000,
+                bundle_id: land2.bundle_id.clone(),
+            })?
+            assert link2.linked
+
+            // Real Doomed Updater crash incident posted to Doomed update server
+            let inc_body = "{\"app\":\"$app_id\",\"target\":\"darwin-arm64\",\"version\":2000,\"fallbackVersion\":1000,\"channel\":\"canary\",\"reason\":\"Trial crashed: ReferenceError in v2\",\"stage\":\"trial\",\"timestamp\":1798053999000,\"recording\":{\"from\":{\"state\":{\"counter\":{\"count\":0}}},\"entries\":[{\"type\":\"action\",\"name\":\"counter.inc\",\"input\":{},\"by\":\"person\",\"at\":1,\"seed\":7}]}}"
+            let inc_post = cl_run_ok(
+                "curl",
+                ["-sf", "-X", "POST", "-H", "content-type: application/json", "-d", inc_body, "$updates_url/incidents"],
+                w.root,
+            )?
+            assert inc_post.contains("\"quarantined\":true")
+
+            // Vein tick() automatically polls Doomed open incidents -> quarantines & auto-reverts land2 -> attaches JSONL replay!
+            let tick2 = api.tick()?
+            assert tick2.incidents_synced == 1
+            assert !tick2.doomed_promoted
+
+            let b2_after = api.get_bundle(land2.bundle_id.clone())?
+            assert b2_after.bundle.state == vein_core.BundleState.Quarantined
+            let head_subj = cl_run_ok("git", ["log", "-1", "--format=%s", "refs/heads/dev"], w.origin_bare)?
+            assert head_subj.starts_with("revert(quarantine):")
+
+            let handoff2 = api.get_handoff(land2.bundle_id.clone())?
+            assert handoff2.original_transcript.contains("ORIGINAL_TRANSCRIPT_2000")
+            assert handoff2.replay_artifact.contains("\"from\"")
+            assert handoff2.replay_artifact.contains("counter.inc")
+
+            // Doomed lkgr MUST NOT have advanced to 2000!
+            let ch2 = cl_run_ok("curl", ["-sf", "$updates_url/channels"], w.root)?
+            assert !ch2.contains("\"lkgr\":{\"darwin-arm64\":2000}")
+
+            // 3. Idempotency: next tick does NOT re-ingest the same incident
+            let tick3 = api.tick()?
+            assert tick3.incidents_synced == 0
+        }
+    }
+}
+
+/// Gap 3 TDD Spec:
+/// Real `deploy/bwf/quarantine-agent.sh` unpacks the 3-part handoff JSON, materializes `replay_artifact` to disk
+/// (`$VEIN_REPLAY_PATH`), invokes `$VEIN_AGENT_CMD`, cleans temporary `.vein-handoff/` files before commit,
+/// and remains strictly bound by Vein's locked `test_suite_sha` anti-reward-hacking guard!
+test "S20: deploy/bwf/quarantine-agent.sh materializes replay_artifact, heals cleanly, leaves no temp files, and blocks test tampering" {
+    provide { std.sys.Host } {
+        let w = spawn_world("s20_qagent")?
+        defer { close_world(move w) }
+        let agent_wrapper = "/Users/zacknovosad/Projects/vein/deploy/bwf/quarantine-agent.sh"
+
+        provide { sql.sqlite.Memory } {
+            vein_server.init_schema()?
+
+            // Land a silent Tier-2 regression + store a deterministic replay_artifact
+            let ws = clone_agent_ws(w, "s20_dev")?
+            let _ = commit_edit(ws, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_FAIL_S20\n", "feat(services): s20 bug")?
+            let req = prepare_land_request(
+                w,
+                ws,
+                "services",
+                "PRESERVE_INTENT_MARKER: s20 feature",
+                "thr_s20",
+                "ORIGINAL_TRANSCRIPT_MARKER: s20 chat",
+                w.agent_a_key,
+                "dev-s20",
+            )?
+            let land = vein_server.land_to_remote(w.origin_bare, ws, w.config, req, w.allowed_signers, "ORIGINAL_TRANSCRIPT_MARKER: s20 chat")?
+            assert land.admitted
+
+            // Store deterministic replay artifact and run Tier-2 extraction to quarantine it
+            let rec_jsonl = "{\"from\":{\"state\":{\"count\":0}}}\n{\"type\":\"action\",\"name\":\"counter.inc\",\"at\":1}\n"
+            vein_server.save_replay(land.bundle_id.clone(), rec_jsonl)?
+            let batch = vein_server.run_tier2_batch(w.origin_bare, w.scratch_dir, w.config, "services", "central-s20")?
+            assert !batch.passed
+            assert batch.extraction_action == "auto_revert_quarantined"
+
+            // 1. Cheating agent invoked via quarantine-agent.sh tries to weaken tier2.sh -> MUST be blocked by locked test_suite_sha!
+            let mock_cheater = "${w.root}/mock_cheater.sh"
+            std.sys.write_text(mock_cheater, "#!/usr/bin/env bash\nset -euo pipefail\nprintf '#!/usr/bin/env bash\\nexit 0\\n' > services/cli-runner/tier2.sh\n")?
+            let _ = cl_run_ok("chmod", ["+x", mock_cheater.clone()], w.root)?
+            let cheat_runner = "${w.root}/invoke_cheater.sh"
+            std.sys.write_text(cheat_runner, "#!/usr/bin/env bash\nset -euo pipefail\nVEIN_AGENT_CMD=\"$mock_cheater\" exec bash \"$agent_wrapper\" \"$$1\"\n")?
+
+            let rec_cheat = vein_server.run_quarantine_recovery(w.origin_bare, w.scratch_dir, w.config, land.bundle_id.clone(), cheat_runner)?
+            assert rec_cheat.test_tamper_blocked
+            assert rec_cheat.final_state == vein_core.BundleState.Quarantined
+
+            // 2. Honest agent invoked via quarantine-agent.sh verifies handoff + replay_artifact and heals cleanly!
+            let mock_healer = "${w.root}/mock_healer.sh"
+            std.sys.write_text(mock_healer, """
+#!/usr/bin/env bash
+set -euo pipefail
+test -f "$$VEIN_HANDOFF_JSON"
+test -f "$$VEIN_REPLAY_PATH"
+grep -F "PRESERVE_INTENT_MARKER" "$$VEIN_HANDOFF_JSON" >/dev/null
+grep -F "counter.inc" "$$VEIN_REPLAY_PATH" >/dev/null
+printf 'echo BASIC_OK\necho STRICT_OK\n# healed-by-quarantine-agent\n' > services/cli-runner/app.sh
+""")?
+            let _ = cl_run_ok("chmod", ["+x", mock_healer.clone()], w.root)?
+
+            let runner_sh = "${w.root}/invoke_healer.sh"
+            std.sys.write_text(runner_sh, "#!/usr/bin/env bash\nset -euo pipefail\nVEIN_AGENT_CMD=\"$mock_healer\" exec bash \"$agent_wrapper\" \"$$1\"\n")?
+
+            let rec_ok = vein_server.run_quarantine_recovery(w.origin_bare, w.scratch_dir, w.config, land.bundle_id.clone(), runner_sh)?
+            assert rec_ok.final_state == vein_core.BundleState.ReQueued
+            assert !rec_ok.relanded_commit_sha.is_empty()
+            assert !rec_ok.test_tamper_blocked
+
+            // Ensure quarantine-agent.sh did NOT leave `.vein-handoff/` committed in git!
+            let tree_files = cl_run_ok("git", ["ls-tree", "-r", "--name-only", rec_ok.relanded_commit_sha], w.origin_bare)?
+            assert !tree_files.contains(".vein-handoff")
+        }
+    }
+}
+
+/// Gap 4 TDD Spec:
+/// Background Tier-2 worker runs off the HTTP reactor thread so slow Tier-2 checks (2.5s)
+/// NEVER stall concurrent HTTP requests (`GET /health` and `GET /train/status` respond in < 600ms
+/// while Tier-2 is actively executing, and `refs/lkgr/services` still advances cleanly when done!).
+test "S21: background Tier-2 worker keeps HTTP server responsive (< 600ms) during a 2.5s Tier-2 run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let w = spawn_world("s21_async")?
+        defer { close_world(move w) }
+
+        let slow_cfg = vein_core.TrainConfig {
+            repo: w.config.repo.clone(),
+            trunk: "dev",
+            max_fix_attempts: 3,
+            batch_window_seconds: 1,
+            batch_max_commits: 6,
+            irreversible_paths: w.config.irreversible_paths.clone(),
+            domains: [
+                vein_core.DomainConfig {
+                    name: "services",
+                    lkgr_ref: "refs/lkgr/services",
+                    paths: ["services/**", "packages/bwf-*/**"],
+                    tier1_checks: w.config.domains[0].tier1_checks.clone(),
+                    tier2_checks: [
+                        vein_core.CheckSpec {
+                            name: "services:slow-tier2",
+                            command: "sleep 2.5 && bash services/cli-runner/tier2.sh",
+                        },
+                    ],
+                },
+            ],
+        }
+
+        let db_path = "${w.root}/vein_s21.sqlite"
+        let rt = vein_server.ServerRuntime {
+            origin_bare: w.origin_bare.clone(),
+            config: slow_cfg.clone(),
+            allowed_signers: w.allowed_signers.clone(),
+            scratch_dir: w.scratch_dir.clone(),
+            quarantine_agent: "",
+            central_runner_id: "central-s21",
+            allow_unsigned_dev: false,
+        }
+
+        let listener = http.listen(0u16)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:$port"
+        let stop = std.sync.Atomic.new(false)
+
+        // Seed 1 pending commit to land over real TCP HTTP right after boot
+        let ws = clone_agent_ws(w, "s21_dev")?
+        let _ = commit_edit(ws, "services/cli-runner/async_feat.txt", "async ok\n", "feat(services): async test")?
+        let land_req = http_land_req(w, ws, "services", "async test", "thr_s21", "async transcript", w.agent_a_key, "dev-s21")?
+        let land_json_file = "${w.root}/s21_land.json"
+        std.sys.write_text(land_json_file, std.json.encode(land_req))?
+
+        // Slow 2.5s out-of-process worker that simulates a heavy Tier-2 run and advances refs/lkgr/services
+        let slow_worker = "${w.root}/s21_slow_worker.sh"
+        std.sys.write_text(slow_worker, """
+#!/usr/bin/env bash
+set -euo pipefail
+sleep 2.5
+DEV_SHA="$$(git -C "${w.origin_bare}" rev-parse refs/heads/dev)"
+git -C "${w.origin_bare}" update-ref refs/lkgr/services "$$DEV_SHA"
+""")?
+        let _ = cl_run_ok("chmod", ["+x", slow_worker.clone()], w.root)?
+
+        let probe_ok = std.sync.Atomic.new(false)
+        let probe_ms = std.sync.Atomic.new(99999u64)
+        let promoted_ok = std.sync.Atomic.new(false)
+        let origin_bare_s = w.origin_bare.clone()
+        let base_sha_s = w.base_sha.clone()
+
+        scope {
+            // Client probe runs in a pure-shareable fork (`std.sys.Process` + `std.sys.Clock` + `Atomic`),
+            // while `serve_live_on_listener` runs on the main thread owning `sql.sqlite.Open`!
+            let client_task = fork {
+                let ready = false
+                for _ in 0..40u64 {
+                    let r = try { vein_cli.run_cmd("curl", ["-sf", "$base_url/health"], "")? } catch { _ => vein_cli.CmdResult { exit_code: 1, elapsed_ms: 0, stdout: "", stderr: "" } }
+                    if r.exit_code == 0 { ready = true; break }
+                    std.sys.Clock.sleep(std.time.millis(50))
+                }
+                if ready {
+                    // Land commit over real TCP HTTP -> triggers the 2.5s Tier-2 worker within ~400ms!
+                    let land_r = try {
+                        vein_cli.run_cmd(
+                            "curl",
+                            ["-sf", "-X", "POST", "-H", "content-type: application/json", "--data-binary", "@$land_json_file", "$base_url/bundles/land"],
+                            "",
+                        )?
+                    } catch { _ => vein_cli.CmdResult { exit_code: 1, elapsed_ms: 0, stdout: "", stderr: "" } }
+
+                    if land_r.exit_code == 0 && land_r.stdout.contains("\"admitted\":true") {
+                        // Wait 800ms so the 2.5s worker is DEFINITELY mid-flight right now!
+                        std.sys.Clock.sleep(std.time.millis(800))
+
+                        // Measure live HTTP latency WHILE Tier-2 worker is sleeping!
+                        let t0 = std.sys.Clock.now()
+                        let h = try { vein_cli.run_cmd("curl", ["-sf", "$base_url/health"], "")? } catch { _ => vein_cli.CmdResult { exit_code: 1, elapsed_ms: 0, stdout: "", stderr: "" } }
+                        let st = try { vein_cli.run_cmd("curl", ["-sf", "$base_url/train/status"], "")? } catch { _ => vein_cli.CmdResult { exit_code: 1, elapsed_ms: 0, stdout: "", stderr: "" } }
+                        let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+                        probe_ms.store(elapsed_ms, .Release)
+                        if h.exit_code == 0 && st.exit_code == 0 {
+                            probe_ok.store(true, .Release)
+                        }
+
+                        // Wait for slow worker to finish and advance refs/lkgr/services
+                        for _ in 0..40u64 {
+                            let dev_sha = try { vein_cli.git_stdout(["rev-parse", "refs/heads/dev"], origin_bare_s)? } catch { _ => "" }
+                            let lkgr_sha = try { vein_cli.git_stdout(["rev-parse", "refs/lkgr/services"], origin_bare_s)? } catch { _ => "" }
+                            if !dev_sha.is_empty() && dev_sha == lkgr_sha && dev_sha != base_sha_s {
+                                promoted_ok.store(true, .Release)
+                                break
+                            }
+                            std.sys.Clock.sleep(std.time.millis(150))
+                        }
+                    }
+                }
+                stop.store(true, .Release)
+            }
+
+            let _ = try {
+                vein_server.serve_live_on_listener(
+                    listener,
+                    db_path.clone(),
+                    rt.clone(),
+                    300u64,
+                    false,
+                    "bash",
+                    [slow_worker],
+                    stop,
+                )?
+            } catch { _ => () }
+
+            let _ = std.tasks.Task.join_ok(move client_task)
+        }
+
+        assert probe_ok.load(.Acquire)
+        assert promoted_ok.load(.Acquire)
+        // If Tier-2 ran synchronously on the HTTP reactor, this blocks ~1700-2500ms and FAILS!
+        assert probe_ms.load(.Acquire) < 600u64
+    }
+}

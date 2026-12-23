@@ -61,6 +61,11 @@ priv struct DomainNameRow {
     domain: str,
 }
 
+@derive(sql.Row)
+priv struct IdRow {
+    id: str,
+}
+
 priv fn row_to_bundle(r: BundleRow) -> vein_core.ChangeBundle {
     let st = vein_core.bundle_state_from_str(r.state) ?? vein_core.BundleState.PendingAdmission
     vein_core.ChangeBundle {
@@ -162,6 +167,16 @@ CREATE TABLE IF NOT EXISTS bundle_replays (
     bundle_id TEXT PRIMARY KEY,
     replay_artifact TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS release_bundles (
+    app TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    bundle_id TEXT NOT NULL,
+    PRIMARY KEY (app, version)
+);
+CREATE TABLE IF NOT EXISTS ingested_incidents (
+    incident_id TEXT PRIMARY KEY,
+    bundle_id TEXT NOT NULL
+);
 """)?
 }
 
@@ -217,6 +232,44 @@ pub fn load_replay(bundle_id: str) -> str needs { sql.Db } fails { sql.Error } {
         .Some(r) => r.replay_artifact.clone(),
         .None => "",
     }
+}
+
+pub fn save_release_bundle(app: str, version: i64, bundle_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+INSERT OR REPLACE INTO release_bundles (app, version, bundle_id)
+VALUES ($app, $version, $bundle_id)
+""".exec()?
+}
+
+pub fn find_bundle_for_release(app: str, version: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let linked = sql"""
+SELECT bundle_id AS id FROM release_bundles WHERE app = $app AND version = $version
+""".query_opt<IdRow>()?
+    match linked {
+        .Some(r) => return .Some(r.id.clone()),
+        .None => (),
+    }
+    let fallback = sql"""
+SELECT id FROM bundles
+WHERE state IN ('verified', 'admitted', 're_queued')
+ORDER BY seq DESC LIMIT 1
+""".query_opt<IdRow>()?
+    match fallback {
+        .Some(r) => .Some(r.id.clone()),
+        .None => .None,
+    }
+}
+
+pub fn is_incident_ingested(incident_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let cnt = sql"SELECT count(*) FROM ingested_incidents WHERE incident_id = $incident_id".scalar<i64>()?
+    cnt > 0
+}
+
+pub fn mark_incident_ingested(incident_id: str, bundle_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+INSERT OR REPLACE INTO ingested_incidents (incident_id, bundle_id)
+VALUES ($incident_id, $bundle_id)
+""".exec()?
 }
 
 pub fn load_bundle(id: str) -> Option<vein_core.ChangeBundle> needs { sql.Db } fails { sql.Error } {

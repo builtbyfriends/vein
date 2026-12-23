@@ -1,0 +1,344 @@
+namespace vein_cli
+
+@derive(Eq, Show, std.Json)
+pub struct GuideTopicSummary {
+    pub id: str,
+    pub title: str,
+    pub summary: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GuideTopicDoc {
+    pub id: str,
+    pub title: str,
+    pub summary: str,
+    pub content: str,
+    pub next_actions: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GuideListResponse {
+    pub ok: bool,
+    pub command: str,
+    pub topics: Vec<GuideTopicSummary>,
+    pub next_actions: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GuideTopicResponse {
+    pub ok: bool,
+    pub command: str,
+    pub topic: str,
+    pub title: str,
+    pub content: str,
+    pub next_actions: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CliErrorEnvelope {
+    pub ok: bool,
+    pub error_code: str,
+    pub message: str,
+    pub remediation: str,
+    pub next_actions: Vec<str>,
+}
+
+pub fn cli_error_json(
+    error_code: str,
+    message: str,
+    remediation: str,
+    next_actions: Vec<str>,
+) -> str {
+    std.json.encode(CliErrorEnvelope {
+        ok: false,
+        error_code: error_code.clone(),
+        message: message.clone(),
+        remediation: remediation.clone(),
+        next_actions: next_actions.clone(),
+    })
+}
+
+pub fn guide_topics() -> Vec<GuideTopicDoc> {
+    [
+        GuideTopicDoc {
+            id: "workflow",
+            title: "Branchless Trunk & Two-Tier Train Loop",
+            summary: "Optimistic edge landing (Tier-1 receipts) -> async central verification (Tier-2) -> LKGR promotion or quarantine",
+            content: """
+# Vein Workflow (Optimistic Branchless Trunk)
+
+1. Commit locally on trunk (`main` or `dev`). Never open long-lived branches for routine work.
+2. Run local Tier-1 verification and produce a signed receipt (`doomed check --sign-receipt` or `vein land --auto-check`).
+3. Land via `vein land --server <URL> --config train.json --intent "<why>" --sync`.
+4. Vein verifies cryptographic receipts (Ed25519 SSHSIG), admits cleanly onto trunk, and queues Tier-2 central checks.
+5. Advance LKGR (`vein tick --server <URL>`) or let the background scheduler verify & update `refs/lkgr/<domain>`.
+6. If Tier-2 or a live canary crash fails, Vein auto-reverts trunk (for reversible paths) or holds LKGR (for irreversible paths) and creates a context-preserving Quarantine handoff.
+""",
+            next_actions: [
+                "vein guide land --json",
+                "vein guide receipts --json",
+                "vein status --server https://vein.buildwithfriends.dev",
+            ],
+        },
+        GuideTopicDoc {
+            id: "land",
+            title: "Landing Commits (`vein land`)",
+            summary: "Flags, Doomed receipt handoff, --auto-check, --sync, and irreversible path handling",
+            content: """
+# Landing Commits (`vein land`)
+
+With a pre-signed Doomed receipt:
+```sh
+vein land --server https://vein.buildwithfriends.dev --config train.json --doomed-receipt dist/check-receipt.json --intent "<what and why>" --sync
+```
+
+With automatic local Tier-1 check execution:
+```sh
+vein land --server https://vein.buildwithfriends.dev --config train.json --intent "<what and why>" --sign-key <ed25519-key> --auto-check --sync
+```
+
+Key flags:
+- `--doomed-receipt FILE`: Attach native Doomed Ed25519/SSHSIG receipt from standalone `doomed check --sign-receipt` (adopts signed `bundle_id` and `sha256:` `test_suite_sha`; `saved_shape_compatible=false` marks bundle irreversible).
+- `--auto-check`: Execute any `missing_checks` returned by the server on local compute with `VEIN_*` env vars exported.
+- `--sync`: Fast-forward local checkout to `origin/<trunk>` after admission.
+- `--transcript FILE` / `--thread-id ID`: Attach full agent conversation context for quarantine handoffs.
+""",
+            next_actions: [
+                "vein tick --server https://vein.buildwithfriends.dev",
+                "vein status --server https://vein.buildwithfriends.dev",
+            ],
+        },
+        GuideTopicDoc {
+            id: "receipts",
+            title: "Cryptographic Receipts (Doomed, Blood k2 & Shell)",
+            summary: "Ed25519 SSHSIG verification, provider tags, verdict digests, and divergence detection",
+            content: """
+# Cryptographic Receipts (`doomed`, `blood-k2`, `shell`)
+
+Vein binds every Tier-1 check receipt to `(bundle_id, check_name, tree_sha, test_suite_sha, env_fingerprint, exit_code, log_digest, verdict_digest)` signed via RFC 8709 OpenSSH `SSHSIG` (`ssh-keygen -Y verify` against `--allowed-signers`).
+
+Providers:
+- `doomed`: Generated natively by `doomed check --sign-receipt`; export allowed_signers key via `doomed keys --ssh`.
+- `blood-k2`: Captured automatically when a check command runs `blood --json check` or `blood --json test`; binds Blood's content-addressed `k2` store verdict digest (`k2:check:head=...`) and flags receipt divergence if central verification differs.
+- `shell`: Generic signed command receipts via `--sign-key <path>`.
+
+When `execute_check` runs a command, Vein exports `VEIN_BUNDLE_ID`, `VEIN_CHECK_NAME`, `VEIN_TREE_SHA`, `VEIN_TEST_SUITE_SHA`, and `VEIN_RUNNER_ID` so wrappers like `scripts/vein-check.sh` can bind receipts cleanly.
+""",
+            next_actions: [
+                "vein guide config --json",
+                "vein guide land --json",
+            ],
+        },
+        GuideTopicDoc {
+            id: "config",
+            title: "Train Configuration (`train.json`)",
+            summary: "Domains, path globs, lkgr_ref, Tier-1/Tier-2 check specs, and irreversible_paths",
+            content: """
+# Train Configuration (`train.json`)
+
+Schema fields:
+- `repo`: Repository identifier (e.g. `builtbyfriends/buildwithfriends`).
+- `trunk`: Trunk branch name (`main` or `dev`).
+- `max_fix_attempts`: Quarantine auto-fix retries before escalating to HIL.
+- `batch_window_seconds` / `batch_max_commits`: Tier-2 batch verification window.
+- `irreversible_paths`: Globs (e.g. `releases/state.json`, `migrations/**`) that never auto-revert; failures hold LKGR and require FixForward or HIL.
+- `domains[]`: Each has `name`, `lkgr_ref` (`refs/lkgr/<domain>`), `paths[]`, `tier1_checks[]`, `tier2_checks[]`.
+
+Examples live in `examples/doomed.train.json`, `examples/blood.train.json`, and `examples/bwf.train.json`.
+""",
+            next_actions: [
+                "vein check --config train.json",
+                "vein guide land --json",
+            ],
+        },
+        GuideTopicDoc {
+            id: "quarantine",
+            title: "Quarantine & Human-in-the-Loop (HIL)",
+            summary: "Listing quarantined bundles, reading full handoffs + replay artifacts, and transitioning states",
+            content: """
+# Quarantine & HIL Triage
+
+When Tier-2 fails or a live canary incident triggers auto-revert:
+1. List quarantined bundles: `vein quarantine list --server <URL>`
+2. Fetch full handoff (original intent, transcript, central failure receipt, and `replay_artifact`):
+   `vein quarantine handoff <bundle-id> --server <URL>`
+3. Claim & fix: `vein quarantine claim <bundle-id> --server <URL>`
+4. Transition after verification: `pass` | `fail` | `hil` | `park` | `resume` | `abandon` (optional `--note TEXT`).
+5. HIL approvals: `vein hil show|approve|park|resume|abandon <bundle-id> --server <URL> [--note TEXT]`.
+""",
+            next_actions: [
+                "vein quarantine list --server https://vein.buildwithfriends.dev",
+                "vein guide incidents --json",
+            ],
+        },
+        GuideTopicDoc {
+            id: "incidents",
+            title: "Live Canary Incident Ingestion (`vein incident ingest`)",
+            summary: "Feeding Doomed crash rollback recordings into Vein quarantine for automated replay & auto-revert",
+            content: """
+# Live Canary Crash Incident Ingestion
+
+When a Doomed desktop/web app rolls back a broken canary trial, ingest the redacted `recording.jsonl` into Vein so trunk auto-reverts and the quarantine handoff carries deterministic replay steps:
+
+```sh
+vein incident ingest --server https://vein.buildwithfriends.dev --bundle <bundle-id> --app <app-id> --reason "<crash reason>" --recording dist/incident.jsonl --stage trial --channel canary
+```
+
+On acceptance, Vein transitions the bundle to `Quarantined` and stores `replay_artifact` on `GET /quarantine/<id>/handoff`.
+
+Automatic Bridge (`--doomed-updates-url`):
+When `vein-server` runs with `--doomed-updates-url http://127.0.0.1:4000`, every background tick automatically:
+1. Polls `GET /incidents?status=open` on Doomed, maps `(app, version)` via `vein release link`, converts recordings to JSONL, and quarantines/auto-reverts crashing releases.
+2. Promotes Doomed `canary -> lkgr` via `POST /channels/promote` whenever central Tier-2 advances `refs/lkgr/*`.
+""",
+            next_actions: [
+                "vein quarantine list --server https://vein.buildwithfriends.dev",
+                "vein guide quarantine --json",
+            ],
+        },
+        GuideTopicDoc {
+            id: "blood",
+            title: "Developing Vein in Blood (`v0.0.19`)",
+            summary: "Workspace packages, caps: [] core invariant, blood check/test/build commands, and k2 store",
+            content: """
+# Developing Vein in Blood (`v0.0.19`)
+
+Workspace packages (`workspace.blood`):
+- `core/` (`vein_core`): Pure types, policy, and `pkg/verify` formal invariants. MUST remain `caps: []` (zero ambient I/O).
+- `server/` (`vein_server`): `@derive(http.Api)` control plane + `bsqlite`, testable with `http.Call.Loopback` + `sql.sqlite.Memory`.
+- `cli/` (`vein_cli`): Edge CLI (`check`, `land`, `status`, `tick`, `incident`, `quarantine`, `hil`, `guide`).
+- `harness/` (`vein_harness`): E2E Git/SSH/Doomed/Blood acceptance specs (`S1`-`S21`) and `vein-sim`.
+
+Commands:
+```sh
+blood check                                  # Fast k2-cached typecheck
+blood test                                   # Full workspace + formal + E2E suite
+blood build vein_cli.main -o bin/vein        # Rebuild native CLI
+blood build vein_server.main -o bin/vein-server
+```
+""",
+            next_actions: [
+                "blood check",
+                "blood test",
+            ],
+        },
+        GuideTopicDoc {
+            id: "cli",
+            title: "CLI Reference & Exit Codes",
+            summary: "All vein subcommands, stdout/stderr separation, exit codes, and JSON error envelopes",
+            content: """
+# Vein CLI Reference & Contract
+
+Subcommands:
+- `vein guide [topic] [--json]` — Self-teaching manuals (works without a server or repo)
+- `vein check [--config FILE] [--repo DIR] [--domain NAME] [--sign-key PATH]`
+- `vein land --server URL --config FILE --intent TEXT [--doomed-receipt FILE] [--auto-check] [--sync]`
+- `vein status --server URL` | `vein tick --server URL`
+- `vein incident ingest --server URL --bundle ID --app APP --reason TEXT [--recording FILE]`
+- `vein release link --server URL --app APP --version NUM --bundle ID`
+- `vein quarantine list|show|handoff|claim|pass|fail|hil|park|resume|abandon [ID] --server URL`
+- `vein hil show|approve|park|resume|abandon ID --server URL [--note TEXT]`
+
+Contract:
+- `stdout` emits machine-parseable JSON for data commands (and structured error envelopes when `--json` is passed).
+- `stderr` carries human progress logs.
+- Exit codes: `0` success, `1` runtime/check/HTTP failure, `2` usage or missing flag error.
+""",
+            next_actions: [
+                "vein guide workflow --json",
+                "vein status --server https://vein.buildwithfriends.dev",
+            ],
+        },
+    ]
+}
+
+pub fn guide_topic(name: str) -> Option<GuideTopicDoc> {
+    let all = guide_topics()
+    for i in 0..all.len() {
+        if all[i].id == name {
+            return .Some(all[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn guide_list_json() -> str {
+    let all = guide_topics()
+    let summaries: Vec<GuideTopicSummary> = []
+    for i in 0..all.len() {
+        summaries.push(GuideTopicSummary {
+            id: all[i].id.clone(),
+            title: all[i].title.clone(),
+            summary: all[i].summary.clone(),
+        })
+    }
+    std.json.encode(GuideListResponse {
+        ok: true,
+        command: "guide",
+        topics: summaries,
+        next_actions: [
+            "vein guide workflow --json",
+            "vein guide land --json",
+            "vein guide receipts --json",
+        ],
+    })
+}
+
+pub fn guide_topic_json(doc: GuideTopicDoc) -> str {
+    std.json.encode(GuideTopicResponse {
+        ok: true,
+        command: "guide",
+        topic: doc.id.clone(),
+        title: doc.title.clone(),
+        content: doc.content.clone(),
+        next_actions: doc.next_actions.clone(),
+    })
+}
+
+pub fn cmd_guide(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let as_json = has_flag(args, "--json")
+    let topic = ""
+    for i in 1..args.len() {
+        if !args[i].starts_with("-") && topic.is_empty() {
+            topic = args[i].clone()
+        }
+    }
+
+    if topic.is_empty() || topic == "list" {
+        if as_json {
+            let _ = std.sys.Stdio.write_out("${guide_list_json()}\n") ?? ()
+        } else {
+            let all = guide_topics()
+            let _ = std.sys.Stdio.write_out("vein self-teaching guide topics (run `vein guide <topic>` or add `--json`):\n\n") ?? ()
+            for i in 0..all.len() {
+                let _ = std.sys.Stdio.write_out("  ${all[i].id}  — ${all[i].title}: ${all[i].summary}\n") ?? ()
+            }
+        }
+        return 0u8
+    }
+
+    match guide_topic(topic.clone()) {
+        .Some(doc) => {
+            if as_json {
+                let _ = std.sys.Stdio.write_out("${guide_topic_json(doc)}\n") ?? ()
+            } else {
+                let _ = std.sys.Stdio.write_out("${doc.content}\n") ?? ()
+            }
+            0u8
+        },
+        .None => {
+            let err_out = cli_error_json(
+                "unknown_topic",
+                "Unknown vein guide topic: $topic",
+                "Run `vein guide --json` to list valid topics.",
+                ["vein guide --json", "vein guide workflow --json"],
+            )
+            if as_json {
+                let _ = std.sys.Stdio.write_out("$err_out\n") ?? ()
+            } else {
+                std.sys.Stdio.eprintln("Unknown vein guide topic: $topic. Run `vein guide` to list topics.")
+            }
+            2u8
+        },
+    }
+}

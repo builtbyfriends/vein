@@ -32,3 +32,51 @@ test "execute_check produces deterministic signed receipt on real subprocess" {
         assert r.trust_tier == vein_core.TrustTier.SelfReported
     }
 }
+
+test "vein guide exposes topics, JSON envelopes, HATEOAS next_actions, and structured unknown-topic errors" {
+    let topics = guide_topics()
+    assert topics.len() >= 7
+
+    let .Some(land_doc) = guide_topic("land") else {
+        assert false
+        return
+    }
+    assert land_doc.id == "land"
+    assert land_doc.content.contains("vein land")
+    assert land_doc.next_actions.len() >= 1
+
+    let list_json = guide_list_json()
+    let parsed_list = std.json.decode<GuideListResponse>(list_json)?
+    assert parsed_list.ok
+    assert parsed_list.command == "guide"
+    assert parsed_list.topics.len() >= 7
+    assert parsed_list.next_actions.len() >= 1
+
+    let err_json = cli_error_json(
+        "unknown_topic",
+        "Unknown guide topic: nope",
+        "Run `vein guide --json` to list valid topics.",
+        ["vein guide --json", "vein guide workflow --json"],
+    )
+    let parsed_err = std.json.decode<CliErrorEnvelope>(err_json)?
+    assert !parsed_err.ok
+    assert parsed_err.error_code == "unknown_topic"
+    assert parsed_err.next_actions.len() == 2
+}
+
+test "vein root AGENTS.md obeys strict line/byte budget and references real commands and files" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("AGENTS.md")?
+        assert raw.len() > 200
+        assert raw.len() <= 4500
+
+        let lines = raw.trim_end().split("\n")
+        assert lines.len() <= 90
+
+        assert raw.contains("blood check")
+        assert raw.contains("blood test")
+        assert raw.contains("vein guide")
+        assert raw.contains("train.json")
+        assert raw.contains("caps: []")
+    }
+}

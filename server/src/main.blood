@@ -13,11 +13,19 @@ struct ServerArgs {
     interval: u64 = 0,
     quarantine_agent: str = "",
     runner_id: str = "vein-central",
+    doomed_updates_url: str = "",
+    doomed_publish_token: str = "",
     manual: bool = false,
     allow_unsigned_dev: bool = false,
+    worker_once: bool = false,
 }
 
 priv fn log_tick_summary(rep: vein_core.TrainTickResponse) needs { std.sys.Stdio } {
+    if rep.incidents_synced > 0 || rep.doomed_promoted {
+        std.sys.Stdio.eprintln(
+            "[vein-server bridge] incidents_synced=${rep.incidents_synced} doomed_promoted=${rep.doomed_promoted}"
+        )
+    }
     for i in 0..rep.domains.len() {
         let d = rep.domains[i]
         if d.ran {
@@ -34,7 +42,43 @@ priv fn log_tick_summary(rep: vein_core.TrainTickResponse) needs { std.sys.Stdio
     }
 }
 
-priv fn run_live_daemon(parsed: ServerArgs, port16: u16) -> u8 needs { std.sys.Host } {
+priv fn build_worker_args(parsed: ServerArgs, cfg_path: str, scratch_dir: str) -> Vec<str> {
+    let args: Vec<str> = [
+        "--worker-once",
+        "--db",
+        parsed.db.clone(),
+        "--repo",
+        parsed.repo.clone(),
+        "--config",
+        cfg_path.clone(),
+        "--scratch",
+        scratch_dir.clone(),
+        "--runner-id",
+        parsed.runner_id.clone(),
+    ]
+    if !parsed.allowed_signers.is_empty() {
+        args.push("--allowed-signers")
+        args.push(parsed.allowed_signers.clone())
+    }
+    if !parsed.quarantine_agent.is_empty() {
+        args.push("--quarantine-agent")
+        args.push(parsed.quarantine_agent.clone())
+    }
+    if !parsed.doomed_updates_url.is_empty() {
+        args.push("--doomed-updates-url")
+        args.push(parsed.doomed_updates_url.clone())
+    }
+    if !parsed.doomed_publish_token.is_empty() {
+        args.push("--doomed-publish-token")
+        args.push(parsed.doomed_publish_token.clone())
+    }
+    if parsed.allow_unsigned_dev {
+        args.push("--allow-unsigned-dev")
+    }
+    args
+}
+
+priv fn run_live_daemon(parsed: ServerArgs, port16: u16) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     let cfg_path = if parsed.config.is_empty() { "examples/bwf.train.json" } else { parsed.config.clone() }
     let cfg = try {
         let raw = std.sys.Fs.read_text(cfg_path)?
@@ -71,60 +115,120 @@ priv fn run_live_daemon(parsed: ServerArgs, port16: u16) -> u8 needs { std.sys.H
         quarantine_agent: parsed.quarantine_agent.clone(),
         central_runner_id: parsed.runner_id.clone(),
         allow_unsigned_dev: parsed.allow_unsigned_dev,
+        doomed_updates_url: parsed.doomed_updates_url.clone(),
+        doomed_publish_token: parsed.doomed_publish_token.clone(),
     }
+
+    // Out-of-process worker invocation (`vein-server --worker-once ...`): executes one Tier-2 / bridge / recovery tick cleanly.
+    if parsed.worker_once {
+        let w_res = try {
+            std.sys.Fs.make_dir_all(scratch_dir)?
+            provide { sql.sqlite.Open(parsed.db, .{ busy_ms: 5000u64 }) } {
+                init_schema()?
+                let rep = run_train_tick(rt)?
+                log_tick_summary(rep)
+            }
+            0u8
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("[vein-server worker] I/O error")
+                1u8
+            },
+            _ => {
+                std.sys.Stdio.eprintln("[vein-server worker] tick or database error")
+                1u8
+            },
+        }
+        return w_res
+    }
+
+    let self_bin = try { std.sys.Process.self_path()? } catch { _ => "" }
+    let worker_args = build_worker_args(parsed, cfg_path, scratch_dir)
 
     let run_res = try {
         std.sys.Fs.make_dir_all(scratch_dir)?
-        provide { sql.sqlite.Open(parsed.db, .{}), VeinEngineLive(rt.clone()), VeinApi.App } {
-            init_schema()?
-            let listener = http.listen(port16)?
-            defer { std.sys.Net.close(move listener) ?? () }
-            let signals = std.sys.Signals.open([.Int, .Term])?
-            defer { signals.close() ?? () }
+        let stop_worker = std.sync.Atomic.new(false)
+        let worker_busy = std.sync.Atomic.new(false)
+        let worker_kick = std.sync.Atomic.new(false)
+        let w_prog = self_bin.clone()
+        let w_args = worker_args.clone()
 
-            std.sys.Stdio.eprintln(
-                "vein-server (live) listening on http://127.0.0.1:${parsed.port} (repo=${parsed.repo}, db=${parsed.db}, interval=${eff_interval_sec}s, manual=${parsed.manual})"
-            )
-
-            let last_tick_ms: u64 = 0
-            let have_base: bool = false
-            let opts = http.ServeOptions {
-                config: http.Config { max_body: 16777216 },
-                tick_ms: if parsed.manual { .None } else { .Some(1000u64) },
-            }
-
-            http.serve_on_signals(listener, signals, opts, { now_ms =>
-                if !parsed.manual {
-                    if !have_base {
-                        last_tick_ms = now_ms
-                        have_base = true
-                    }
-                    let elapsed = if now_ms >= last_tick_ms { now_ms - last_tick_ms } else { 0u64 }
-                    let due_time = elapsed >= eff_interval_ms
-                    let due_batch = try { should_flush_train_batch(rt)? } catch { _ => false }
-                    if due_time || due_batch {
-                        let work = try { has_pending_train_work(rt)? } catch { _ => false }
-                        if work {
-                            try {
-                                let rep = run_train_tick(rt)?
-                                log_tick_summary(rep)
-                            } catch {
-                                e => std.sys.Stdio.eprintln("[vein-server tick] error: ${std.text.show(e)}")
+        scope {
+            let bg_worker = fork {
+                while !stop_worker.load(.Acquire) {
+                    let (was_kicked, _) = worker_kick.compare_exchange(true, false, .AcqRel, .Acquire)
+                    if was_kicked {
+                        if !w_prog.is_empty() {
+                            let res = try { eng_run(w_prog.clone(), w_args.clone(), "")? } catch {
+                                _ => ProcOut { exit_code: 1, elapsed_ms: 0, stdout: "", stderr: "[vein-worker] spawn failed" }
+                            }
+                            if !res.stderr.trim().is_empty() {
+                                std.sys.Stdio.eprintln(res.stderr.trim())
                             }
                         }
-                        last_tick_ms = now_ms
+                        worker_busy.store(false, .Release)
+                    } else {
+                        std.sys.Clock.sleep(std.time.millis(50))
                     }
                 }
-                .Continue
-            })?
+            }
+
+            let srv_err = try {
+                provide { sql.sqlite.Open(parsed.db, .{ readers: 2u64, busy_ms: 5000u64 }), VeinEngineLive(rt.clone()), VeinApi.App } {
+                    init_schema()?
+                    let listener = http.listen(port16)?
+                    defer { std.sys.Net.close(move listener) ?? () }
+                    let signals = std.sys.Signals.open([.Int, .Term])?
+                    defer { signals.close() ?? () }
+
+                    std.sys.Stdio.eprintln(
+                        "vein-server (live, async-worker) listening on http://127.0.0.1:${parsed.port} (repo=${parsed.repo}, db=${parsed.db}, interval=${eff_interval_sec}s, manual=${parsed.manual}, doomed_updates=${parsed.doomed_updates_url})"
+                    )
+
+                    let last_tick_ms: u64 = 0
+                    let have_base: bool = false
+                    let opts = http.ServeOptions {
+                        config: http.Config { max_body: 16777216 },
+                        tick_ms: if parsed.manual { .None } else { .Some(250u64) },
+                    }
+
+                    http.serve_on_signals(listener, signals, opts, { now_ms =>
+                        if !parsed.manual && !worker_busy.load(.Acquire) {
+                            if !have_base {
+                                last_tick_ms = now_ms
+                                have_base = true
+                            }
+                            let elapsed = if now_ms >= last_tick_ms { now_ms - last_tick_ms } else { 0u64 }
+                            let due_time = elapsed >= eff_interval_ms
+                            let due_batch = try { should_flush_train_batch(rt)? } catch { _ => false }
+                            if due_time || due_batch {
+                                let work = try { has_pending_train_work(rt)? } catch { _ => false }
+                                if work {
+                                    worker_busy.store(true, .Release)
+                                    worker_kick.store(true, .Release)
+                                }
+                                last_tick_ms = now_ms
+                            }
+                        }
+                        .Continue
+                    })?
+                }
+                ""
+            } catch {
+                std.sys.IoError { .. } => "vein-server I/O error",
+                _ => "vein-server startup or database error",
+            }
+
+            stop_worker.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move bg_worker)
+            if !srv_err.is_empty() {
+                std.sys.Stdio.eprintln(srv_err)
+                return 1u8
+            }
         }
     } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("vein-server I/O error")
-            return 1u8
-        },
-        _ => {
-            std.sys.Stdio.eprintln("vein-server startup or database error")
             return 1u8
         },
     }
@@ -133,10 +237,10 @@ priv fn run_live_daemon(parsed: ServerArgs, port16: u16) -> u8 needs { std.sys.H
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let parsed = try { cli.parse<ServerArgs>(std.os.args())? } catch {
             cli.Usage { .. } => {
-                std.sys.Stdio.eprintln("usage: vein-server [-p PORT] [-d DB_PATH] [--repo BARE_GIT --config TRAIN_JSON --allowed-signers FILE [--interval SEC] [--quarantine-agent CMD] [--manual] [--allow-unsigned-dev]]")
+                std.sys.Stdio.eprintln("usage: vein-server [-p PORT] [-d DB_PATH] [--repo BARE_GIT --config TRAIN_JSON --allowed-signers FILE [--interval SEC] [--quarantine-agent CMD] [--doomed-updates-url URL] [--doomed-publish-token TOK] [--manual] [--worker-once] [--allow-unsigned-dev]]")
                 return 2u8
             }
         }

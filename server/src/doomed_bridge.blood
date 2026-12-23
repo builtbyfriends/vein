@@ -1,0 +1,159 @@
+namespace vein_server
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let cur = s.trim()
+    while cur.ends_with("/") && cur.len() > 1 {
+        cur = cur[0..(cur.len() - 1)].clone()
+    }
+    cur
+}
+
+priv fn j_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn j_str(v: std.json.Value, key: str, fallback: str) -> str {
+    match j_get(v, key) {
+        .Some(std.json.Value.Str { value }) => value,
+        _ => fallback.clone(),
+    }
+}
+
+priv fn j_i64(v: std.json.Value, key: str, fallback: i64) -> i64 {
+    match j_get(v, key) {
+        .Some(std.json.Value.Number { value }) => {
+            let txt = std.text.show(value)
+            std.num.parse_i64(txt) ?? fallback
+        },
+        _ => fallback,
+    }
+}
+
+/// Formats a Doomed `CrashIncident.recording` JSON object (`{ from, entries }`) into the exact
+/// `.jsonl` line format read by `doomed open <path>` and `readRecording()`.
+pub fn format_doomed_recording_jsonl(rec_val: std.json.Value) -> str {
+    let .Some(from_val) = j_get(rec_val, "from") else { return "" }
+    let out = "{\"from\":${std.json.encode(from_val)}}\n"
+    match j_get(rec_val, "entries") {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0..items.len() {
+                out.push("${std.json.encode(items[i])}\n")
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// Reverse Bridge (Doomed Update Server -> Vein Quarantine):
+/// Polls `GET <doomed_updates_url>/incidents?status=open`, maps each unseen crash incident's
+/// `(app, version)` to its Vein `bundle_id`, formats the deterministic UI recording to `.jsonl`,
+/// and ingests it into Vein Quarantine (auto-reverting off trunk + persisting `refs/replays/<id>`).
+pub fn sync_doomed_open_incidents(
+    rt: ServerRuntime,
+) -> u64 needs { sql.Db, std.sys.Process, std.sys.Fs } fails { EngineError } {
+    if rt.doomed_updates_url.trim().is_empty() {
+        return 0u64
+    }
+    let base = trim_trailing_slash(rt.doomed_updates_url)
+    let res = eng_run("curl", ["-sf", "--max-time", "8", "$base/incidents?status=open"], "")?
+    if res.exit_code != 0 || res.stdout.trim().is_empty() {
+        return 0u64
+    }
+    let parsed = try { std.json.decode<std.json.Value>(res.stdout)? } catch { _ => return 0u64 }
+    let .Some(std.json.Value.List { items }) = j_get(parsed, "incidents") else { return 0u64 }
+
+    let synced: u64 = 0
+    for i in 0..items.len() {
+        let item = items[i]
+        let inc_id = j_str(item, "id", "")
+        let app_id = j_str(item, "app", "")
+        let version = j_i64(item, "version", 0)
+        let channel = j_str(item, "channel", "canary")
+        let stage = j_str(item, "stage", "trial")
+        let reason = j_str(item, "reason", "doomed crash incident")
+        let explore_token = j_str(item, "exploreToken", "")
+        if inc_id.is_empty() || app_id.is_empty() {
+            continue
+        }
+        let already = try { is_incident_ingested(inc_id)? } catch { _ => false }
+        if already {
+            continue
+        }
+        let maybe_bid = try { find_bundle_for_release(app_id, version)? } catch { _ => .None }
+        let .Some(bid) = maybe_bid else {
+            continue
+        }
+        let recording_jsonl = match j_get(item, "recording") {
+            .Some(rv) => format_doomed_recording_jsonl(rv),
+            .None => "",
+        }
+        let _ = ingest_doomed_incident_live(
+            rt,
+            vein_core.DoomedIncidentIngestRequest {
+                bundle_id: bid.clone(),
+                incident_id: inc_id.clone(),
+                app: app_id,
+                version,
+                channel,
+                stage,
+                reason,
+                recording_jsonl,
+                explore_token,
+            },
+        )?
+        try { mark_incident_ingested(inc_id, bid)? } catch {
+            e => fail EngineError.StoreFailed { detail: std.text.show(e) }
+        }
+        synced += 1
+    }
+    synced
+}
+
+/// Forward Bridge (Vein LKGR -> Doomed Update Server):
+/// Promotes Doomed's `canary -> lkgr` channel once Vein central Tier-2 advances `refs/lkgr/*`.
+/// Returns `true` on HTTP 200; returns `false` on HTTP 409 (quarantined by live crash) or error.
+pub fn promote_doomed_lkgr(
+    rt: ServerRuntime,
+) -> bool needs { std.sys.Process } fails { EngineError } {
+    if rt.doomed_updates_url.trim().is_empty() {
+        return false
+    }
+    let base = trim_trailing_slash(rt.doomed_updates_url)
+    let args: Vec<str> = [
+        "-sS",
+        "--max-time",
+        "8",
+        "-o",
+        "/dev/null",
+        "-w",
+        "%{http_code}",
+        "-X",
+        "POST",
+        "-H",
+        "content-type: application/json",
+    ]
+    if !rt.doomed_publish_token.trim().is_empty() {
+        args.push("-H")
+        args.push("authorization: Bearer ${rt.doomed_publish_token}")
+    }
+    args.push("-d")
+    args.push("{\"from\":\"canary\",\"to\":\"lkgr\"}")
+    args.push("$base/channels/promote")
+
+    let res = eng_run("curl", args, "")?
+    if res.exit_code != 0 {
+        return false
+    }
+    res.stdout.trim() == "200"
+}

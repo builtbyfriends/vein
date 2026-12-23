@@ -5,12 +5,14 @@ priv fn usage() -> str {
 vein — trustless distributed CI & context-preserving trunk CLI
 
 Commands:
+  vein guide [topic] [--json]
   vein check [--config FILE] [--repo DIR] [--domain NAME] [--sign-key PATH]
   vein land --server URL --config FILE --intent TEXT [--repo DIR] [--domain NAME]
             [--thread-id ID] [--transcript FILE] [--sign-key PATH] [--doomed-receipt FILE] [--auto-check] [--sync]
   vein status --server URL
   vein tick --server URL
   vein incident ingest --server URL --bundle ID --app APP --reason TEXT [--recording FILE] [--explore-token TOKEN] [--stage trial] [--channel canary]
+  vein release link --server URL --app APP --version NUM --bundle ID
   vein quarantine list --server URL
   vein quarantine show ID --server URL
   vein quarantine handoff ID --server URL
@@ -128,22 +130,23 @@ priv fn cmd_land(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
         } else {
             std.sys.Fs.read_text(transcript_path)?
         }
-        let bundle_id = "bnd_${hash_str("${snap.commit_sha}:${snap.tree_sha}").replace(":", "_")}"
-        let irr = any_irreversible(cfg, snap.touched_paths)
-        let receipts: Vec<vein_core.CheckReceipt> = []
-        if !doomed_receipt_path.is_empty() {
+        let loaded_doomed: Option<vein_core.ParsedDoomedReceipt> = if !doomed_receipt_path.is_empty() {
             match load_doomed_receipt_file(doomed_receipt_path)? {
-                .Some(parsed) => {
-                    if !parsed.saved_shape_compatible {
-                        irr = true
-                    }
-                    receipts.push(parsed.receipt)
-                },
+                .Some(parsed) => .Some(parsed),
                 .None => {
                     std.sys.Stdio.eprintln("vein land error: could not parse Doomed receipt file: $doomed_receipt_path")
                     return 1u8
                 },
             }
+        } else {
+            .None
+        }
+        let ident = resolve_land_identity(snap, cfg, loaded_doomed.clone())
+        let bundle_id = ident.bundle_id.clone()
+        let receipts: Vec<vein_core.CheckReceipt> = []
+        match loaded_doomed {
+            .Some(parsed) => receipts.push(parsed.receipt),
+            .None => (),
         }
         let bundle = vein_core.ChangeBundle {
             id: bundle_id.clone(),
@@ -152,8 +155,8 @@ priv fn cmd_land(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
             commit_sha: snap.commit_sha.clone(),
             parent_sha: snap.parent_sha.clone(),
             tree_sha: snap.tree_sha.clone(),
-            test_suite_sha: snap.test_suite_sha.clone(),
-            irreversible: irr,
+            test_suite_sha: ident.test_suite_sha.clone(),
+            irreversible: ident.irreversible,
             entangled: false,
             fix_attempts: 0,
             max_fix_attempts: cfg.max_fix_attempts,
@@ -414,7 +417,17 @@ priv fn cmd_incident(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
     let rec_path = flag_value(args, "--recording", "")
 
     if bundle_id.is_empty() || app_id.is_empty() {
-        std.sys.Stdio.eprintln("vein incident ingest requires --bundle ID and --app APP")
+        if has_flag(args, "--json") {
+            let err = cli_error_json(
+                "missing_required_flags",
+                "vein incident ingest requires --bundle ID and --app APP",
+                "Pass both --bundle <id> (from `vein status`) and --app <app-id>.",
+                ["vein status --server $server", "vein guide incidents --json"],
+            )
+            let _ = std.sys.Stdio.write_out("$err\n") ?? ()
+        } else {
+            std.sys.Stdio.eprintln("vein incident ingest requires --bundle ID and --app APP")
+        }
         return 2u8
     }
     try {
@@ -455,6 +468,43 @@ priv fn cmd_incident(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
     }
 }
 
+priv fn cmd_release(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
+    if args.len() < 2 || args[1] != "link" {
+        std.sys.Stdio.eprintln(usage())
+        return 2u8
+    }
+    let server = flag_value(args, "--server", "http://127.0.0.1:7420")
+    let app_id = flag_value(args, "--app", "")
+    let ver_str = flag_value(args, "--version", "")
+    let bundle_id = flag_value(args, "--bundle", "")
+    let version = std.num.parse_i64(ver_str) ?? 0
+    if app_id.is_empty() || version <= 0 || bundle_id.is_empty() {
+        std.sys.Stdio.eprintln("vein release link requires --app APP --version NUM --bundle ID")
+        return 2u8
+    }
+    try {
+        let resp = http_post_json<vein_core.ReleaseLinkRequest, vein_core.ReleaseLinkResponse>(
+            "$server/releases/link",
+            vein_core.ReleaseLinkRequest { app: app_id, version, bundle_id },
+        )?
+        std.sys.Stdio.write_out("${std.json.encode(resp)}\n")?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vein release link error: stdout write failed")
+            1u8
+        },
+        http.ClientError.Request { url, .. } => {
+            std.sys.Stdio.eprintln("vein release link error: request failed for $url")
+            1u8
+        },
+        http.ClientError.Response { url, status, .. } => {
+            std.sys.Stdio.eprintln("vein release link error: HTTP $status from $url")
+            1u8
+        },
+    }
+}
+
 pub fn main() -> u8 {
     let client_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { std.sys.Host, http.DnsLookup, http.ClientFetch(client_cfg) } {
@@ -464,14 +514,26 @@ pub fn main() -> u8 {
             return 0u8
         }
         let sub = args[0]
+        if sub == "guide" { return cmd_guide(args) }
         if sub == "check" { return cmd_check(args) }
         if sub == "land" { return cmd_land(args) }
         if sub == "status" { return cmd_status(args) }
         if sub == "tick" { return cmd_tick(args) }
         if sub == "incident" { return cmd_incident(args) }
+        if sub == "release" { return cmd_release(args) }
         if sub == "quarantine" { return cmd_quarantine(args) }
         if sub == "hil" { return cmd_hil(args) }
-        std.sys.Stdio.eprintln(usage())
+        if has_flag(args, "--json") {
+            let err = cli_error_json(
+                "unknown_command",
+                "Unknown vein command: $sub",
+                "Run `vein guide cli --json` to inspect valid commands.",
+                ["vein guide --json", "vein guide cli --json"],
+            )
+            let _ = std.sys.Stdio.write_out("$err\n") ?? ()
+        } else {
+            std.sys.Stdio.eprintln(usage())
+        }
         2u8
     }
 }

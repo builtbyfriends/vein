@@ -546,3 +546,30 @@ test "add works" {
         }
     }
 }
+
+test "S17: Vein CLI self-teaching `vein guide` and HATEOAS JSON error envelopes work end-to-end" {
+    provide { std.sys.Host } {
+        let list_out = vein_cli.guide_list_json()
+        let list_dec = std.json.decode<vein_cli.GuideListResponse>(list_out)?
+        assert list_dec.ok
+        assert list_dec.topics.len() >= 7
+
+        let .Some(receipts_doc) = vein_cli.guide_topic("receipts") else {
+            assert false
+            return
+        }
+        assert receipts_doc.content.contains("doomed")
+        assert receipts_doc.content.contains("blood-k2")
+
+        let err_out = vein_cli.cli_error_json(
+            "missing_required_flags",
+            "vein incident ingest requires --bundle ID and --app APP",
+            "Provide both --bundle and --app from `vein status`.",
+            ["vein status --server http://127.0.0.1:7420", "vein guide incidents --json"],
+        )
+        let err_dec = std.json.decode<vein_cli.CliErrorEnvelope>(err_out)?
+        assert !err_dec.ok
+        assert err_dec.error_code == "missing_required_flags"
+        assert err_dec.next_actions.len() == 2
+    }
+}

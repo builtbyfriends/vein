@@ -72,6 +72,10 @@ pub service VeinApi {
     @http.post(path: "/incidents/doomed")
     @http.body(req)
     fn ingest_doomed_incident(req: vein_core.DoomedIncidentIngestRequest) -> vein_core.IncidentIngestResponse fails { ApiError }
+
+    @http.post(path: "/releases/link")
+    @http.body(req)
+    fn link_release(req: vein_core.ReleaseLinkRequest) -> vein_core.ReleaseLinkResponse fails { ApiError }
 }
 
 priv fn db_err(e: sql.Error) -> ApiError {
@@ -328,6 +332,19 @@ pub layer VeinLive: VeinApi needs { sql.Db } {
             replay_stored,
         }
     }
+
+    fn link_release(req: vein_core.ReleaseLinkRequest) -> vein_core.ReleaseLinkResponse fails { ApiError } {
+        if req.app.trim().is_empty() || req.version <= 0 || req.bundle_id.trim().is_empty() {
+            fail ApiError.BadRequest { detail: "link_release requires app, positive version, and bundle_id" }
+        }
+        try { save_release_bundle(req.app, req.version, req.bundle_id)? } catch { e => fail db_err(e) }
+        vein_core.ReleaseLinkResponse {
+            linked: true,
+            app: req.app.clone(),
+            version: req.version,
+            bundle_id: req.bundle_id.clone(),
+        }
+    }
 }
 
 /// Live Git + OpenSSH + Tier-2 + Quarantine HTTP API layer wired directly to `engine.blood`.
@@ -409,6 +426,19 @@ pub layer VeinEngineLive(rt: ServerRuntime): VeinApi needs { sql.Db, std.sys.Pro
 
     fn ingest_doomed_incident(req: vein_core.DoomedIncidentIngestRequest) -> vein_core.IncidentIngestResponse fails { ApiError } {
         try { ingest_doomed_incident_live(rt, req)? } catch { e => fail engine_err(e) }
+    }
+
+    fn link_release(req: vein_core.ReleaseLinkRequest) -> vein_core.ReleaseLinkResponse fails { ApiError } {
+        if req.app.trim().is_empty() || req.version <= 0 || req.bundle_id.trim().is_empty() {
+            fail ApiError.BadRequest { detail: "link_release requires app, positive version, and bundle_id" }
+        }
+        try { save_release_bundle(req.app, req.version, req.bundle_id)? } catch { e => fail db_err(e) }
+        vein_core.ReleaseLinkResponse {
+            linked: true,
+            app: req.app.clone(),
+            version: req.version,
+            bundle_id: req.bundle_id.clone(),
+        }
     }
 
     fn transition_quarantine(id: str, req: vein_core.TransitionRequest) -> vein_core.ChangeBundle fails { ApiError } {

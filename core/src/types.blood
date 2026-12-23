@@ -117,6 +117,21 @@ pub struct IncidentIngestResponse {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct ReleaseLinkRequest {
+    pub app: str,
+    pub version: i64,
+    pub bundle_id: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReleaseLinkResponse {
+    pub linked: bool,
+    pub app: str,
+    pub version: i64,
+    pub bundle_id: str,
+}
+
+@derive(Eq, Show, std.Json)
 pub struct ChangeBundle {
     pub id: str,
     pub repo: str,
@@ -218,6 +233,8 @@ pub struct TrainTickRecoveryResult {
 pub struct TrainTickResponse {
     pub domains: Vec<TrainTickDomainResult>,
     pub recoveries: Vec<TrainTickRecoveryResult>,
+    pub incidents_synced: u64 = 0,
+    pub doomed_promoted: bool = false,
 }
 
 @derive(Eq, Show, std.Json)

@@ -262,6 +262,49 @@ pub fn sign_receipt_payload(payload: str, sign_key: str, runner_id: str) -> str 
     ok
 }
 
+@derive(Eq, Show)
+pub struct LandIdentity {
+    pub bundle_id: str,
+    pub test_suite_sha: str,
+    pub irreversible: bool,
+}
+
+/// Resolves bundle ID, test_suite_sha, and irreversibility for `vein land`.
+/// When a pre-signed Doomed receipt (`doomed check --sign-receipt`) is attached, adopts its
+/// signed `bundle_id` and `sha256:` `test_suite_sha` so the OpenSSH SSHSIG payload verifies cleanly.
+pub fn resolve_land_identity(
+    snap: GitSnapshot,
+    cfg: vein_core.TrainConfig,
+    doomed: Option<vein_core.ParsedDoomedReceipt>,
+) -> LandIdentity {
+    let default_id = "bnd_${hash_str("${snap.commit_sha}:${snap.tree_sha}").replace(":", "_")}"
+    let irr = any_irreversible(cfg, snap.touched_paths)
+    match doomed {
+        .Some(parsed) => {
+            let bid = if !parsed.receipt.bundle_id.is_empty() {
+                parsed.receipt.bundle_id.replace(":", "_")
+            } else {
+                default_id
+            }
+            let tsha = if !parsed.receipt.test_suite_sha.is_empty() {
+                parsed.receipt.test_suite_sha.clone()
+            } else {
+                snap.test_suite_sha.clone()
+            }
+            LandIdentity {
+                bundle_id: bid,
+                test_suite_sha: tsha,
+                irreversible: irr || !parsed.saved_shape_compatible,
+            }
+        },
+        .None => LandIdentity {
+            bundle_id: default_id,
+            test_suite_sha: snap.test_suite_sha.clone(),
+            irreversible: irr,
+        },
+    }
+}
+
 /// Loads a pre-signed Doomed check receipt JSON file (`doomed check --sign-receipt`).
 pub fn load_doomed_receipt_file(path: str) -> Option<vein_core.ParsedDoomedReceipt> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let raw = std.sys.Fs.read_text(path)?
