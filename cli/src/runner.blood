@@ -278,7 +278,22 @@ pub fn execute_check(
     spec: vein_core.CheckSpec,
     cwd: str,
 ) -> vein_core.CheckReceipt needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
-    let res = run_cmd("/bin/sh", ["-c", spec.command.clone()], cwd)?
+    let wrapped_cmd = "VEIN_BUNDLE_ID=\"$1\" VEIN_CHECK_NAME=\"$2\" VEIN_TREE_SHA=\"$3\" VEIN_TEST_SUITE_SHA=\"$4\" VEIN_RUNNER_ID=\"$5\" /bin/sh -c \"$6\""
+    let res = run_cmd(
+        "/bin/sh",
+        [
+            "-c",
+            wrapped_cmd,
+            "--",
+            bundle_id.clone(),
+            spec.name.clone(),
+            tree_sha.clone(),
+            test_suite_sha.clone(),
+            runner_id.clone(),
+            spec.command.clone(),
+        ],
+        cwd,
+    )?
     let combined = "${res.stdout}\n${res.stderr}"
 
     // 1. Native Doomed signed receipt pass-through: if the command ran `doomed check --sign-receipt --json`
