@@ -1,0 +1,25 @@
+namespace vein_harness
+
+test "F0: test harness world boots real bare git repo, OpenSSH keys, and passing Tier-1/Tier-2 checks" {
+    provide { std.sys.Host } {
+        let w = spawn_world("f0")?
+        defer close_world(move w)
+
+        assert origin_ref(w, "refs/heads/dev")? == w.base_sha
+        assert origin_ref(w, "refs/lkgr/services")? == w.base_sha
+        assert origin_ref(w, "refs/lkgr/desktop")? == w.base_sha
+
+        let ws = clone_agent_ws(w, "sanity")?
+        let t1 = vein_cli.run_cmd("bash", ["services/cli-runner/tier1.sh"], ws)?
+        let t2 = vein_cli.run_cmd("bash", ["services/cli-runner/tier2.sh"], ws)?
+        let d1 = vein_cli.run_cmd("bash", ["packages/desktop/guardrails.sh"], ws)?
+        let d2 = vein_cli.run_cmd("bash", ["packages/desktop/wasm_check.sh"], ws)?
+        assert t1.exit_code == 0 && t2.exit_code == 0
+        assert d1.exit_code == 0 && d2.exit_code == 0
+
+        let req = prepare_land_request(w, ws, "services", "sanity check", "thr_f0", "transcript", w.agent_a_key, "agent-a")?
+        assert req.receipts.len() == 1
+        assert req.receipts[0].exit_code == 0
+        assert req.receipts[0].signature.starts_with("ssh-ed25519:")
+    }
+}

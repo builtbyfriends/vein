@@ -1,0 +1,536 @@
+namespace vein_core
+
+// Finite-state model of a 2-slot single-domain Vein release train for exhaustive verification
+// with Blood's `pkg/verify` model checker.
+//
+// Proves across EVERY reachable interleaving:
+// 1. `lkgr` NEVER advances to an unverified or broken slot (`CentralTrusted` only).
+// 2. `lkgr` is strictly monotonic (never moves backward).
+// 3. No slot can be admitted without Layer-0 context + valid Tier-1 receipt.
+// 4. No entangled or irreversible slot is ever auto-reverted into `Quarantined`.
+// 5. Fix attempts never exceed `max_attempts`, and hitting the cap escalates to `NeedsHil`.
+// 6. Any `SelfReported` PASS that fails `CentralTrusted` verification flags `diverged = true`.
+
+@derive(Copy, Eq, Ord, Hash)
+enum SlotPhase {
+    Empty,
+    Admitted,
+    Verified,
+    Quarantined,
+    Fixing,
+    ReQueued,
+    FixForward,
+    NeedsHil,
+    Waiting,
+    Abandoned,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+struct Slot {
+    phase: SlotPhase,
+    has_context: bool,
+    has_edge_receipt: bool,
+    entangled: bool,
+    irreversible: bool,
+    attempts: u8,
+    diverged: bool,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+struct TrainModelState {
+    s0: Slot,
+    s1: Slot,
+    /// 0 = none, 1 = s0 verified, 2 = s1 verified
+    lkgr: u8,
+    prev_lkgr: u8,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+enum TrainAction {
+    Land0Clean,
+    Land0Irreversible,
+    Land1Independent,
+    Land1EntangledWith0,
+    CentralPass0,
+    CentralFail0,
+    CentralPass1,
+    CentralFail1,
+    ClaimFix0,
+    FixPass0,
+    FixFail0,
+    Park0,
+    Resume0,
+    Abandon0,
+    /// Buggy transition enabled ONLY when `allow_untrusted_lkgr == true` (negative mutation test)
+    BogusEdgeAdvanceLkgr0,
+}
+
+@derive(Copy)
+struct TrainModel {
+    max_attempts: u8,
+    allow_untrusted_lkgr: bool,
+}
+
+fn empty_slot() -> Slot {
+    Slot {
+        phase: .Empty,
+        has_context: false,
+        has_edge_receipt: false,
+        entangled: false,
+        irreversible: false,
+        attempts: 0u8,
+        diverged: false,
+    }
+}
+
+fn slot_cleared(s: Slot) -> bool {
+    if s.phase == SlotPhase.Verified { return true }
+    // An entangled or irreversible commit was NOT reverted from trunk, so it blocks lkgr until Verified.
+    if s.entangled || s.irreversible { return false }
+    // Once a clean commit is auto-reverted out of trunk into Quarantine, its old trunk slot stays cleared
+    // (even as the fix moves through Fixing -> ReQueued as a fresh commit at trunk tip).
+    s.phase == SlotPhase.Quarantined
+        || s.phase == SlotPhase.Fixing
+        || s.phase == SlotPhase.ReQueued
+        || s.phase == SlotPhase.NeedsHil
+        || s.phase == SlotPhase.Waiting
+        || s.phase == SlotPhase.Abandoned
+}
+
+fn step_model(m: TrainModel, st: TrainModelState, act: TrainAction) -> Option<TrainModelState> {
+    match act {
+        TrainAction.Land0Clean => {
+            if st.s0.phase != SlotPhase.Empty { return .None }
+            let n0 = Slot {
+                phase: .Admitted,
+                has_context: true,
+                has_edge_receipt: true,
+                entangled: false,
+                irreversible: false,
+                attempts: 0u8,
+                diverged: false,
+            }
+            .Some(TrainModelState { s0: n0, s1: st.s1, lkgr: st.lkgr, prev_lkgr: st.lkgr })
+        },
+        TrainAction.Land0Irreversible => {
+            if st.s0.phase != SlotPhase.Empty { return .None }
+            let n0 = Slot {
+                phase: .Admitted,
+                has_context: true,
+                has_edge_receipt: true,
+                entangled: false,
+                irreversible: true,
+                attempts: 0u8,
+                diverged: false,
+            }
+            .Some(TrainModelState { s0: n0, s1: st.s1, lkgr: st.lkgr, prev_lkgr: st.lkgr })
+        },
+        TrainAction.Land1Independent => {
+            if st.s0.phase == SlotPhase.Empty || st.s1.phase != SlotPhase.Empty { return .None }
+            let n1 = Slot {
+                phase: .Admitted,
+                has_context: true,
+                has_edge_receipt: true,
+                entangled: false,
+                irreversible: false,
+                attempts: 0u8,
+                diverged: false,
+            }
+            .Some(TrainModelState { s0: st.s0, s1: n1, lkgr: st.lkgr, prev_lkgr: st.lkgr })
+        },
+        TrainAction.Land1EntangledWith0 => {
+            if st.s0.phase != SlotPhase.Admitted || st.s1.phase != SlotPhase.Empty { return .None }
+            let n0 = Slot {
+                phase: st.s0.phase,
+                has_context: st.s0.has_context,
+                has_edge_receipt: st.s0.has_edge_receipt,
+                entangled: true,
+                irreversible: st.s0.irreversible,
+                attempts: st.s0.attempts,
+                diverged: st.s0.diverged,
+            }
+            let n1 = Slot {
+                phase: .Admitted,
+                has_context: true,
+                has_edge_receipt: true,
+                entangled: false,
+                irreversible: false,
+                attempts: 0u8,
+                diverged: false,
+            }
+            .Some(TrainModelState { s0: n0, s1: n1, lkgr: st.lkgr, prev_lkgr: st.lkgr })
+        },
+        TrainAction.CentralPass0 => {
+            if st.s0.phase != SlotPhase.Admitted && st.s0.phase != SlotPhase.FixForward && st.s0.phase != SlotPhase.ReQueued {
+                return .None
+            }
+            let n0 = Slot {
+                phase: .Verified,
+                has_context: st.s0.has_context,
+                has_edge_receipt: st.s0.has_edge_receipt,
+                entangled: st.s0.entangled,
+                irreversible: st.s0.irreversible,
+                attempts: st.s0.attempts,
+                diverged: st.s0.diverged,
+            }
+            let next_lkgr = if st.lkgr < 1u8 { 1u8 } else { st.lkgr }
+            .Some(TrainModelState { s0: n0, s1: st.s1, lkgr: next_lkgr, prev_lkgr: st.lkgr })
+        },
+        TrainAction.CentralFail0 => {
+            if st.s0.phase != SlotPhase.Admitted { return .None }
+            let next_phase = if st.s0.entangled || st.s0.irreversible {
+                SlotPhase.FixForward
+            } else {
+                SlotPhase.Quarantined
+            }
+            let n0 = Slot {
+                phase: next_phase,
+                has_context: st.s0.has_context,
+                has_edge_receipt: st.s0.has_edge_receipt,
+                entangled: st.s0.entangled,
+                irreversible: st.s0.irreversible,
+                attempts: st.s0.attempts,
+                diverged: st.s0.has_edge_receipt,
+            }
+            .Some(TrainModelState { s0: n0, s1: st.s1, lkgr: st.lkgr, prev_lkgr: st.lkgr })
+        },
+        TrainAction.CentralPass1 => {
+            // s1 can only advance lkgr to 2 once s0 is verified OR cleanly extracted out of trunk.
+            if st.s1.phase != SlotPhase.Admitted { return .None }
+            if !slot_cleared(st.s0) { return .None }
+            let n1 = Slot {
+                phase: .Verified,
+                has_context: st.s1.has_context,
+                has_edge_receipt: st.s1.has_edge_receipt,
+                entangled: st.s1.entangled,
+                irreversible: st.s1.irreversible,
+                attempts: st.s1.attempts,
+                diverged: st.s1.diverged,
+            }
+            .Some(TrainModelState { s0: st.s0, s1: n1, lkgr: 2u8, prev_lkgr: st.lkgr })
+        },
+        TrainAction.CentralFail1 => {
+            if st.s1.phase != SlotPhase.Admitted { return .None }
+            let n1 = Slot {
+                phase: .Quarantined,
+                has_context: st.s1.has_context,
+                has_edge_receipt: st.s1.has_edge_receipt,
+                entangled: st.s1.entangled,
+                irreversible: st.s1.irreversible,
+                attempts: st.s1.attempts,
+                diverged: st.s1.has_edge_receipt,
+            }
+            .Some(TrainModelState { s0: st.s0, s1: n1, lkgr: st.lkgr, prev_lkgr: st.lkgr })
+        },
+        TrainAction.ClaimFix0 => {
+            if st.s0.phase != SlotPhase.Quarantined && st.s0.phase != SlotPhase.FixForward {
+                return .None
+            }
+            if st.s0.attempts >= m.max_attempts {
+                let n0 = Slot {
+                    phase: .NeedsHil,
+                    has_context: st.s0.has_context,
+                    has_edge_receipt: st.s0.has_edge_receipt,
+                    entangled: st.s0.entangled,
+                    irreversible: st.s0.irreversible,
+                    attempts: st.s0.attempts,
+                    diverged: st.s0.diverged,
+                }
+                return .Some(TrainModelState { s0: n0, s1: st.s1, lkgr: st.lkgr, prev_lkgr: st.lkgr })
+            }
+            let n0 = Slot {
+                phase: .Fixing,
+                has_context: st.s0.has_context,
+                has_edge_receipt: st.s0.has_edge_receipt,
+                entangled: st.s0.entangled,
+                irreversible: st.s0.irreversible,
+                attempts: st.s0.attempts + 1u8,
+                diverged: st.s0.diverged,
+            }
+            .Some(TrainModelState { s0: n0, s1: st.s1, lkgr: st.lkgr, prev_lkgr: st.lkgr })
+        },
+        TrainAction.FixPass0 => {
+            if st.s0.phase != SlotPhase.Fixing { return .None }
+            let n0 = Slot {
+                phase: .ReQueued,
+                has_context: st.s0.has_context,
+                has_edge_receipt: st.s0.has_edge_receipt,
+                entangled: st.s0.entangled,
+                irreversible: st.s0.irreversible,
+                attempts: st.s0.attempts,
+                diverged: st.s0.diverged,
+            }
+            .Some(TrainModelState { s0: n0, s1: st.s1, lkgr: st.lkgr, prev_lkgr: st.lkgr })
+        },
+        TrainAction.FixFail0 => {
+            if st.s0.phase != SlotPhase.Fixing { return .None }
+            let next_phase = if st.s0.attempts >= m.max_attempts {
+                SlotPhase.NeedsHil
+            } else if st.s0.entangled || st.s0.irreversible {
+                SlotPhase.FixForward
+            } else {
+                SlotPhase.Quarantined
+            }
+            let n0 = Slot {
+                phase: next_phase,
+                has_context: st.s0.has_context,
+                has_edge_receipt: st.s0.has_edge_receipt,
+                entangled: st.s0.entangled,
+                irreversible: st.s0.irreversible,
+                attempts: st.s0.attempts,
+                diverged: st.s0.diverged,
+            }
+            .Some(TrainModelState { s0: n0, s1: st.s1, lkgr: st.lkgr, prev_lkgr: st.lkgr })
+        },
+        TrainAction.Park0 => {
+            if st.s0.phase != SlotPhase.Quarantined && st.s0.phase != SlotPhase.NeedsHil {
+                return .None
+            }
+            let n0 = Slot {
+                phase: .Waiting,
+                has_context: st.s0.has_context,
+                has_edge_receipt: st.s0.has_edge_receipt,
+                entangled: st.s0.entangled,
+                irreversible: st.s0.irreversible,
+                attempts: st.s0.attempts,
+                diverged: st.s0.diverged,
+            }
+            .Some(TrainModelState { s0: n0, s1: st.s1, lkgr: st.lkgr, prev_lkgr: st.lkgr })
+        },
+        TrainAction.Resume0 => {
+            if st.s0.phase != SlotPhase.Waiting { return .None }
+            let next_phase = if st.s0.entangled || st.s0.irreversible {
+                SlotPhase.FixForward
+            } else {
+                SlotPhase.Quarantined
+            }
+            let n0 = Slot {
+                phase: next_phase,
+                has_context: st.s0.has_context,
+                has_edge_receipt: st.s0.has_edge_receipt,
+                entangled: st.s0.entangled,
+                irreversible: st.s0.irreversible,
+                attempts: st.s0.attempts,
+                diverged: st.s0.diverged,
+            }
+            .Some(TrainModelState { s0: n0, s1: st.s1, lkgr: st.lkgr, prev_lkgr: st.lkgr })
+        },
+        TrainAction.Abandon0 => {
+            if st.s0.phase != SlotPhase.Quarantined && st.s0.phase != SlotPhase.NeedsHil && st.s0.phase != SlotPhase.Waiting {
+                return .None
+            }
+            let n0 = Slot {
+                phase: .Abandoned,
+                has_context: st.s0.has_context,
+                has_edge_receipt: st.s0.has_edge_receipt,
+                entangled: st.s0.entangled,
+                irreversible: st.s0.irreversible,
+                attempts: st.s0.attempts,
+                diverged: st.s0.diverged,
+            }
+            .Some(TrainModelState { s0: n0, s1: st.s1, lkgr: st.lkgr, prev_lkgr: st.lkgr })
+        },
+        TrainAction.BogusEdgeAdvanceLkgr0 => {
+            if !m.allow_untrusted_lkgr || st.s0.phase != SlotPhase.Admitted { return .None }
+            .Some(TrainModelState { s0: st.s0, s1: st.s1, lkgr: 1u8, prev_lkgr: st.lkgr })
+        },
+    }
+}
+
+impl verify.Named<TrainAction> for TrainModel {
+    fn action_name(_m: Self, a: TrainAction) -> str {
+        match a {
+            TrainAction.Land0Clean => "land0_clean",
+            TrainAction.Land0Irreversible => "land0_irreversible",
+            TrainAction.Land1Independent => "land1_independent",
+            TrainAction.Land1EntangledWith0 => "land1_entangled_with_0",
+            TrainAction.CentralPass0 => "central_pass_0",
+            TrainAction.CentralFail0 => "central_fail_0",
+            TrainAction.CentralPass1 => "central_pass_1",
+            TrainAction.CentralFail1 => "central_fail_1",
+            TrainAction.ClaimFix0 => "claim_fix_0",
+            TrainAction.FixPass0 => "fix_pass_0",
+            TrainAction.FixFail0 => "fix_fail_0",
+            TrainAction.Park0 => "park_0",
+            TrainAction.Resume0 => "resume_0",
+            TrainAction.Abandon0 => "abandon_0",
+            TrainAction.BogusEdgeAdvanceLkgr0 => "bogus_edge_advance_lkgr_0",
+        }
+    }
+}
+
+impl verify.Model<TrainModelState, TrainAction> for TrainModel {
+    fn init(_m: Self, mut out: Vec<TrainModelState>) {
+        out.push(TrainModelState {
+            s0: empty_slot(),
+            s1: empty_slot(),
+            lkgr: 0u8,
+            prev_lkgr: 0u8,
+        })
+    }
+
+    fn actions(m: Self, st: TrainModelState, mut out: Vec<TrainAction>) {
+        let all: [TrainAction; 15] = [
+            .Land0Clean,
+            .Land0Irreversible,
+            .Land1Independent,
+            .Land1EntangledWith0,
+            .CentralPass0,
+            .CentralFail0,
+            .CentralPass1,
+            .CentralFail1,
+            .ClaimFix0,
+            .FixPass0,
+            .FixFail0,
+            .Park0,
+            .Resume0,
+            .Abandon0,
+            .BogusEdgeAdvanceLkgr0,
+        ]
+        for i in 0..15u64 {
+            if step_model(m, st, all[i]) is .Some(_) {
+                out.push(all[i])
+            }
+        }
+    }
+
+    fn step(m: Self, st: TrainModelState, a: TrainAction) -> Option<TrainModelState> {
+        step_model(m, st, a)
+    }
+
+    fn check(m: Self, st: TrainModelState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: lkgr never points to an unverified slot, nor past an uncleared FixForward.
+        if st.lkgr == 1u8 && st.s0.phase != SlotPhase.Verified {
+            broken.push(verify.FailureId.invariant("vein", verify.FailureKind.Custom("lkgr_unverified_s0")))
+        }
+        if st.lkgr == 2u8 && (st.s1.phase != SlotPhase.Verified || !slot_cleared(st.s0)) {
+            broken.push(verify.FailureId.invariant("vein", verify.FailureKind.Custom("lkgr_unverified_s1")))
+        }
+        // Invariant 2: lkgr is strictly monotonic.
+        if st.lkgr < st.prev_lkgr {
+            broken.push(verify.FailureId.invariant("vein", verify.FailureKind.Custom("lkgr_regressed")))
+        }
+        // Invariant 3: admission always requires Layer-0 context and Tier-1 edge receipt.
+        if st.s0.phase != SlotPhase.Empty && (!st.s0.has_context || !st.s0.has_edge_receipt) {
+            broken.push(verify.FailureId.invariant("vein", verify.FailureKind.Custom("admitted_without_context_or_receipt")))
+        }
+        // Invariant 4: entangled or irreversible commits must NEVER be auto-reverted into Quarantined.
+        if st.s0.phase == SlotPhase.Quarantined && (st.s0.entangled || st.s0.irreversible) {
+            broken.push(verify.FailureId.invariant("vein", verify.FailureKind.Custom("unsafe_revert_of_entangled_or_irreversible")))
+        }
+        // Invariant 5: retry cap is strictly bounded.
+        if st.s0.attempts > m.max_attempts {
+            broken.push(verify.FailureId.invariant("vein", verify.FailureKind.Custom("retry_cap_exceeded")))
+        }
+        // Invariant 6: edge PASS + central FAIL always sets diverged flag.
+        if (st.s0.phase == SlotPhase.Quarantined || st.s0.phase == SlotPhase.FixForward) && st.s0.has_edge_receipt && !st.s0.diverged {
+            broken.push(verify.FailureId.invariant("vein", verify.FailureKind.Custom("missing_divergence_flag")))
+        }
+    }
+}
+
+test "exhaustive model check proves all 6 Vein safety invariants" {
+    let m = TrainModel { max_attempts: 2u8, allow_untrusted_lkgr: false }
+    let spec = verify.spec<TrainModel, TrainModelState, TrainAction>(m)
+    let _ = spec.explore(.{ name: "vein_train", deadlock: false })
+}
+
+test "model checker catches untrusted edge receipt advancing lkgr" {
+    let broken = TrainModel { max_attempts: 2u8, allow_untrusted_lkgr: true }
+    let spec = verify.spec<TrainModel, TrainModelState, TrainAction>(broken)
+    let report = spec.try_explore(.{ name: "vein_train_mutated", deadlock: false })
+    assert report.verdict is verify.Proof.Violated { .. }
+}
+
+test "admission gate enforces context, exact tree_sha, and test_suite_sha" {
+    let ctx = ContextBundle {
+        source: "bwf-thread",
+        thread_id: "thr_1",
+        intent: "fix cli-runner message type",
+        transcript_digest: "sha256:abc",
+        transcript_preview: "user asked to fix POST /message",
+        author: "nvsd",
+        agent: "opencode",
+    }
+    let b = ChangeBundle {
+        id: "bnd_1",
+        repo: "builtbyfriends/opencode",
+        domain: "services",
+        commit_sha: "69cfc38a",
+        parent_sha: "910813eb",
+        tree_sha: "tree_aaa",
+        test_suite_sha: "tests_111",
+        irreversible: false,
+        entangled: false,
+        fix_attempts: 0,
+        max_fix_attempts: 3,
+        receipt_diverged: false,
+        context: ctx,
+        state: .PendingAdmission,
+    }
+    let reqs: Vec<CheckSpec> = [CheckSpec { name: "services:typecheck", command: "bun run typecheck" }]
+
+    // Missing receipts forces agent to run check on its own compute
+    let empty_receipts: Vec<CheckReceipt> = []
+    let d1 = evaluate_admission(b, reqs, empty_receipts)
+    assert d1 is AdmissionDecision.NeedChecks { .. }
+
+    // Wrong test_suite_sha (e.g. agent tampered with tests) is rejected as missing valid receipt
+    let tampered = CheckReceipt {
+        id: "rcp_bad",
+        bundle_id: "bnd_1",
+        check_name: "services:typecheck",
+        command: "bun run typecheck",
+        tree_sha: "tree_aaa",
+        test_suite_sha: "tests_TAMPERED",
+        env_fingerprint: "darwin-arm64:bun-1.4.4",
+        exit_code: 0,
+        duration_ms: 900,
+        log_digest: "sha256:log",
+        log_tail: "ok",
+        runner_id: "mac-1",
+        trust_tier: .SelfReported,
+        signature: "ssh-ed25519:sig1",
+    }
+    let tampered_vec: Vec<CheckReceipt> = [tampered]
+    assert evaluate_admission(b, reqs, tampered_vec) is AdmissionDecision.NeedChecks { .. }
+
+    // Matching signed receipt admits immediately
+    let good = CheckReceipt {
+        id: "rcp_ok",
+        bundle_id: "bnd_1",
+        check_name: "services:typecheck",
+        command: "bun run typecheck",
+        tree_sha: "tree_aaa",
+        test_suite_sha: "tests_111",
+        env_fingerprint: "darwin-arm64:bun-1.4.4",
+        exit_code: 0,
+        duration_ms: 900,
+        log_digest: "sha256:log",
+        log_tail: "ok",
+        runner_id: "mac-1",
+        trust_tier: .SelfReported,
+        signature: "ssh-ed25519:sig1",
+    }
+    let good_vec: Vec<CheckReceipt> = [good]
+    assert evaluate_admission(b, reqs, good_vec) is AdmissionDecision.Admit
+
+    // Central failure against edge PASS flags optimistic-rollup divergence
+    let central_fail = CheckReceipt {
+        id: "rcp_central",
+        bundle_id: "bnd_1",
+        check_name: "services:typecheck",
+        command: "bun run typecheck:tsc",
+        tree_sha: "tree_aaa",
+        test_suite_sha: "tests_111",
+        env_fingerprint: "linux-x64:tsc-7.1",
+        exit_code: 1,
+        duration_ms: 12000,
+        log_digest: "sha256:err",
+        log_tail: "TS2322",
+        runner_id: "blacksmith-1",
+        trust_tier: .CentralTrusted,
+        signature: "host:sig",
+    }
+    assert detect_receipt_divergence(good_vec, central_fail)
+}

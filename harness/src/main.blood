@@ -1,0 +1,143 @@
+namespace vein_harness
+
+priv fn sim_usage() -> str {
+    """
+vein-sim — deterministic PR/commit burst simulator & real Git history replayer
+
+Usage:
+  vein-sim chaos [--commits 20] [--agents 4] [--batch-size 5] [--fault-pct 20] [--seed 42] [--keep DIR] [--json]
+  vein-sim replay --repo PATH [--ref origin/dev] [--last 30] [--batch-size 6] [--fault-pct 15] [--seed 42] [--keep DIR] [--json]
+"""
+}
+
+priv fn sim_flag(args: Vec<str>, name: str, fallback: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == name && i + 1 < args.len() {
+            return args[i + 1].clone()
+        }
+    }
+    fallback.clone()
+}
+
+priv fn sim_has_flag(args: Vec<str>, name: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == name { return true }
+    }
+    false
+}
+
+priv fn sim_flag_u64(args: Vec<str>, name: str, fallback: u64) -> u64 {
+    let raw = sim_flag(args, name, "")
+    if raw.is_empty() { return fallback }
+    std.num.parse_u64(raw) ?? fallback
+}
+
+priv fn format_report(r: SimReport) -> str {
+    """
+=== Vein Simulation Report ===
+Mode:                     ${r.mode} (seed=${r.seed})
+Work Dir:                 ${r.work_dir}
+Submitted PRs/Commits:    ${r.total_submitted}
+Admitted to trunk (dev):  ${r.admitted_count} (stale rebased: ${r.stale_rebased_count}, multi-commit squashed: ${r.multi_commit_squashed_count})
+Rejected at Gate:         conflicts=${r.conflict_rejected_count}, rogue_ssh_sigs=${r.rogue_sig_rejected_count}
+Tier-2 Batches / Runs:    ${r.tier2_batches_triggered} batches / ${r.tier2_runs_executed} total Tier-2 runs
+Extraction Outcomes:      auto_reverted=${r.auto_reverted_count}, fix_forward_held=${r.fix_forward_count}, receipt_divergences=${r.receipt_divergences_caught}
+Quarantine Recovery:      healed=${r.quarantine_healed_count}, tamper_blocked=${r.tamper_blocked_count}, escalated_hil=${r.hil_escalated_count}
+Final End-User Health:    refs/lkgr/services=${r.lkgr_services_healthy}, refs/lkgr/desktop=${r.lkgr_desktop_healthy}
+Final SHAs:               dev=${r.final_dev_sha} | lkgr/services=${r.final_lkgr_services_sha} | lkgr/desktop=${r.final_lkgr_desktop_sha}
+
+"""
+}
+
+priv fn run_with_dir(work_dir: str, is_replay: bool, args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let as_json = sim_has_flag(args, "--json")
+    let db_path = "$work_dir/vein.sqlite"
+    let res = try {
+        std.sys.Fs.make_dir_all(work_dir)?
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            vein_server.init_schema()?
+            let report = if is_replay {
+                let repo = sim_flag(args, "--repo", "/Users/zacknovosad/Projects/bwf/opencode")
+                let source_ref = sim_flag(args, "--ref", "origin/dev")
+                let last_n = sim_flag_u64(args, "--last", 25u64)
+                let batch_size = sim_flag_u64(args, "--batch-size", 6u64)
+                let fault_pct = sim_flag_u64(args, "--fault-pct", 15u64)
+                let seed = sim_flag_u64(args, "--seed", 42u64)
+                run_repo_replay(work_dir, ReplayConfig {
+                    source_repo: repo,
+                    source_ref,
+                    last_n,
+                    batch_size,
+                    fault_pct,
+                    seed,
+                })?
+            } else {
+                let commits = sim_flag_u64(args, "--commits", 20u64)
+                let agents = sim_flag_u64(args, "--agents", 4u64)
+                let batch_size = sim_flag_u64(args, "--batch-size", 5u64)
+                let fault_pct = sim_flag_u64(args, "--fault-pct", 20u64)
+                let seed = sim_flag_u64(args, "--seed", 42u64)
+                run_chaos_sim(work_dir, ChaosConfig {
+                    commits,
+                    agents,
+                    batch_size,
+                    fault_pct,
+                    seed,
+                })?
+            }
+            if as_json {
+                std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+            } else {
+                std.sys.Stdio.write_out(format_report(report))?
+            }
+            if report.lkgr_services_healthy && report.lkgr_desktop_healthy { 0u8 } else { 1u8 }
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vein-sim I/O error")
+            1u8
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("vein-sim UTF-8 error")
+            1u8
+        },
+        _ => {
+            std.sys.Stdio.eprintln("vein-sim engine or database error")
+            1u8
+        },
+    }
+    res
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() {
+            let _ = std.sys.Stdio.write_out(sim_usage()) ?? ()
+            return 0u8
+        }
+        let sub = args[0]
+        if sub != "chaos" && sub != "replay" {
+            std.sys.Stdio.eprintln(sim_usage())
+            return 2u8
+        }
+        let is_replay = sub == "replay"
+        let keep_dir = sim_flag(args, "--keep", "")
+        if !keep_dir.is_empty() {
+            return run_with_dir(keep_dir, is_replay, args)
+        }
+        // Ephemeral temp dir cleaned up automatically on exit
+        let code = try {
+            let tmp = std.test.TempDir.with_prefix("vein-sim-")?
+            defer { close_tmp_quiet(move tmp) }
+            let dir = tmp.path().clone()
+            run_with_dir(dir, is_replay, args)
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("vein-sim failed to create temp dir")
+                1u8
+            }
+        }
+        code
+    }
+}

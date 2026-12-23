@@ -1,0 +1,30 @@
+{
+  "repo": "vein/vein",
+  "trunk": "main",
+  "max_fix_attempts": 3,
+  "batch_window_seconds": 300,
+  "batch_max_commits": 6,
+  "irreversible_paths": [
+    "package.lock",
+    "workspace.blood"
+  ],
+  "domains": [
+    {
+      "name": "blood",
+      "lkgr_ref": "refs/lkgr/blood",
+      "paths": ["core/**", "server/**", "cli/**", "harness/**"],
+      "tier1_checks": [
+        {
+          "name": "blood:check",
+          "command": "blood --json check"
+        }
+      ],
+      "tier2_checks": [
+        {
+          "name": "blood:test",
+          "command": "blood --json test"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,541 @@
+namespace vein_harness
+
+@derive(Eq, Show, std.Json)
+pub struct ChaosConfig {
+    pub commits: u64,
+    pub agents: u64,
+    pub batch_size: u64,
+    pub fault_pct: u64,
+    pub seed: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReplayConfig {
+    pub source_repo: str,
+    pub source_ref: str,
+    pub last_n: u64,
+    pub batch_size: u64,
+    pub fault_pct: u64,
+    pub seed: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SimReport {
+    pub mode: str,
+    pub seed: u64,
+    pub work_dir: str,
+    pub total_submitted: u64,
+    pub admitted_count: u64,
+    pub stale_rebased_count: u64,
+    pub multi_commit_squashed_count: u64,
+    pub conflict_rejected_count: u64,
+    pub rogue_sig_rejected_count: u64,
+    pub tier2_batches_triggered: u64,
+    pub tier2_runs_executed: u64,
+    pub auto_reverted_count: u64,
+    pub fix_forward_count: u64,
+    pub receipt_divergences_caught: u64,
+    pub quarantine_healed_count: u64,
+    pub tamper_blocked_count: u64,
+    pub hil_escalated_count: u64,
+    pub lkgr_services_healthy: bool,
+    pub lkgr_desktop_healthy: bool,
+    pub final_dev_sha: str,
+    pub final_lkgr_services_sha: str,
+    pub final_lkgr_desktop_sha: str,
+}
+
+/// Simple deterministic SplitMix64 PRNG so every chaos/replay seed reproduces identically.
+@derive(Copy, Eq)
+priv struct Rng {
+    state: u64,
+}
+
+@overflow(wrap)
+priv fn rng_next(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9e3779b97f4a7c15u64
+    let z = r.state
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31u64)
+}
+
+priv fn rng_pct(mut r: Rng) -> u64 {
+    rng_next(mut r) % 100u64
+}
+
+priv fn sync_ws_to_origin(ws: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let _ = vein_cli.run_cmd("git", ["fetch", "origin", "dev"], ws)?
+    let _ = vein_cli.run_cmd("git", ["reset", "--hard", "FETCH_HEAD"], ws)?
+    let _ = vein_cli.run_cmd("git", ["clean", "-fd"], ws)?
+}
+
+/// Drains Tier-2 verification + Quarantine recovery across both `services` and `desktop` domains.
+priv fn flush_train_round(
+    w: SimWorld,
+    honest_agent: str,
+    cheater_agent: str,
+    stuck_agent: str,
+    mut rng: Rng,
+    mut rep: SimReport,
+    fix_ws: str,
+) needs { sql.Db, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, vein_server.EngineError } {
+    let domains: [str; 2] = ["services", "desktop"]
+    for d_idx in 0..2u64 {
+        let dom_name = domains[d_idx]
+        rep.tier2_batches_triggered += 1
+        let out = vein_server.run_tier2_batch(w.origin_bare, w.scratch_dir, w.config, dom_name, "sim-central-$dom_name")?
+        rep.tier2_runs_executed += out.tier2_runs_executed
+        if out.receipt_diverged {
+            rep.receipt_divergences_caught += 1
+        }
+        if !out.passed {
+            if out.extraction_action == "auto_revert_quarantined" {
+                rep.auto_reverted_count += 1
+                // Exercise Quarantine recovery agents on the extracted bundle!
+                let roll = rng_pct(mut rng)
+                if dom_name == "services" && roll < 25 {
+                    // Cheater tries first (blocked!), then HonestFixAgent heals cleanly on attempt 2
+                    let r_cheat = vein_server.run_quarantine_recovery(w.origin_bare, w.scratch_dir, w.config, out.culprit_bundle_id, cheater_agent)?
+                    if r_cheat.test_tamper_blocked {
+                        rep.tamper_blocked_count += 1
+                    }
+                    let r_fix = vein_server.run_quarantine_recovery(w.origin_bare, w.scratch_dir, w.config, out.culprit_bundle_id, honest_agent)?
+                    if r_fix.final_state == vein_core.BundleState.ReQueued {
+                        rep.quarantine_healed_count += 1
+                    }
+                } else if dom_name == "services" && roll < 45 {
+                    // Stuck agent exhausts 3 attempts -> escalates to NeedsHil
+                    for _ in 0..3u64 {
+                        let r_st = vein_server.run_quarantine_recovery(w.origin_bare, w.scratch_dir, w.config, out.culprit_bundle_id, stuck_agent)?
+                        if r_st.final_state == vein_core.BundleState.NeedsHil {
+                            rep.hil_escalated_count += 1
+                        }
+                    }
+                } else {
+                    // HonestFixAgent heals cleanly using the full refs/context/* handoff
+                    let r_fix = vein_server.run_quarantine_recovery(w.origin_bare, w.scratch_dir, w.config, out.culprit_bundle_id, honest_agent)?
+                    if r_fix.final_state == vein_core.BundleState.ReQueued {
+                        rep.quarantine_healed_count += 1
+                    }
+                }
+                // Re-verify healed trunk so lkgr advances cleanly
+                rep.tier2_batches_triggered += 1
+                let post = vein_server.run_tier2_batch(w.origin_bare, w.scratch_dir, w.config, dom_name, "sim-central-$dom_name")?
+                rep.tier2_runs_executed += post.tier2_runs_executed
+            } else if out.extraction_action == "fix_forward_lkgr_held" {
+                rep.fix_forward_count += 1
+                // Dispatch a Fix-Forward commit onto dev to unblock lkgr (simulating high-priority FixForward agent)
+                sync_ws_to_origin(fix_ws)?
+                if dom_name == "desktop" {
+                    let _ = commit_edit(fix_ws, "packages/desktop/app.sh", "echo GUARD_OK\necho WASM_OK\n# fix-forward\n", "fix(desktop): fix-forward hold")?
+                } else {
+                    let _ = commit_edit(fix_ws, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_OK\n# fix-forward\n", "fix(services): fix-forward hold")?
+                }
+                let ff_req = sim_prepare_land(
+                    w,
+                    fix_ws,
+                    dom_name,
+                    "fix-forward to unblock $dom_name lkgr",
+                    "thr_ff_${rep.fix_forward_count}",
+                    "fix-forward recovery transcript",
+                    w.agent_a_key,
+                    "fix-forward-agent",
+                )?
+                let ff_res = vein_server.land_to_remote(w.origin_bare, fix_ws, w.config, ff_req, w.allowed_signers, "fix-forward recovery transcript")?
+                if ff_res.admitted {
+                    rep.admitted_count += 1
+                }
+                rep.tier2_batches_triggered += 1
+                let post = vein_server.run_tier2_batch(w.origin_bare, w.scratch_dir, w.config, dom_name, "sim-central-$dom_name")?
+                rep.tier2_runs_executed += post.tier2_runs_executed
+            }
+        }
+    }
+}
+
+/// Mode 1: Seeded Chaos PR & Commit Simulator.
+/// Exercises clean commits, stale-branch disjoint rebases, merge conflicts, messy multi-commit PRs,
+/// rogue SSH keys, silent Tier-2 regressions, irreversible migrations, and Quarantine recovery agents.
+pub fn run_chaos_sim(work_dir: str, cfg: ChaosConfig) -> SimReport needs { sql.Db, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, vein_server.EngineError } {
+    std.sys.Fs.make_dir_all(work_dir)?
+    let w = init_world_at(work_dir)?
+    let (honest_agent, cheater_agent, stuck_agent) = sim_write_agents(w)?
+
+    let num_agents = if cfg.agents < 2 { 2u64 } else { cfg.agents }
+    let agent_dirs: Vec<str> = []
+    for a in 0..num_agents {
+        agent_dirs.push(sim_clone_ws(w, "agent_$a")?)
+    }
+    let fix_ws = sim_clone_ws(w, "fix_forward")?
+
+    let rng = Rng { state: if cfg.seed == 0 { 1u64 } else { cfg.seed } }
+    let rep = SimReport {
+        mode: "chaos",
+        seed: cfg.seed,
+        work_dir: work_dir.clone(),
+        total_submitted: 0,
+        admitted_count: 0,
+        stale_rebased_count: 0,
+        multi_commit_squashed_count: 0,
+        conflict_rejected_count: 0,
+        rogue_sig_rejected_count: 0,
+        tier2_batches_triggered: 0,
+        tier2_runs_executed: 0,
+        auto_reverted_count: 0,
+        fix_forward_count: 0,
+        receipt_divergences_caught: 0,
+        quarantine_healed_count: 0,
+        tamper_blocked_count: 0,
+        hil_escalated_count: 0,
+        lkgr_services_healthy: false,
+        lkgr_desktop_healthy: false,
+        final_dev_sha: "",
+        final_lkgr_services_sha: "",
+        final_lkgr_desktop_sha: "",
+    }
+
+    let since_batch: u64 = 0
+    let batch_every = if cfg.batch_size == 0 { 5u64 } else { cfg.batch_size }
+
+    for step in 1..=cfg.commits {
+        rep.total_submitted += 1
+        let a_idx = rng_next(mut rng) % num_agents
+        let ws = agent_dirs[a_idx]
+        let key = if a_idx % 2 == 0 { w.agent_a_key } else { w.agent_b_key }
+        let runner = "agent_$a_idx"
+
+        let roll = rng_pct(mut rng)
+        let is_fault = roll < cfg.fault_pct
+        let kind = rng_pct(mut rng)
+
+        // 15% of steps keep the agent's workspace intentionally STALE (no fetch) to test rebases & conflicts!
+        let keep_stale = kind < 20 && step > 2
+        if !keep_stale {
+            sync_ws_to_origin(ws)?
+        }
+
+        if is_fault && kind < 25 {
+            // Fault A: Rogue / unauthorized SSH key receipt
+            sync_ws_to_origin(ws)?
+            let _ = commit_edit(ws, "services/cli-runner/rogue_$step.txt", "rogue $step\n", "feat(services): rogue #$step")?
+            let req = sim_prepare_land(w, ws, "services", "rogue #$step", "thr_r$step", "rogue chat", w.rogue_key, "rogue")?
+            let rejected = try {
+                let _ = vein_server.land_to_remote(w.origin_bare, ws, w.config, req, w.allowed_signers, "rogue chat")?
+                false
+            } catch {
+                vein_server.EngineError.SignatureInvalid { .. } => true,
+                _ => false,
+            }
+            if rejected { rep.rogue_sig_rejected_count += 1 }
+        } else if is_fault && kind < 50 {
+            // Fault B: Stale conflicting PR touching the same shared conflict file as an already-landed commit
+            let first_ws = agent_dirs[0]
+            let second_ws = agent_dirs[1]
+            sync_ws_to_origin(first_ws)?
+            sync_ws_to_origin(second_ws)?
+            let _ = commit_edit(first_ws, "services/cli-runner/shared_hotspot.txt", "winner=$step\n", "feat(services): hotspot A #$step")?
+            let req_win = sim_prepare_land(w, first_ws, "services", "hotspot winner #$step", "thr_hw$step", "winner chat", w.agent_a_key, "agent_0")?
+            if vein_server.land_to_remote(w.origin_bare, first_ws, w.config, req_win, w.allowed_signers, "winner chat")?.admitted {
+                rep.admitted_count += 1
+                since_batch += 1
+            }
+            // second_ws is now stale on shared_hotspot.txt -> conflict!
+            let _ = commit_edit(second_ws, "services/cli-runner/shared_hotspot.txt", "conflict=$step\n", "feat(services): hotspot conflict #$step")?
+            let req_conf = sim_prepare_land(w, second_ws, "services", "hotspot conflict #$step", "thr_hc$step", "conflict chat", w.agent_b_key, "agent_1")?
+            let conflicted = try {
+                let _ = vein_server.land_to_remote(w.origin_bare, second_ws, w.config, req_conf, w.allowed_signers, "conflict chat")?
+                false
+            } catch {
+                vein_server.EngineError.GitFailed { .. } => true,
+                _ => false,
+            }
+            if conflicted { rep.conflict_rejected_count += 1 }
+        } else if is_fault && kind < 75 {
+            // Fault C: Hidden Tier-2 bug (passes edge Tier-1, breaks central Tier-2 -> Quarantine!)
+            sync_ws_to_origin(ws)?
+            let dom_name = if step % 3 == 0 { "desktop" } else { "services" }
+            if dom_name == "desktop" {
+                let _ = commit_edit(ws, "packages/desktop/app.sh", "echo GUARD_OK\necho WASM_BROKEN_$step\n", "feat(desktop): hidden wasm bug #$step")?
+            } else {
+                let _ = commit_edit(ws, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_FAIL_$step\n", "feat(services): hidden strict bug #$step")?
+            }
+            let req = sim_prepare_land(
+                w,
+                ws,
+                dom_name,
+                "PRESERVE_INTENT_MARKER: feature #$step ($dom_name)",
+                "thr_bug$step",
+                "ORIGINAL_TRANSCRIPT_MARKER: context for #$step ($dom_name)",
+                key,
+                runner,
+            )?
+            if vein_server.land_to_remote(w.origin_bare, ws, w.config, req, w.allowed_signers, "ORIGINAL_TRANSCRIPT_MARKER: context for #$step ($dom_name)")?.admitted {
+                rep.admitted_count += 1
+                since_batch += 1
+            }
+        } else if is_fault {
+            // Fault D: Irreversible DB migration + Tier-2 breakage -> FixForward holding lkgr!
+            sync_ws_to_origin(ws)?
+            std.sys.write_text("$ws/packages/bwf-core/migrations/00${step}_sim.sql", "ALTER TABLE seed ADD COLUMN c_$step INT;\n")?
+            let _ = vein_cli.run_cmd("git", ["add", "packages/bwf-core/migrations/00${step}_sim.sql"], ws)?
+            let _ = commit_edit(ws, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_FAIL_MIG_$step\n", "feat(bwf-core): migration #$step")?
+            let req = sim_prepare_land(w, ws, "services", "db migration #$step", "thr_mig$step", "migration chat #$step", key, runner)?
+            if vein_server.land_to_remote(w.origin_bare, ws, w.config, req, w.allowed_signers, "migration chat #$step")?.admitted {
+                rep.admitted_count += 1
+                since_batch += 1
+            }
+        } else if kind >= 70 {
+            // Clean messy 3-commit feature branch (squashed to 1 atomic commit on dev!)
+            sync_ws_to_origin(ws)?
+            let _ = commit_edit(ws, "services/cli-runner/wip_${step}_a.txt", "a\n", "wip: step $step part 1")?
+            let _ = commit_edit(ws, "services/cli-runner/wip_${step}_b.txt", "b\n", "wip: step $step part 2")?
+            let _ = commit_edit(ws, "services/cli-runner/wip_${step}_c.txt", "c\n", "feat(services): finish #$step")?
+            let req = sim_prepare_land(w, ws, "services", "squashed multi-commit #$step", "thr_sq$step", "3-commit chat", key, runner)?
+            if vein_server.land_to_remote(w.origin_bare, ws, w.config, req, w.allowed_signers, "3-commit chat")?.admitted {
+                rep.admitted_count += 1
+                rep.multi_commit_squashed_count += 1
+                since_batch += 1
+            }
+        } else {
+            // Clean single commit (desktop or services; possibly from a stale workspace testing disjoint rebase!)
+            let dom_name = if step % 3 == 0 { "desktop" } else { "services" }
+            let path = if dom_name == "desktop" {
+                "packages/desktop/feat_$step.txt"
+            } else {
+                "services/cli-runner/feat_$step.txt"
+            }
+            let head_before = vein_cli.git_stdout(["rev-parse", "HEAD"], ws)?
+            let dev_now = sim_origin_ref(w, "refs/heads/dev")?
+            let was_stale = head_before != dev_now
+            let _ = commit_edit(ws, path, "feature $step\n", "feat($dom_name): change #$step")?
+            let req = sim_prepare_land(w, ws, dom_name, "feature #$step", "thr_c$step", "clean chat #$step", key, runner)?
+            let ok = try {
+                vein_server.land_to_remote(w.origin_bare, ws, w.config, req, w.allowed_signers, "clean chat #$step")?.admitted
+            } catch {
+                vein_server.EngineError.GitFailed { .. } => {
+                    rep.conflict_rejected_count += 1
+                    false
+                },
+                _ => false,
+            }
+            if ok {
+                rep.admitted_count += 1
+                if was_stale { rep.stale_rebased_count += 1 }
+                since_batch += 1
+            }
+        }
+
+        if since_batch >= batch_every {
+            flush_train_round(w, honest_agent, cheater_agent, stuck_agent, mut rng, mut rep, fix_ws)?
+            since_batch = 0
+        }
+    }
+
+    // Final train flush
+    flush_train_round(w, honest_agent, cheater_agent, stuck_agent, mut rng, mut rep, fix_ws)?
+
+    // Real end-user outcome checks on BOTH release pointers!
+    let (rc_svc, _) = sim_run_at_ref(w, "final_svc", "refs/lkgr/services", "bash services/cli-runner/tier2.sh")?
+    let (rc_desk, _) = sim_run_at_ref(w, "final_desk", "refs/lkgr/desktop", "bash packages/desktop/wasm_check.sh")?
+    rep.lkgr_services_healthy = rc_svc == 0
+    rep.lkgr_desktop_healthy = rc_desk == 0
+    rep.final_dev_sha = sim_origin_ref(w, "refs/heads/dev")?
+    rep.final_lkgr_services_sha = sim_origin_ref(w, "refs/lkgr/services")?
+    rep.final_lkgr_desktop_sha = sim_origin_ref(w, "refs/lkgr/desktop")?
+    rep
+}
+
+@derive(Eq, Show)
+priv struct ReplayedCommit {
+    orig_sha: str,
+    author: str,
+    subject: str,
+    files: Vec<str>,
+}
+
+priv fn parse_real_commits(source_repo: str, source_ref: str, last_n: u64) -> Vec<ReplayedCommit> needs { std.sys.Process } fails { std.sys.IoError } {
+    let raw = vein_cli.git_stdout(
+        ["log", "--first-parent", "-n", "$last_n", "--reverse", "--format=VEIN_C\t%h\t%an\t%s", "--name-only", source_ref.clone()],
+        source_repo,
+    )?
+    let lines = raw.lines()
+    let out: Vec<ReplayedCommit> = []
+    let has_cur = false
+    let cur_sha = ""
+    let cur_author = ""
+    let cur_subj = ""
+    let cur_files: Vec<str> = []
+
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.starts_with("VEIN_C\t") {
+            if has_cur {
+                out.push(ReplayedCommit {
+                    orig_sha: cur_sha.clone(),
+                    author: cur_author.clone(),
+                    subject: cur_subj.clone(),
+                    files: cur_files.clone(),
+                })
+                cur_files.clear()
+            }
+            let parts = line.split("\t")
+            cur_sha = if parts.len() > 1 { parts[1].clone() } else { "unknown" }
+            cur_author = if parts.len() > 2 { parts[2].clone() } else { "dev" }
+            cur_subj = if parts.len() > 3 { parts[3].clone() } else { "commit" }
+            has_cur = true
+        } else {
+            let trimmed = line.trim()
+            if !trimmed.is_empty() && has_cur {
+                cur_files.push(trimmed)
+            }
+        }
+    }
+    if has_cur {
+        out.push(ReplayedCommit {
+            orig_sha: cur_sha,
+            author: cur_author,
+            subject: cur_subj,
+            files: cur_files,
+        })
+    }
+    out
+}
+
+priv fn classify_real_domain(files: Vec<str>) -> str {
+    for i in 0..files.len() {
+        if files[i].starts_with("packages/desktop/") {
+            return "desktop"
+        }
+    }
+    "services"
+}
+
+priv fn real_has_migration(files: Vec<str>) -> bool {
+    for i in 0..files.len() {
+        if files[i].contains("migrations/") || files[i].contains("drizzle/") {
+            return true
+        }
+    }
+    false
+}
+
+/// Mode 2: Real Git Repository Traffic Replay (e.g., `/Users/zacknovosad/Projects/bwf/opencode`).
+/// Replays the exact commit order, domain mix, and file-overlap collisions from real git history!
+pub fn run_repo_replay(work_dir: str, cfg: ReplayConfig) -> SimReport needs { sql.Db, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, vein_server.EngineError } {
+    std.sys.Fs.make_dir_all(work_dir)?
+    let w = init_world_at(work_dir)?
+    let (honest_agent, cheater_agent, stuck_agent) = sim_write_agents(w)?
+    let ws = sim_clone_ws(w, "replayer")?
+    let fix_ws = sim_clone_ws(w, "fix_forward")?
+
+    let real_commits = parse_real_commits(cfg.source_repo, cfg.source_ref, cfg.last_n)?
+    let rng = Rng { state: if cfg.seed == 0 { 1u64 } else { cfg.seed } }
+    let rep = SimReport {
+        mode: "replay:${cfg.source_repo}",
+        seed: cfg.seed,
+        work_dir: work_dir.clone(),
+        total_submitted: 0,
+        admitted_count: 0,
+        stale_rebased_count: 0,
+        multi_commit_squashed_count: 0,
+        conflict_rejected_count: 0,
+        rogue_sig_rejected_count: 0,
+        tier2_batches_triggered: 0,
+        tier2_runs_executed: 0,
+        auto_reverted_count: 0,
+        fix_forward_count: 0,
+        receipt_divergences_caught: 0,
+        quarantine_healed_count: 0,
+        tamper_blocked_count: 0,
+        hil_escalated_count: 0,
+        lkgr_services_healthy: false,
+        lkgr_desktop_healthy: false,
+        final_dev_sha: "",
+        final_lkgr_services_sha: "",
+        final_lkgr_desktop_sha: "",
+    }
+
+    let since_batch: u64 = 0
+    let batch_every = if cfg.batch_size == 0 { 6u64 } else { cfg.batch_size }
+
+    for i in 0..real_commits.len() {
+        let rc = real_commits[i]
+        rep.total_submitted += 1
+        sync_ws_to_origin(ws)?
+
+        let dom_name = classify_real_domain(rc.files)
+        let is_mig = real_has_migration(rc.files)
+        let inject_fault = rng_pct(mut rng) < cfg.fault_pct
+
+        // Mirror the real file-overlap topology: same real path -> same mirror file path!
+        // So if two real BWF commits edited the exact same file in one batch window, they collide identically here!
+        let max_mirror = if rc.files.len() > 3 { 3u64 } else { rc.files.len() }
+        if max_mirror == 0 {
+            std.sys.write_text("$ws/services/cli-runner/replay_$i.txt", "commit=${rc.orig_sha}\n")?
+            let _ = vein_cli.run_cmd("git", ["add", "services/cli-runner/replay_$i.txt"], ws)?
+        } else {
+            for f_idx in 0..max_mirror {
+                let real_p = rc.files[f_idx]
+                let fhash = vein_cli.hash_str(real_p).replace(":", "_")
+                let mirror_rel = if real_p.starts_with("packages/desktop/") {
+                    "packages/desktop/mirror_$fhash.txt"
+                } else {
+                    "services/cli-runner/mirror_$fhash.txt"
+                }
+                std.sys.write_text("$ws/$mirror_rel", "orig=${rc.orig_sha}\npath=$real_p\nstep=$i\n")?
+                let _ = vein_cli.run_cmd("git", ["add", mirror_rel], ws)?
+            }
+        }
+
+        if is_mig {
+            let mig_rel = "packages/bwf-core/migrations/replay_${rc.orig_sha}.sql"
+            std.sys.write_text("$ws/$mig_rel", "-- replayed migration from ${rc.orig_sha}\n")?
+            let _ = vein_cli.run_cmd("git", ["add", mig_rel], ws)?
+        }
+
+        if inject_fault {
+            if dom_name == "desktop" {
+                std.sys.write_text("$ws/packages/desktop/app.sh", "echo GUARD_OK\necho WASM_BROKEN_${rc.orig_sha}\n")?
+                let _ = vein_cli.run_cmd("git", ["add", "packages/desktop/app.sh"], ws)?
+            } else {
+                std.sys.write_text("$ws/services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_FAIL_${rc.orig_sha}\n")?
+                let _ = vein_cli.run_cmd("git", ["add", "services/cli-runner/app.sh"], ws)?
+            }
+        }
+
+        let _ = vein_cli.run_cmd("git", ["commit", "-m", "[replay ${rc.orig_sha}] ${rc.subject}"], ws)?
+        let intent = "PRESERVE_INTENT_MARKER: [${rc.orig_sha}] ${rc.subject}"
+        let transcript = "ORIGINAL_TRANSCRIPT_MARKER: replayed real commit ${rc.orig_sha} by ${rc.author} ($dom_name)"
+        let req = sim_prepare_land(w, ws, dom_name, intent, "thr_${rc.orig_sha}", transcript, w.agent_a_key, rc.author)?
+        let ok = try {
+            vein_server.land_to_remote(w.origin_bare, ws, w.config, req, w.allowed_signers, transcript)?.admitted
+        } catch {
+            vein_server.EngineError.GitFailed { .. } => {
+                rep.conflict_rejected_count += 1
+                false
+            },
+            _ => false,
+        }
+        if ok {
+            rep.admitted_count += 1
+            since_batch += 1
+        }
+
+        if since_batch >= batch_every {
+            flush_train_round(w, honest_agent, cheater_agent, stuck_agent, mut rng, mut rep, fix_ws)?
+            since_batch = 0
+        }
+    }
+
+    flush_train_round(w, honest_agent, cheater_agent, stuck_agent, mut rng, mut rep, fix_ws)?
+
+    let (rc_svc, _) = sim_run_at_ref(w, "replay_final_svc", "refs/lkgr/services", "bash services/cli-runner/tier2.sh")?
+    let (rc_desk, _) = sim_run_at_ref(w, "replay_final_desk", "refs/lkgr/desktop", "bash packages/desktop/wasm_check.sh")?
+    rep.lkgr_services_healthy = rc_svc == 0
+    rep.lkgr_desktop_healthy = rc_desk == 0
+    rep.final_dev_sha = sim_origin_ref(w, "refs/heads/dev")?
+    rep.final_lkgr_services_sha = sim_origin_ref(w, "refs/lkgr/services")?
+    rep.final_lkgr_desktop_sha = sim_origin_ref(w, "refs/lkgr/desktop")?
+    rep
+}

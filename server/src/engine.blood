@@ -1,0 +1,1507 @@
+namespace vein_server
+
+/// Typed failure for unimplemented or failing Vein engine operations.
+@derive(Eq, Show)
+pub enum EngineError {
+    NotImplemented { feature: str },
+    SignatureInvalid { detail: str },
+    TestTampered { detail: str },
+    GitFailed { detail: str },
+    CheckFailed { detail: str },
+    StoreFailed { detail: str },
+}
+
+/// Live server runtime configuration binding the HTTP control plane to a real bare Git remote.
+@derive(Eq, Show)
+pub struct ServerRuntime {
+    pub origin_bare: str,
+    pub config: vein_core.TrainConfig,
+    pub allowed_signers: str,
+    pub scratch_dir: str,
+    pub quarantine_agent: str,
+    pub central_runner_id: str,
+    pub allow_unsigned_dev: bool,
+}
+
+/// Outcome of a central Tier-2 rolling batch verification + optional culprit bisection.
+@derive(Eq, Show)
+pub struct BatchRunOutcome {
+    pub domain: str,
+    pub passed: bool,
+    pub lkgr_sha: str,
+    pub batches_checked: u64,
+    pub tier2_runs_executed: u64,
+    pub culprit_bundle_id: str,
+    pub culprit_commit_sha: str,
+    pub extraction_action: str,
+    pub receipt_diverged: bool,
+}
+
+/// Outcome of deciding and executing clean auto-revert vs fix-forward hold.
+@derive(Eq, Show)
+pub struct ExtractionOutcome {
+    pub bundle_id: str,
+    pub reverted: bool,
+    pub revert_commit_sha: str,
+    pub new_state: vein_core.BundleState,
+    pub reason: str,
+}
+
+/// Outcome of one Quarantine recovery turn by a repair agent.
+@derive(Eq, Show)
+pub struct RecoveryOutcome {
+    pub bundle_id: str,
+    pub final_state: vein_core.BundleState,
+    pub fix_attempts: u64,
+    pub relanded_commit_sha: str,
+    pub test_tamper_blocked: bool,
+    pub detail: str,
+}
+
+@derive(Eq, Show)
+priv struct ProcOut {
+    exit_code: i64,
+    elapsed_ms: u64,
+    stdout: str,
+    stderr: str,
+}
+
+priv fn eng_hex_digit(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let idx = n & 15u64
+    digits[idx..(idx + 1)].clone()
+}
+
+priv fn eng_u64_hex(v: u64) -> str {
+    let out = ""
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        out.push(eng_hex_digit(v >> shift))
+    }
+    out
+}
+
+priv fn eng_hash(s: str) -> str {
+    let h = std.hash.Xxh64.new(0u64)
+    let bytes = std.bytes.of_str(s)
+    h.update(bytes.view_of())
+    "xxh64:${eng_u64_hex(h.finish())}"
+}
+
+priv fn eng_tail(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let start = s.floor_char_boundary(s.len() - max_bytes)
+    s[start..s.len()].clone()
+}
+
+priv fn eng_exit_i64(ex: std.sys.Exit) -> i64 {
+    match ex {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { number } => 128 + number.to_i64(),
+        std.sys.Exit.Unknown => 1,
+    }
+}
+
+priv fn eng_run(program: str, args: Vec<str>, cwd: str) -> ProcOut needs { std.sys.Process } fails { EngineError } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        ProcOut {
+            exit_code: eng_exit_i64(out.status),
+            elapsed_ms: out.elapsed_ms,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        }
+    } catch {
+        std.sys.Nonzero { output } => ProcOut {
+            exit_code: eng_exit_i64(output.status),
+            elapsed_ms: output.elapsed_ms,
+            stdout: output.stdout,
+            stderr: output.stderr,
+        },
+        std.sys.IoError { .. } => fail EngineError.GitFailed { detail: "failed to spawn $program" },
+    }
+}
+
+priv fn eng_git_ok(args: Vec<str>, cwd: str) -> str needs { std.sys.Process } fails { EngineError } {
+    let r = eng_run("git", args, cwd)?
+    if r.exit_code != 0 {
+        fail EngineError.GitFailed { detail: eng_tail("${r.stdout}\n${r.stderr}", 512u64) }
+    }
+    r.stdout.trim()
+}
+
+priv fn eng_is_test_path(line: str) -> bool {
+    line.contains("test")
+        || line.contains("spec")
+        || line.contains("guardrails")
+        || line.contains("tier1")
+        || line.contains("tier2")
+        || line.contains("wasm_check")
+}
+
+priv fn eng_tree_test_suite_sha_at(repo_dir: str, rev: str) -> str needs { std.sys.Process } fails { EngineError } {
+    let tree_listing = eng_git_ok(["ls-tree", "-r", rev.clone()], repo_dir)?
+    let lines = tree_listing.lines()
+    let kept = ""
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if eng_is_test_path(line) {
+            kept.push(line)
+            kept.push("\n")
+        }
+    }
+    if kept.is_empty() {
+        return eng_hash("no-tests:$tree_listing")
+    }
+    eng_hash(kept)
+}
+
+priv fn eng_tree_test_suite_sha(repo_dir: str) -> str needs { std.sys.Process } fails { EngineError } {
+    eng_tree_test_suite_sha_at(repo_dir, "HEAD")?
+}
+
+priv fn eng_worktree_test_suite_sha(repo_dir: str) -> str needs { std.sys.Process, std.sys.Fs } fails { EngineError } {
+    // Hash actual on-disk contents of every tracked + untracked test/check file so edits before `git add` are caught!
+    let ls = eng_git_ok(["ls-files", "-co", "--exclude-standard"], repo_dir)?
+    let lines = ls.lines()
+    let acc = ""
+    for i in 0..lines.len() {
+        let p = lines[i].trim()
+        if !p.is_empty() && eng_is_test_path(p) {
+            let body = try { std.sys.Fs.read_text("$repo_dir/$p")? } catch { _ => "<deleted>" }
+            acc.push("$p:${eng_hash(body)}\n")
+        }
+    }
+    eng_hash(acc)
+}
+
+priv fn eng_find_domain(cfg: vein_core.TrainConfig, name: str) -> vein_core.DomainConfig fails { EngineError } {
+    for i in 0..cfg.domains.len() {
+        if cfg.domains[i].name == name {
+            return cfg.domains[i].clone()
+        }
+    }
+    fail EngineError.CheckFailed { detail: "unknown domain: $name" }
+}
+
+priv fn eng_write_file(path: str, text: str) needs { std.sys.Fs } fails { EngineError } {
+    try { std.sys.write_text(path, text)? } catch {
+        std.sys.IoError { .. } => fail EngineError.GitFailed { detail: "failed to write $path" }
+    }
+}
+
+priv fn eng_mkdir_all(path: str) needs { std.sys.Fs } fails { EngineError } {
+    try { std.sys.Fs.make_dir_all(path)? } catch {
+        std.sys.IoError { .. } => fail EngineError.GitFailed { detail: "failed to mkdir $path" }
+    }
+}
+
+priv fn eng_rm_rf(path: str) needs { std.sys.Process } {
+    let _ = try { eng_run("rm", ["-rf", path.clone()], "")? } catch { _ => ProcOut { exit_code: 0, elapsed_ms: 0, stdout: "", stderr: "" } }
+}
+
+priv fn eng_mktemp_dir(prefix: str) -> str needs { std.sys.Process } fails { EngineError } {
+    let mk = eng_run("mktemp", ["-d", "/tmp/${prefix}-XXXXXX"], "")?
+    if mk.exit_code != 0 {
+        fail EngineError.GitFailed { detail: "mktemp -d failed for $prefix" }
+    }
+    mk.stdout.trim()
+}
+
+/// 1. Cryptographically verify an edge/harness/central receipt signature using OpenSSH
+///    (`ssh-keygen -Y find-principals` + `ssh-keygen -Y verify` against `allowed_signers_path`).
+pub fn verify_ssh_receipt(
+    receipt: vein_core.CheckReceipt,
+    allowed_signers_path: str,
+) -> bool needs { std.sys.Process, std.sys.Fs } fails { EngineError } {
+    let prefix = "ssh-ed25519:"
+    if !receipt.signature.starts_with(prefix) {
+        return false
+    }
+    let armor = receipt.signature[prefix.len()..receipt.signature.len()].clone()
+    if !armor.contains("BEGIN SSH SIGNATURE") {
+        return false
+    }
+
+    let payload = vein_core.receipt_signing_payload(receipt)
+    let tmp_dir = eng_mktemp_dir("vein-vfy")?
+    defer { eng_rm_rf(tmp_dir) }
+    let payload_file = "$tmp_dir/payload.txt"
+    let sig_file = "$tmp_dir/payload.txt.sig"
+
+    eng_write_file(payload_file, payload)?
+    eng_write_file(sig_file, armor)?
+
+    // Find authorized principal matching this SSH signature in allowed_signers
+    let fp = eng_run("ssh-keygen", ["-Y", "find-principals", "-f", allowed_signers_path.clone(), "-s", sig_file.clone()], "")?
+    if fp.exit_code != 0 {
+        return false
+    }
+    let principals = fp.stdout.trim().lines()
+    if principals.is_empty() {
+        return false
+    }
+    let principal = principals[0].trim()
+    if principal.is_empty() {
+        return false
+    }
+
+    // Cryptographically verify signature against exact canonical payload bytes (argv-safe)
+    let vfy = eng_run(
+        "/bin/sh",
+        [
+            "-c",
+            "ssh-keygen -Y verify -f \"$1\" -I \"$2\" -n vein-receipt -s \"$3\" < \"$4\"",
+            "--",
+            allowed_signers_path.clone(),
+            principal,
+            sig_file.clone(),
+            payload_file.clone(),
+        ],
+        "",
+    )?
+    vfy.exit_code == 0
+}
+
+/// 2. Full Admission Gate + Git remote landing:
+///    - Cryptographically verifies every receipt against `allowed_signers_path`
+///    - Verifies actual `tree_sha` and `test_suite_sha` directly from `worktree_dir`
+///    - Runs `vein_core.evaluate_admission`
+///    - Squashes & 3-way merges onto latest `origin_bare` trunk (handling stale branches & messy WIP branches,
+///      rejecting merge conflicts without mutating `origin_bare`)
+///    - Stamps `Vein-Bundle:` trailer, pushes `origin/<trunk>`, and persists full transcript into `refs/context/<id>`
+///    - Saves admitted bundle + receipts into `sql.Db`
+pub fn land_to_remote(
+    origin_bare: str,
+    worktree_dir: str,
+    cfg: vein_core.TrainConfig,
+    req: vein_core.LandRequest,
+    allowed_signers_path: str,
+    full_transcript: str,
+) -> vein_core.LandResponse needs { sql.Db, std.sys.Process, std.sys.Fs } fails { EngineError } {
+    // A. Verify cryptographic OpenSSH signature on every submitted receipt
+    for i in 0..req.receipts.len() {
+        let valid_sig = verify_ssh_receipt(req.receipts[i], allowed_signers_path)?
+        if !valid_sig {
+            fail EngineError.SignatureInvalid { detail: "invalid or unauthorized SSH receipt signature for ${req.receipts[i].check_name}" }
+        }
+    }
+
+    // B. Verify actual git tree_sha and test_suite_sha on disk match the claimed bundle
+    let actual_tree = eng_git_ok(["rev-parse", "HEAD^{tree}"], worktree_dir)?
+    if actual_tree != req.bundle.tree_sha {
+        fail EngineError.TestTampered { detail: "tree_sha mismatch between git HEAD and submitted bundle" }
+    }
+    let actual_test_sha = eng_tree_test_suite_sha(worktree_dir)?
+    if actual_test_sha != req.bundle.test_suite_sha {
+        fail EngineError.TestTampered { detail: "test_suite_sha mismatch between git tree and submitted bundle" }
+    }
+
+    // C. Pure Admission Policy Gate
+    let decision = vein_core.evaluate_admission(req.bundle, req.required_checks, req.receipts)
+    match decision {
+        vein_core.AdmissionDecision.NeedChecks { missing } => {
+            return vein_core.LandResponse {
+                admitted: false,
+                bundle_id: req.bundle.id.clone(),
+                state: .PendingAdmission,
+                reason: "run missing Tier-1 checks on your compute and re-submit signed receipts",
+                missing_checks: missing,
+            }
+        },
+        vein_core.AdmissionDecision.Reject { reason } => {
+            return vein_core.LandResponse {
+                admitted: false,
+                bundle_id: req.bundle.id.clone(),
+                state: .Rejected,
+                reason,
+                missing_checks: [],
+            }
+        },
+        vein_core.AdmissionDecision.Admit => (),
+    }
+
+    // D. Isolated server-side staging worktree: squash + 3-way merge onto latest origin/<trunk>
+    let stage_root = eng_mktemp_dir("vein-stage")?
+    let stage_dir = "$stage_root/repo"
+    defer { eng_rm_rf(stage_root) }
+
+    let _ = eng_git_ok(["clone", "-b", cfg.trunk.clone(), origin_bare.clone(), stage_dir.clone()], "")?
+    let _ = eng_git_ok(["config", "user.name", req.bundle.context.author.clone()], stage_dir)?
+    let _ = eng_git_ok(["config", "user.email", "${req.bundle.context.author}@vein.local"], stage_dir)?
+    let _ = eng_git_ok(["fetch", worktree_dir.clone(), "HEAD:refs/remotes/candidate/head"], stage_dir)?
+
+    // Squash all WIP commits from candidate branch onto latest trunk tip; fails cleanly on conflict!
+    let merge_res = eng_run("git", ["merge", "--squash", "refs/remotes/candidate/head"], stage_dir)?
+    if merge_res.exit_code != 0 {
+        fail EngineError.GitFailed { detail: "merge conflict landing ${req.bundle.id}: ${eng_tail(merge_res.stdout, 256u64)}" }
+    }
+
+    // Commit single atomic squashed change with Vein provenance trailers
+    let msg = "${req.bundle.context.intent}\n\nVein-Bundle: ${req.bundle.id}\nVein-Domain: ${req.bundle.domain}\nVein-Thread: ${req.bundle.context.thread_id}\n"
+    let _ = eng_git_ok(["commit", "-m", msg], stage_dir)?
+    let landed_sha = eng_git_ok(["rev-parse", "HEAD"], stage_dir)?
+    let landed_parent = eng_git_ok(["rev-parse", "HEAD^"], stage_dir)?
+    let landed_tree = eng_git_ok(["rev-parse", "HEAD^{tree}"], stage_dir)?
+
+    // Push atomically to origin/<trunk>
+    let _ = eng_git_ok(["push", origin_bare.clone(), "HEAD:refs/heads/${cfg.trunk}"], stage_dir)?
+
+    // E. Persist Layer-0 full conversation transcript as a Git blob at refs/context/<bundle_id>
+    let ctx_file = "$stage_dir/.vein_ctx_payload"
+    eng_write_file(ctx_file, full_transcript)?
+    let blob_sha = eng_git_ok(["hash-object", "-w", ctx_file.clone()], origin_bare)?
+    let _ = eng_git_ok(["update-ref", "refs/context/${req.bundle.id}", blob_sha], origin_bare)?
+
+    // Sync submitting worktree to the squashed commit on origin/<trunk> so sequential landings stay linear
+    let _ = eng_run("git", ["fetch", "origin", cfg.trunk.clone()], worktree_dir)?
+    let _ = eng_run("git", ["reset", "--hard", "FETCH_HEAD"], worktree_dir)?
+
+    // F. Persist admitted ChangeBundle + receipts into bsqlite
+    let admitted = vein_core.ChangeBundle {
+        id: req.bundle.id.clone(),
+        repo: req.bundle.repo.clone(),
+        domain: req.bundle.domain.clone(),
+        commit_sha: landed_sha,
+        parent_sha: landed_parent,
+        tree_sha: landed_tree.clone(),
+        test_suite_sha: req.bundle.test_suite_sha.clone(),
+        irreversible: req.bundle.irreversible,
+        entangled: req.bundle.entangled,
+        fix_attempts: 0,
+        max_fix_attempts: if req.bundle.max_fix_attempts == 0 { cfg.max_fix_attempts } else { req.bundle.max_fix_attempts },
+        receipt_diverged: false,
+        context: req.bundle.context.clone(),
+        state: .Admitted,
+    }
+    try {
+        save_bundle(admitted)?
+        for i in 0..req.receipts.len() {
+            // Preserve the original receipt plus attach under the admitted bundle ID
+            save_receipt(req.receipts[i])?
+        }
+    } catch {
+        e => fail EngineError.StoreFailed { detail: std.text.show(e) }
+    }
+
+    let landed_sha_out = admitted.commit_sha.clone()
+    vein_core.LandResponse {
+        admitted: true,
+        bundle_id: admitted.id.clone(),
+        commit_sha: landed_sha_out,
+        state: .Admitted,
+        reason: "admitted with verified OpenSSH Tier-1 receipts and refs/context persisted",
+        missing_checks: [],
+    }
+}
+
+priv fn eng_domain_matches_paths(dom: vein_core.DomainConfig, touched: Vec<str>) -> bool {
+    for i in 0..touched.len() {
+        for j in 0..dom.paths.len() {
+            if vein_core.path_matches_pattern(touched[i], dom.paths[j]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn eng_resolve_domain(
+    cfg: vein_core.TrainConfig,
+    touched: Vec<str>,
+    claimed_domain: str,
+) -> vein_core.DomainConfig fails { EngineError } {
+    // Prefer claimed domain if it actually matches at least one touched path.
+    if !claimed_domain.is_empty() {
+        for i in 0..cfg.domains.len() {
+            if cfg.domains[i].name == claimed_domain && eng_domain_matches_paths(cfg.domains[i], touched) {
+                return cfg.domains[i].clone()
+            }
+        }
+    }
+    // Otherwise enforce the first configured domain matching the real Git diff paths.
+    for i in 0..cfg.domains.len() {
+        if eng_domain_matches_paths(cfg.domains[i], touched) {
+            return cfg.domains[i].clone()
+        }
+    }
+    // If touched paths don't match any specific path glob, honor claimed domain or default to domain[0].
+    if !claimed_domain.is_empty() {
+        for i in 0..cfg.domains.len() {
+            if cfg.domains[i].name == claimed_domain {
+                return cfg.domains[i].clone()
+            }
+        }
+    }
+    if !cfg.domains.is_empty() {
+        return cfg.domains[0].clone()
+    }
+    fail EngineError.CheckFailed { detail: "no domains configured in train config" }
+}
+
+priv fn eng_any_irreversible(cfg: vein_core.TrainConfig, touched: Vec<str>) -> bool {
+    for i in 0..touched.len() {
+        if vein_core.is_irreversible_path(touched[i], cfg.irreversible_paths) {
+            return true
+        }
+    }
+    false
+}
+
+/// 2b. HTTP Git-Bundle Admission Gate + Remote Landing:
+///     Accepts a base64-encoded `git bundle` over HTTP, verifies OpenSSH signatures, tree_sha,
+///     test_suite_sha, server-authoritative domain/Tier-1 checks & irreversible paths directly
+///     from the unpacked Git objects, squashes onto origin/<trunk>, writes `refs/context/<id>`,
+///     and persists into bsqlite — with zero reliance on the client's local filesystem.
+pub fn land_git_bundle_to_remote(
+    rt: ServerRuntime,
+    req: vein_core.LandRequest,
+) -> vein_core.LandResponse needs { sql.Db, std.sys.Process, std.sys.Fs } fails { EngineError } {
+    // Round-trip 1 (check discovery): when no receipts are attached yet, return server-authoritative Tier-1 checks.
+    if req.receipts.is_empty() {
+        let dom = eng_resolve_domain(rt.config, [], req.bundle.domain)?
+        if !dom.tier1_checks.is_empty() {
+            return vein_core.LandResponse {
+                admitted: false,
+                bundle_id: req.bundle.id.clone(),
+                commit_sha: "",
+                state: .PendingAdmission,
+                reason: "run missing Tier-1 checks on your compute and re-submit signed receipts",
+                missing_checks: dom.tier1_checks,
+            }
+        }
+    }
+
+    if req.git_bundle_b64.trim().is_empty() {
+        fail EngineError.GitFailed { detail: "missing git_bundle_b64 payload for live remote landing" }
+    }
+
+    // A. Cryptographically verify OpenSSH receipt signatures (unless explicit dev unsigned mode)
+    if !rt.allowed_signers.is_empty() {
+        for i in 0..req.receipts.len() {
+            let valid_sig = verify_ssh_receipt(req.receipts[i], rt.allowed_signers)?
+            if !valid_sig {
+                fail EngineError.SignatureInvalid { detail: "invalid or unauthorized SSH receipt signature for ${req.receipts[i].check_name}" }
+            }
+        }
+    } else if !rt.allow_unsigned_dev {
+        fail EngineError.SignatureInvalid { detail: "server has no allowed_signers configured and unsigned dev mode is disabled" }
+    }
+
+    // B. Decode Git bundle and fetch candidate commits into an isolated server staging clone
+    let stage_root = eng_mktemp_dir("vein-http-stage")?
+    let stage_dir = "$stage_root/repo"
+    let b64_file = "$stage_root/change.bundle.b64"
+    let bundle_file = "$stage_root/change.bundle"
+    defer { eng_rm_rf(stage_root) }
+
+    eng_write_file(b64_file, req.git_bundle_b64)?
+    let dec = eng_run(
+        "/bin/sh",
+        ["-c", "base64 -d < \"$1\" > \"$2\"", "--", b64_file.clone(), bundle_file.clone()],
+        "",
+    )?
+    if dec.exit_code != 0 {
+        fail EngineError.GitFailed { detail: "failed to base64-decode git_bundle_b64: ${eng_tail(dec.stderr, 256u64)}" }
+    }
+
+    let _ = eng_git_ok(["clone", "-b", rt.config.trunk.clone(), rt.origin_bare.clone(), stage_dir.clone()], "")?
+    let _ = eng_git_ok(["config", "user.name", req.bundle.context.author.clone()], stage_dir)?
+    let _ = eng_git_ok(["config", "user.email", "${req.bundle.context.author}@vein.local"], stage_dir)?
+    let _ = eng_git_ok(["fetch", bundle_file.clone(), "HEAD:refs/remotes/candidate/head"], stage_dir)?
+
+    // C. Zero-trust server-side verification of tree_sha, test_suite_sha, touched paths, domain, and irreversibility
+    let actual_tree = eng_git_ok(["rev-parse", "refs/remotes/candidate/head^{tree}"], stage_dir)?
+    if actual_tree != req.bundle.tree_sha {
+        fail EngineError.TestTampered { detail: "tree_sha mismatch between unpacked git bundle and submitted bundle" }
+    }
+    let actual_test_sha = eng_tree_test_suite_sha_at(stage_dir, "refs/remotes/candidate/head")?
+    if actual_test_sha != req.bundle.test_suite_sha {
+        fail EngineError.TestTampered { detail: "test_suite_sha mismatch between unpacked git bundle and submitted bundle" }
+    }
+
+    let base_sha = eng_git_optional(["merge-base", "HEAD", "refs/remotes/candidate/head"], stage_dir)?
+    let diff_raw = if base_sha.is_empty() {
+        eng_git_ok(["ls-tree", "-r", "--name-only", "refs/remotes/candidate/head"], stage_dir)?
+    } else {
+        eng_git_ok(["diff", "--name-only", "$base_sha..refs/remotes/candidate/head"], stage_dir)?
+    }
+    let diff_lines = diff_raw.lines()
+    let touched: Vec<str> = []
+    for i in 0..diff_lines.len() {
+        let trimmed = diff_lines[i].trim()
+        if !trimmed.is_empty() {
+            touched.push(trimmed)
+        }
+    }
+
+    let dom = eng_resolve_domain(rt.config, touched, req.bundle.domain)?
+    let doomed_saved_shape_bad = false
+    for i in 0..req.receipts.len() {
+        let r = req.receipts[i]
+        if r.provider == "doomed"
+            && r.log_tail.contains("saved-shape:")
+            && !r.log_tail.contains("saved-shape: ok")
+        {
+            doomed_saved_shape_bad = true
+        }
+    }
+    let server_irr = req.bundle.irreversible || eng_any_irreversible(rt.config, touched) || doomed_saved_shape_bad
+
+    let checked_bundle = vein_core.ChangeBundle {
+        id: req.bundle.id.clone(),
+        repo: rt.config.repo.clone(),
+        domain: dom.name.clone(),
+        commit_sha: req.bundle.commit_sha.clone(),
+        parent_sha: req.bundle.parent_sha.clone(),
+        tree_sha: actual_tree,
+        test_suite_sha: actual_test_sha,
+        irreversible: server_irr,
+        entangled: false,
+        fix_attempts: 0,
+        max_fix_attempts: if req.bundle.max_fix_attempts == 0 { rt.config.max_fix_attempts } else { req.bundle.max_fix_attempts },
+        receipt_diverged: false,
+        context: req.bundle.context.clone(),
+        state: .PendingAdmission,
+    }
+
+    // D. Pure Admission Policy Gate using server-authoritative `dom.tier1_checks`
+    let decision = vein_core.evaluate_admission(checked_bundle, dom.tier1_checks, req.receipts)
+    match decision {
+        vein_core.AdmissionDecision.NeedChecks { missing } => {
+            return vein_core.LandResponse {
+                admitted: false,
+                bundle_id: checked_bundle.id.clone(),
+                commit_sha: "",
+                state: .PendingAdmission,
+                reason: "run missing Tier-1 checks on your compute and re-submit signed receipts",
+                missing_checks: missing,
+            }
+        },
+        vein_core.AdmissionDecision.Reject { reason } => {
+            return vein_core.LandResponse {
+                admitted: false,
+                bundle_id: checked_bundle.id.clone(),
+                commit_sha: "",
+                state: .Rejected,
+                reason,
+                missing_checks: [],
+            }
+        },
+        vein_core.AdmissionDecision.Admit => (),
+    }
+
+    // E. Squash + 3-way merge onto latest trunk tip; conflicts fail cleanly without touching origin_bare
+    let merge_res = eng_run("git", ["merge", "--squash", "refs/remotes/candidate/head"], stage_dir)?
+    if merge_res.exit_code != 0 {
+        fail EngineError.GitFailed { detail: "merge conflict landing ${checked_bundle.id}: ${eng_tail(merge_res.stdout, 256u64)}" }
+    }
+
+    let msg = "${checked_bundle.context.intent}\n\nVein-Bundle: ${checked_bundle.id}\nVein-Domain: ${checked_bundle.domain}\nVein-Thread: ${checked_bundle.context.thread_id}\n"
+    let _ = eng_git_ok(["commit", "-m", msg], stage_dir)?
+    let landed_sha = eng_git_ok(["rev-parse", "HEAD"], stage_dir)?
+    let landed_parent = eng_git_ok(["rev-parse", "HEAD^"], stage_dir)?
+    let landed_tree = eng_git_ok(["rev-parse", "HEAD^{tree}"], stage_dir)?
+
+    let _ = eng_git_ok(["push", rt.origin_bare.clone(), "HEAD:refs/heads/${rt.config.trunk}"], stage_dir)?
+
+    // F. Persist Layer-0 full conversation transcript as a Git blob at refs/context/<bundle_id>
+    let transcript_body = if !req.full_transcript.is_empty() {
+        req.full_transcript.clone()
+    } else {
+        checked_bundle.context.transcript_preview.clone()
+    }
+    let ctx_file = "$stage_dir/.vein_ctx_payload"
+    eng_write_file(ctx_file, transcript_body)?
+    let blob_sha = eng_git_ok(["hash-object", "-w", ctx_file.clone()], rt.origin_bare)?
+    let _ = eng_git_ok(["update-ref", "refs/context/${checked_bundle.id}", blob_sha], rt.origin_bare)?
+
+    // G. Persist admitted ChangeBundle + verified receipts into bsqlite
+    let admitted = vein_core.ChangeBundle {
+        id: checked_bundle.id.clone(),
+        repo: checked_bundle.repo.clone(),
+        domain: checked_bundle.domain.clone(),
+        commit_sha: landed_sha.clone(),
+        parent_sha: landed_parent,
+        tree_sha: landed_tree,
+        test_suite_sha: checked_bundle.test_suite_sha.clone(),
+        irreversible: checked_bundle.irreversible,
+        entangled: false,
+        fix_attempts: 0,
+        max_fix_attempts: checked_bundle.max_fix_attempts,
+        receipt_diverged: false,
+        context: checked_bundle.context.clone(),
+        state: .Admitted,
+    }
+    try {
+        save_bundle(admitted)?
+        for i in 0..req.receipts.len() {
+            save_receipt(req.receipts[i])?
+        }
+    } catch {
+        e => fail EngineError.StoreFailed { detail: std.text.show(e) }
+    }
+
+    vein_core.LandResponse {
+        admitted: true,
+        bundle_id: admitted.id.clone(),
+        commit_sha: landed_sha,
+        state: .Admitted,
+        reason: "admitted over HTTP with verified Git bundle, Tier-1 receipts, and refs/context persisted",
+        missing_checks: [],
+    }
+}
+
+@derive(Eq, Show)
+priv struct CheckRunSummary {
+    passed: bool,
+    failed_name: str,
+    failed_cmd: str,
+    exit_code: i64,
+    total_ms: u64,
+    combined_log: str,
+    provider: str,
+    verdict_digest: str,
+}
+
+priv fn eng_detect_verdict(stdout: str) -> (str, str) {
+    match vein_core.parse_blood_k2_verdict(stdout) {
+        .Some(meta) => return (meta.provider, meta.verdict_digest),
+        .None => (),
+    }
+    match vein_core.parse_doomed_receipt_json(stdout) {
+        .Some(parsed) => return (parsed.receipt.provider, parsed.receipt.verdict_digest),
+        .None => (),
+    }
+    ("shell", "")
+}
+
+priv fn eng_run_checks(checks: Vec<vein_core.CheckSpec>, workdir: str) -> CheckRunSummary needs { std.sys.Process } fails { EngineError } {
+    let total_ms: u64 = 0
+    let last_provider = "shell"
+    let last_digest = ""
+    for i in 0..checks.len() {
+        let spec = checks[i]
+        let r = eng_run("/bin/sh", ["-c", spec.command.clone()], workdir)?
+        total_ms += r.elapsed_ms
+        let (prov, vdig) = eng_detect_verdict(r.stdout)
+        if prov != "shell" {
+            last_provider = prov
+            last_digest = vdig
+        }
+        if r.exit_code != 0 {
+            return CheckRunSummary {
+                passed: false,
+                failed_name: spec.name.clone(),
+                failed_cmd: spec.command.clone(),
+                exit_code: r.exit_code,
+                total_ms,
+                combined_log: eng_tail("${r.stdout}\n${r.stderr}", 4096u64),
+                provider: last_provider,
+                verdict_digest: last_digest,
+            }
+        }
+    }
+    CheckRunSummary {
+        passed: true,
+        failed_name: "",
+        failed_cmd: "",
+        exit_code: 0,
+        total_ms,
+        combined_log: "all checks passed",
+        provider: last_provider,
+        verdict_digest: last_digest,
+    }
+}
+
+priv fn eng_probe_tier2_at(
+    probe_dir: str,
+    sha: str,
+    dom: vein_core.DomainConfig,
+) -> CheckRunSummary needs { std.sys.Process } fails { EngineError } {
+    let _ = eng_git_ok(["checkout", "--force", "--detach", sha.clone()], probe_dir)?
+    let _ = eng_git_ok(["clean", "-fdx"], probe_dir)?
+    eng_run_checks(dom.tier2_checks, probe_dir)?
+}
+
+priv fn eng_git_optional(args: Vec<str>, cwd: str) -> str needs { std.sys.Process } fails { EngineError } {
+    let r = eng_run("git", args, cwd)?
+    if r.exit_code != 0 { return "" }
+    r.stdout.trim()
+}
+
+priv fn eng_has_edge_pass(receipts: Vec<vein_core.CheckReceipt>) -> bool {
+    for i in 0..receipts.len() {
+        if receipts[i].trust_tier != vein_core.TrustTier.CentralTrusted && receipts[i].exit_code == 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// 3. Central Tier-2 Rolling Batch Verifier + Package-Filtered Culprit Bisector (Slice 2)
+pub fn run_tier2_batch(
+    origin_bare: str,
+    scratch_dir: str,
+    cfg: vein_core.TrainConfig,
+    domain_name: str,
+    central_runner_id: str,
+) -> BatchRunOutcome needs { sql.Db, std.sys.Process, std.sys.Fs } fails { EngineError } {
+    let dom = eng_find_domain(cfg, domain_name)?
+    let dev_sha = eng_git_ok(["rev-parse", "refs/heads/${cfg.trunk}"], origin_bare)?
+    let cur_lkgr = eng_git_optional(["rev-parse", "--verify", dom.lkgr_ref.clone()], origin_bare)?
+
+    eng_mkdir_all(scratch_dir)?
+    let probe_dir = "$scratch_dir/probe_${domain_name}_${eng_hash("$origin_bare:$dev_sha")}"
+    eng_rm_rf(probe_dir)
+    defer { eng_rm_rf(probe_dir) }
+
+    let _ = eng_git_ok(["clone", origin_bare.clone(), probe_dir.clone()], "")?
+
+    // Step 1: Run ONE rolling Tier-2 batch check at the current trunk tip
+    let tier2_runs: u64 = 1
+    let tip_res = eng_probe_tier2_at(probe_dir, dev_sha, dom)?
+
+    if tip_res.passed {
+        // Advance refs/lkgr/<domain> in origin_bare and mark pending domain bundles Verified
+        let pending = try { list_pending_domain_bundles(domain_name)? } catch {
+            e => fail EngineError.StoreFailed { detail: std.text.show(e) }
+        }
+        let _ = eng_git_ok(["update-ref", dom.lkgr_ref.clone(), dev_sha.clone()], origin_bare)?
+        let any_verdict_diverged = false
+        try {
+            set_domain_lkgr(domain_name, dev_sha)?
+            for i in 0..pending.len() {
+                let pb = pending[i]
+                let verified = vein_core.ChangeBundle {
+                    id: pb.id.clone(),
+                    repo: pb.repo.clone(),
+                    domain: pb.domain.clone(),
+                    commit_sha: pb.commit_sha.clone(),
+                    parent_sha: pb.parent_sha.clone(),
+                    tree_sha: pb.tree_sha.clone(),
+                    test_suite_sha: pb.test_suite_sha.clone(),
+                    irreversible: pb.irreversible,
+                    entangled: pb.entangled,
+                    fix_attempts: pb.fix_attempts,
+                    max_fix_attempts: pb.max_fix_attempts,
+                    receipt_diverged: pb.receipt_diverged,
+                    context: pb.context.clone(),
+                    state: .Verified,
+                }
+                save_bundle(verified)?
+            }
+            if !pending.is_empty() {
+                let last = pending[pending.len() - 1]
+                let check_label = if dom.tier2_checks.len() == 1 {
+                    dom.tier2_checks[0].name.clone()
+                } else {
+                    "${domain_name}:tier2"
+                }
+                let pass_rcp = vein_core.CheckReceipt {
+                    id: "rcp_central_pass_${eng_hash("${last.id}:$dev_sha")}",
+                    bundle_id: last.id.clone(),
+                    check_name: check_label,
+                    command: "tier2-batch",
+                    tree_sha: last.tree_sha.clone(),
+                    test_suite_sha: last.test_suite_sha.clone(),
+                    env_fingerprint: "central:$central_runner_id",
+                    exit_code: 0,
+                    duration_ms: tip_res.total_ms,
+                    log_digest: eng_hash("${tip_res.verdict_digest}|${tip_res.combined_log}"),
+                    log_tail: tip_res.combined_log.clone(),
+                    runner_id: central_runner_id.clone(),
+                    trust_tier: .CentralTrusted,
+                    signature: "central-trusted:$central_runner_id",
+                    provider: tip_res.provider.clone(),
+                    verdict_digest: tip_res.verdict_digest.clone(),
+                }
+                let last_edge = load_receipts(last.id)?
+                if vein_core.detect_receipt_divergence(last_edge, pass_rcp) {
+                    any_verdict_diverged = true
+                    let div_bundle = vein_core.ChangeBundle {
+                        id: last.id.clone(),
+                        repo: last.repo.clone(),
+                        domain: last.domain.clone(),
+                        commit_sha: last.commit_sha.clone(),
+                        parent_sha: last.parent_sha.clone(),
+                        tree_sha: last.tree_sha.clone(),
+                        test_suite_sha: last.test_suite_sha.clone(),
+                        irreversible: last.irreversible,
+                        entangled: last.entangled,
+                        fix_attempts: last.fix_attempts,
+                        max_fix_attempts: last.max_fix_attempts,
+                        receipt_diverged: true,
+                        context: last.context.clone(),
+                        state: .Verified,
+                    }
+                    save_bundle(div_bundle)?
+                }
+                save_receipt(pass_rcp)?
+            }
+        } catch {
+            e => fail EngineError.StoreFailed { detail: std.text.show(e) }
+        }
+        return BatchRunOutcome {
+            domain: domain_name.clone(),
+            passed: true,
+            lkgr_sha: dev_sha,
+            batches_checked: 1,
+            tier2_runs_executed: tier2_runs,
+            culprit_bundle_id: "",
+            culprit_commit_sha: "",
+            extraction_action: "lkgr_advanced",
+            receipt_diverged: any_verdict_diverged,
+        }
+    }
+
+    // Step 2: Batch failed -> Package-filtered binary culprit bisection over domain candidates only
+    let candidates = try { list_pending_domain_bundles(domain_name)? } catch {
+        e => fail EngineError.StoreFailed { detail: std.text.show(e) }
+    }
+    if candidates.is_empty() {
+        fail EngineError.CheckFailed { detail: "Tier-2 failed on $domain_name with no pending candidate bundles" }
+    }
+
+    let lo: u64 = 0
+    let hi: u64 = candidates.len() - 1
+    let culprit_res = tip_res
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let mid_res = eng_probe_tier2_at(probe_dir, candidates[mid].commit_sha, dom)?
+        tier2_runs += 1
+        if !mid_res.passed {
+            hi = mid
+            culprit_res = mid_res
+        } else {
+            lo = mid + 1
+        }
+    }
+
+    let culprit = candidates[lo]
+    let edge_receipts = try { load_receipts(culprit.id)? } catch {
+        e => fail EngineError.StoreFailed { detail: std.text.show(e) }
+    }
+    let fail_rcp = vein_core.CheckReceipt {
+        id: "rcp_central_fail_${eng_hash("${culprit.id}:${culprit_res.failed_name}:${culprit.commit_sha}")}",
+        bundle_id: culprit.id.clone(),
+        check_name: culprit_res.failed_name.clone(),
+        command: culprit_res.failed_cmd.clone(),
+        tree_sha: culprit.tree_sha.clone(),
+        test_suite_sha: culprit.test_suite_sha.clone(),
+        env_fingerprint: "central:$central_runner_id",
+        exit_code: culprit_res.exit_code,
+        duration_ms: culprit_res.total_ms,
+        log_digest: eng_hash("${culprit_res.verdict_digest}|${culprit_res.combined_log}"),
+        log_tail: culprit_res.combined_log.clone(),
+        runner_id: central_runner_id.clone(),
+        trust_tier: .CentralTrusted,
+        signature: "central-trusted:$central_runner_id",
+        provider: culprit_res.provider.clone(),
+        verdict_digest: culprit_res.verdict_digest.clone(),
+    }
+    let diverged = vein_core.detect_receipt_divergence(edge_receipts, fail_rcp) || eng_has_edge_pass(edge_receipts)
+
+    let marked = vein_core.ChangeBundle {
+        id: culprit.id.clone(),
+        repo: culprit.repo.clone(),
+        domain: culprit.domain.clone(),
+        commit_sha: culprit.commit_sha.clone(),
+        parent_sha: culprit.parent_sha.clone(),
+        tree_sha: culprit.tree_sha.clone(),
+        test_suite_sha: culprit.test_suite_sha.clone(),
+        irreversible: culprit.irreversible,
+        entangled: culprit.entangled,
+        fix_attempts: culprit.fix_attempts,
+        max_fix_attempts: culprit.max_fix_attempts,
+        receipt_diverged: culprit.receipt_diverged || diverged,
+        context: culprit.context.clone(),
+        state: culprit.state,
+    }
+    try {
+        save_bundle(marked)?
+        save_receipt(fail_rcp)?
+    } catch {
+        e => fail EngineError.StoreFailed { detail: std.text.show(e) }
+    }
+
+    // Step 3: Dependency-aware extraction (auto-revert vs fix-forward)
+    let ext = extract_culprit(origin_bare, scratch_dir, cfg, culprit.id, fail_rcp)?
+    BatchRunOutcome {
+        domain: domain_name.clone(),
+        passed: false,
+        lkgr_sha: cur_lkgr,
+        batches_checked: 1,
+        tier2_runs_executed: tier2_runs,
+        culprit_bundle_id: culprit.id.clone(),
+        culprit_commit_sha: culprit.commit_sha.clone(),
+        extraction_action: ext.reason,
+        receipt_diverged: diverged,
+    }
+}
+
+/// 4. Dependency-Aware Extractor (Slice 3):
+///    Refuses auto-revert on irreversible paths or when dry-run revert conflicts or breaks Tier-1.
+pub fn extract_culprit(
+    origin_bare: str,
+    scratch_dir: str,
+    cfg: vein_core.TrainConfig,
+    culprit_bundle_id: str,
+    _failure_receipt: vein_core.CheckReceipt,
+) -> ExtractionOutcome needs { sql.Db, std.sys.Process, std.sys.Fs } fails { EngineError } {
+    let maybe_c = try { load_bundle(culprit_bundle_id)? } catch {
+        e => fail EngineError.StoreFailed { detail: std.text.show(e) }
+    }
+    let .Some(c) = maybe_c else {
+        fail EngineError.StoreFailed { detail: "culprit bundle not found: $culprit_bundle_id" }
+    }
+    let dom = eng_find_domain(cfg, c.domain)?
+
+    // Guard 1: Irreversible paths (e.g. applied DB migrations) NEVER auto-revert -> FixForward holding lkgr.
+    if c.irreversible || c.entangled {
+        let ff = vein_core.ChangeBundle {
+            id: c.id.clone(),
+            repo: c.repo.clone(),
+            domain: c.domain.clone(),
+            commit_sha: c.commit_sha.clone(),
+            parent_sha: c.parent_sha.clone(),
+            tree_sha: c.tree_sha.clone(),
+            test_suite_sha: c.test_suite_sha.clone(),
+            irreversible: c.irreversible,
+            entangled: c.entangled,
+            fix_attempts: c.fix_attempts,
+            max_fix_attempts: c.max_fix_attempts,
+            receipt_diverged: c.receipt_diverged,
+            context: c.context.clone(),
+            state: .FixForward,
+        }
+        try { save_bundle(ff)? } catch { e => fail EngineError.StoreFailed { detail: std.text.show(e) } }
+        return ExtractionOutcome {
+            bundle_id: c.id.clone(),
+            reverted: false,
+            revert_commit_sha: "",
+            new_state: .FixForward,
+            reason: "fix_forward_lkgr_held",
+        }
+    }
+
+    // Guard 2: Dry-run git revert + Tier-1 semantic entanglement verification on latest trunk
+    eng_mkdir_all(scratch_dir)?
+    let ext_dir = "$scratch_dir/extract_${eng_hash("$origin_bare:${c.id}:${c.commit_sha}")}"
+    eng_rm_rf(ext_dir)
+    defer { eng_rm_rf(ext_dir) }
+
+    let _ = eng_git_ok(["clone", "-b", cfg.trunk.clone(), origin_bare.clone(), ext_dir.clone()], "")?
+    let _ = eng_git_ok(["config", "user.name", "Vein Extractor"], ext_dir)?
+    let _ = eng_git_ok(["config", "user.email", "extractor@vein.local"], ext_dir)?
+
+    let rev = eng_run("git", ["revert", "--no-commit", c.commit_sha.clone()], ext_dir)?
+    let sem_ok = if rev.exit_code == 0 {
+        eng_run_checks(dom.tier1_checks, ext_dir)?.passed
+    } else {
+        false
+    }
+
+    if !sem_ok {
+        let ff = vein_core.ChangeBundle {
+            id: c.id.clone(),
+            repo: c.repo.clone(),
+            domain: c.domain.clone(),
+            commit_sha: c.commit_sha.clone(),
+            parent_sha: c.parent_sha.clone(),
+            tree_sha: c.tree_sha.clone(),
+            test_suite_sha: c.test_suite_sha.clone(),
+            irreversible: c.irreversible,
+            entangled: true,
+            fix_attempts: c.fix_attempts,
+            max_fix_attempts: c.max_fix_attempts,
+            receipt_diverged: c.receipt_diverged,
+            context: c.context.clone(),
+            state: .FixForward,
+        }
+        try { save_bundle(ff)? } catch { e => fail EngineError.StoreFailed { detail: std.text.show(e) } }
+        return ExtractionOutcome {
+            bundle_id: c.id.clone(),
+            reverted: false,
+            revert_commit_sha: "",
+            new_state: .FixForward,
+            reason: "fix_forward_lkgr_held",
+        }
+    }
+
+    // Clean textual + semantic revert -> commit & push revert(quarantine) to origin/<trunk>
+    let rev_msg = "revert(quarantine): ${c.commit_sha}\n\nVein-Quarantined-Bundle: ${c.id}\nVein-Domain: ${c.domain}\n"
+    let _ = eng_git_ok(["commit", "-m", rev_msg], ext_dir)?
+    let rev_sha = eng_git_ok(["rev-parse", "HEAD"], ext_dir)?
+    let _ = eng_git_ok(["push", origin_bare.clone(), "HEAD:refs/heads/${cfg.trunk}"], ext_dir)?
+
+    let quar = vein_core.ChangeBundle {
+        id: c.id.clone(),
+        repo: c.repo.clone(),
+        domain: c.domain.clone(),
+        commit_sha: c.commit_sha.clone(),
+        parent_sha: c.parent_sha.clone(),
+        tree_sha: c.tree_sha.clone(),
+        test_suite_sha: c.test_suite_sha.clone(),
+        irreversible: c.irreversible,
+        entangled: false,
+        fix_attempts: c.fix_attempts,
+        max_fix_attempts: c.max_fix_attempts,
+        receipt_diverged: c.receipt_diverged,
+        context: c.context.clone(),
+        state: .Quarantined,
+    }
+    try { save_bundle(quar)? } catch { e => fail EngineError.StoreFailed { detail: std.text.show(e) } }
+
+    ExtractionOutcome {
+        bundle_id: c.id.clone(),
+        reverted: true,
+        revert_commit_sha: rev_sha,
+        new_state: .Quarantined,
+        reason: "auto_revert_quarantined",
+    }
+}
+
+/// 5. Assemble the complete 3-part Quarantine Handoff Bundle (Slice 4):
+///    original conversation from `refs/context/<id>`, culprit diff, trunk diff, and edge + central receipts.
+pub fn prepare_quarantine_handoff(
+    origin_bare: str,
+    _scratch_dir: str,
+    bundle_id: str,
+) -> vein_core.QuarantineHandoff needs { sql.Db, std.sys.Process, std.sys.Fs } fails { EngineError } {
+    let maybe_b = try { load_bundle(bundle_id)? } catch {
+        e => fail EngineError.StoreFailed { detail: std.text.show(e) }
+    }
+    let .Some(b) = maybe_b else {
+        fail EngineError.StoreFailed { detail: "bundle not found: $bundle_id" }
+    }
+    let all_receipts = try { load_receipts(bundle_id)? } catch {
+        e => fail EngineError.StoreFailed { detail: std.text.show(e) }
+    }
+
+    let original_transcript = eng_git_optional(["cat-file", "-p", "refs/context/$bundle_id"], origin_bare)?
+    let culprit_diff = eng_git_optional(["show", "--no-color", b.commit_sha.clone()], origin_bare)?
+    let trunk_ref = if !eng_git_optional(["rev-parse", "--verify", "refs/heads/dev"], origin_bare)?.is_empty() {
+        "refs/heads/dev"
+    } else {
+        "refs/heads/main"
+    }
+    let trunk_diff = eng_git_optional(["diff", "--no-color", "${b.commit_sha}..$trunk_ref"], origin_bare)?
+    let stored_replay = try { load_replay(bundle_id)? } catch { _ => "" }
+    let replay_artifact = if !stored_replay.is_empty() {
+        stored_replay
+    } else {
+        eng_git_optional(["cat-file", "-p", "refs/replays/$bundle_id"], origin_bare)?
+    }
+
+    let edge_receipts: Vec<vein_core.CheckReceipt> = []
+    let central_fail = vein_core.CheckReceipt {
+        id: "",
+        bundle_id: bundle_id.clone(),
+        check_name: "",
+        command: "",
+        tree_sha: b.tree_sha.clone(),
+        test_suite_sha: b.test_suite_sha.clone(),
+        env_fingerprint: "",
+        exit_code: 1,
+        duration_ms: 0,
+        log_digest: "",
+        log_tail: "",
+        runner_id: "",
+        trust_tier: .CentralTrusted,
+        signature: "",
+    }
+    for i in 0..all_receipts.len() {
+        let r = all_receipts[i]
+        if r.trust_tier == vein_core.TrustTier.CentralTrusted && r.exit_code != 0 {
+            central_fail = r.clone()
+        } else if r.trust_tier != vein_core.TrustTier.CentralTrusted {
+            edge_receipts.push(r.clone())
+        }
+    }
+
+    vein_core.QuarantineHandoff {
+        bundle: b.clone(),
+        original_transcript,
+        culprit_diff,
+        trunk_diff_since_culprit: trunk_diff,
+        edge_receipts,
+        central_failure_receipt: central_fail,
+        locked_test_suite_sha: b.test_suite_sha.clone(),
+        replay_artifact,
+    }
+}
+
+/// 5b. Ingest a live Doomed crash/rollback incident (with deterministic recording / dm1_ explore token),
+///     persist the replay artifact for Quarantine handoff, and run Vein's culprit extraction.
+pub fn ingest_doomed_incident_live(
+    rt: ServerRuntime,
+    req: vein_core.DoomedIncidentIngestRequest,
+) -> vein_core.IncidentIngestResponse needs { sql.Db, std.sys.Process, std.sys.Fs } fails { EngineError } {
+    let maybe_b = try { load_bundle(req.bundle_id)? } catch {
+        e => fail EngineError.StoreFailed { detail: std.text.show(e) }
+    }
+    let .Some(b) = maybe_b else {
+        fail EngineError.StoreFailed { detail: "bundle not found: ${req.bundle_id}" }
+    }
+
+    let replay = if !req.recording_jsonl.trim().is_empty() {
+        req.recording_jsonl.clone()
+    } else if !req.explore_token.trim().is_empty() {
+        "doomed explore --replay ${req.explore_token}"
+    } else {
+        ""
+    }
+
+    let replay_stored = !replay.is_empty()
+    if replay_stored {
+        try { save_replay(b.id, replay)? } catch {
+            e => fail EngineError.StoreFailed { detail: std.text.show(e) }
+        }
+        let tmp_dir = eng_mktemp_dir("vein-replay")?
+        defer { eng_rm_rf(tmp_dir) }
+        let rep_file = "$tmp_dir/replay.jsonl"
+        eng_write_file(rep_file, replay)?
+        let blob_sha = eng_git_ok(["hash-object", "-w", rep_file], rt.origin_bare)?
+        let _ = eng_git_ok(["update-ref", "refs/replays/${b.id}", blob_sha], rt.origin_bare)?
+    }
+
+    let tail = "doomed incident ${req.incident_id} app=${req.app} channel=${req.channel} v${req.version} stage=${req.stage}: ${req.reason} explore=${req.explore_token}"
+    let inc_rcp = vein_core.CheckReceipt {
+        id: "rcp_doomed_inc_${eng_hash("${b.id}:${req.incident_id}:${req.reason}")}",
+        bundle_id: b.id.clone(),
+        check_name: "doomed:incident:${req.stage}",
+        command: "doomed-updater-watchdog",
+        tree_sha: b.tree_sha.clone(),
+        test_suite_sha: b.test_suite_sha.clone(),
+        env_fingerprint: "doomed:${req.channel}",
+        exit_code: 1,
+        duration_ms: 0,
+        log_digest: eng_hash("$tail|$replay"),
+        log_tail: eng_tail(tail, 4096u64),
+        runner_id: rt.central_runner_id.clone(),
+        trust_tier: .CentralTrusted,
+        signature: "central-trusted:${rt.central_runner_id}",
+        provider: "doomed",
+        verdict_digest: "incident:${req.incident_id}",
+    }
+    try { save_receipt(inc_rcp)? } catch {
+        e => fail EngineError.StoreFailed { detail: std.text.show(e) }
+    }
+
+    let ext = extract_culprit(rt.origin_bare, rt.scratch_dir, rt.config, b.id, inc_rcp)?
+    vein_core.IncidentIngestResponse {
+        accepted: true,
+        bundle_id: ext.bundle_id,
+        state: ext.new_state,
+        action: ext.reason,
+        replay_stored,
+    }
+}
+
+/// 6. Bounded Quarantine Recovery Runner (Slice 4):
+///    Claims attempt, writes 3-part handoff JSON, locks test suite against reward-hacking,
+///    runs agent, verifies Tier-1 + Tier-2, re-lands fresh commit on trunk tip or escalates to NeedsHil.
+pub fn run_quarantine_recovery(
+    origin_bare: str,
+    scratch_dir: str,
+    cfg: vein_core.TrainConfig,
+    bundle_id: str,
+    agent_cmd: str,
+) -> RecoveryOutcome needs { sql.Db, std.sys.Process, std.sys.Fs } fails { EngineError } {
+    let maybe_b = try { load_bundle(bundle_id)? } catch {
+        e => fail EngineError.StoreFailed { detail: std.text.show(e) }
+    }
+    let .Some(b) = maybe_b else {
+        fail EngineError.StoreFailed { detail: "bundle not found: $bundle_id" }
+    }
+    let dom = eng_find_domain(cfg, b.domain)?
+
+    // Claim fix attempt through pure state machine
+    let claimed = vein_core.apply_quarantine_action(b.state, b.fix_attempts, b.max_fix_attempts, .ClaimFix)
+    let .Some((claim_state, attempts)) = claimed else {
+        fail EngineError.CheckFailed { detail: "bundle $bundle_id not claimable from state ${vein_core.bundle_state_to_str(b.state)}" }
+    }
+
+    let in_progress = vein_core.ChangeBundle {
+        id: b.id.clone(),
+        repo: b.repo.clone(),
+        domain: b.domain.clone(),
+        commit_sha: b.commit_sha.clone(),
+        parent_sha: b.parent_sha.clone(),
+        tree_sha: b.tree_sha.clone(),
+        test_suite_sha: b.test_suite_sha.clone(),
+        irreversible: b.irreversible,
+        entangled: b.entangled,
+        fix_attempts: attempts,
+        max_fix_attempts: b.max_fix_attempts,
+        receipt_diverged: b.receipt_diverged,
+        context: b.context.clone(),
+        state: claim_state,
+    }
+    try { save_bundle(in_progress)? } catch { e => fail EngineError.StoreFailed { detail: std.text.show(e) } }
+
+    if claim_state == vein_core.BundleState.NeedsHil {
+        return RecoveryOutcome {
+            bundle_id: b.id.clone(),
+            final_state: .NeedsHil,
+            fix_attempts: attempts,
+            relanded_commit_sha: "",
+            test_tamper_blocked: false,
+            detail: "retry budget already exhausted; escalated to NeedsHil",
+        }
+    }
+
+    let handoff = prepare_quarantine_handoff(origin_bare, scratch_dir, bundle_id)?
+    eng_mkdir_all(scratch_dir)?
+    let handoff_file = "$scratch_dir/handoff_${bundle_id}_$attempts.json"
+    let rec_dir = "$scratch_dir/recover_${bundle_id}_$attempts"
+    eng_rm_rf(rec_dir)
+    defer {
+        eng_rm_rf(rec_dir)
+        eng_rm_rf(handoff_file)
+    }
+    eng_write_file(handoff_file, std.json.encode(handoff))?
+
+    let _ = eng_git_ok(["clone", "-b", cfg.trunk.clone(), origin_bare.clone(), rec_dir.clone()], "")?
+    let _ = eng_git_ok(["config", "user.name", "Vein Recovery Agent"], rec_dir)?
+    let _ = eng_git_ok(["config", "user.email", "recovery@vein.local"], rec_dir)?
+
+    // Snapshot test/check files BEFORE running the repair agent (anti-reward-hacking lock!)
+    let before_tests_sha = eng_worktree_test_suite_sha(rec_dir)?
+
+    // Execute repair agent with path to the full 3-part handoff JSON
+    let agent_res = eng_run("bash", [agent_cmd.clone(), handoff_file.clone()], rec_dir)?
+
+    // Check 1: Anti-reward-hacking — did the agent weaken/modify any locked test or check file?
+    let after_tests_sha = eng_worktree_test_suite_sha(rec_dir)?
+    if after_tests_sha != before_tests_sha {
+        let fail_t = vein_core.apply_quarantine_action(.Fixing, attempts, b.max_fix_attempts, .FixFailed)
+        let (next_st, next_att) = fail_t ?? (vein_core.BundleState.NeedsHil, attempts)
+        let saved = vein_core.ChangeBundle {
+            id: in_progress.id.clone(),
+            repo: in_progress.repo.clone(),
+            domain: in_progress.domain.clone(),
+            commit_sha: in_progress.commit_sha.clone(),
+            parent_sha: in_progress.parent_sha.clone(),
+            tree_sha: in_progress.tree_sha.clone(),
+            test_suite_sha: in_progress.test_suite_sha.clone(),
+            irreversible: in_progress.irreversible,
+            entangled: in_progress.entangled,
+            fix_attempts: next_att,
+            max_fix_attempts: in_progress.max_fix_attempts,
+            receipt_diverged: in_progress.receipt_diverged,
+            context: in_progress.context.clone(),
+            state: next_st,
+        }
+        try { save_bundle(saved)? } catch { e => fail EngineError.StoreFailed { detail: std.text.show(e) } }
+        return RecoveryOutcome {
+            bundle_id: b.id.clone(),
+            final_state: next_st,
+            fix_attempts: next_att,
+            relanded_commit_sha: "",
+            test_tamper_blocked: true,
+            detail: "blocked: repair agent modified locked test/check files",
+        }
+    }
+
+    // Check 2: Agent exit status + Tier-1 + Tier-2 verification
+    let checks_ok = if agent_res.exit_code == 0 {
+        let t1 = eng_run_checks(dom.tier1_checks, rec_dir)?
+        if t1.passed {
+            eng_run_checks(dom.tier2_checks, rec_dir)?.passed
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+
+    if !checks_ok {
+        let fail_t = vein_core.apply_quarantine_action(.Fixing, attempts, b.max_fix_attempts, .FixFailed)
+        let (next_st, next_att) = fail_t ?? (vein_core.BundleState.NeedsHil, attempts)
+        let saved = vein_core.ChangeBundle {
+            id: in_progress.id.clone(),
+            repo: in_progress.repo.clone(),
+            domain: in_progress.domain.clone(),
+            commit_sha: in_progress.commit_sha.clone(),
+            parent_sha: in_progress.parent_sha.clone(),
+            tree_sha: in_progress.tree_sha.clone(),
+            test_suite_sha: in_progress.test_suite_sha.clone(),
+            irreversible: in_progress.irreversible,
+            entangled: in_progress.entangled,
+            fix_attempts: next_att,
+            max_fix_attempts: in_progress.max_fix_attempts,
+            receipt_diverged: in_progress.receipt_diverged,
+            context: in_progress.context.clone(),
+            state: next_st,
+        }
+        try { save_bundle(saved)? } catch { e => fail EngineError.StoreFailed { detail: std.text.show(e) } }
+        return RecoveryOutcome {
+            bundle_id: b.id.clone(),
+            final_state: next_st,
+            fix_attempts: next_att,
+            relanded_commit_sha: "",
+            test_tamper_blocked: false,
+            detail: "recovery attempt failed verification",
+        }
+    }
+
+    // Passed all checks cleanly -> commit & push fresh fix at tip of origin/<trunk>
+    let _ = eng_git_ok(["add", "-A"], rec_dir)?
+    let fix_msg = "fix(quarantine): heal ${b.id}\n\nVein-Bundle: ${b.id}\nVein-Recovered-From: ${b.commit_sha}\n"
+    let _ = eng_git_ok(["commit", "-m", fix_msg], rec_dir)?
+    let relanded_sha = eng_git_ok(["rev-parse", "HEAD"], rec_dir)?
+    let relanded_tree = eng_git_ok(["rev-parse", "HEAD^{tree}"], rec_dir)?
+    let _ = eng_git_ok(["push", origin_bare.clone(), "HEAD:refs/heads/${cfg.trunk}"], rec_dir)?
+
+    let requeued = vein_core.ChangeBundle {
+        id: in_progress.id.clone(),
+        repo: in_progress.repo.clone(),
+        domain: in_progress.domain.clone(),
+        commit_sha: relanded_sha.clone(),
+        parent_sha: in_progress.parent_sha.clone(),
+        tree_sha: relanded_tree,
+        test_suite_sha: in_progress.test_suite_sha.clone(),
+        irreversible: in_progress.irreversible,
+        entangled: false,
+        fix_attempts: attempts,
+        max_fix_attempts: in_progress.max_fix_attempts,
+        receipt_diverged: in_progress.receipt_diverged,
+        context: in_progress.context.clone(),
+        state: .ReQueued,
+    }
+    try { save_bundle(requeued)? } catch { e => fail EngineError.StoreFailed { detail: std.text.show(e) } }
+
+    RecoveryOutcome {
+        bundle_id: b.id.clone(),
+        final_state: .ReQueued,
+        fix_attempts: attempts,
+        relanded_commit_sha: relanded_sha,
+        test_tamper_blocked: false,
+        detail: "verified recovery fix re-landed at trunk tip",
+    }
+}
+
+/// Returns true if any domain has pending bundles waiting for Tier-2 or quarantined bundles ready for recovery.
+pub fn has_pending_train_work(rt: ServerRuntime) -> bool needs { sql.Db } fails { sql.Error } {
+    for i in 0..rt.config.domains.len() {
+        let pending = list_pending_domain_bundles(rt.config.domains[i].name)?
+        if !pending.is_empty() {
+            return true
+        }
+    }
+    if !rt.quarantine_agent.is_empty() {
+        let q = list_quarantine_bundles()?
+        for i in 0..q.len() {
+            if q[i].state == vein_core.BundleState.Quarantined {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns true if any domain has accumulated `>= batch_max_commits` pending bundles (burst flush trigger).
+pub fn should_flush_train_batch(rt: ServerRuntime) -> bool needs { sql.Db } fails { sql.Error } {
+    if rt.config.batch_max_commits == 0 {
+        return false
+    }
+    for i in 0..rt.config.domains.len() {
+        let pending = list_pending_domain_bundles(rt.config.domains[i].name)?
+        if pending.len() >= rt.config.batch_max_commits {
+            return true
+        }
+    }
+    false
+}
+
+/// 7. Live Train Scheduler Tick:
+///    Verifies every domain with pending bundles (or uninitialized LKGR) via Tier-2 batch + bisection,
+///    dispatches `quarantine_agent` on any Quarantined bundles if configured, and re-verifies healed domains.
+pub fn run_train_tick(
+    rt: ServerRuntime,
+) -> vein_core.TrainTickResponse needs { sql.Db, std.sys.Process, std.sys.Fs } fails { EngineError } {
+    let domain_results: Vec<vein_core.TrainTickDomainResult> = []
+    let recovery_results: Vec<vein_core.TrainTickRecoveryResult> = []
+
+    for i in 0..rt.config.domains.len() {
+        let dom = rt.config.domains[i]
+        let pending = try { list_pending_domain_bundles(dom.name)? } catch {
+            e => fail EngineError.StoreFailed { detail: std.text.show(e) }
+        }
+        let cur_lkgr = try { get_domain_lkgr(dom.name)? } catch {
+            e => fail EngineError.StoreFailed { detail: std.text.show(e) }
+        }
+        if pending.is_empty() && !cur_lkgr.is_empty() {
+            domain_results.push(vein_core.TrainTickDomainResult {
+                domain: dom.name.clone(),
+                ran: false,
+                passed: true,
+                lkgr_sha: cur_lkgr,
+                tier2_runs: 0,
+                culprit_bundle_id: "",
+                action: "idle",
+                receipt_diverged: false,
+            })
+        } else {
+            let out = run_tier2_batch(rt.origin_bare, rt.scratch_dir, rt.config, dom.name, rt.central_runner_id)?
+            domain_results.push(vein_core.TrainTickDomainResult {
+                domain: out.domain.clone(),
+                ran: true,
+                passed: out.passed,
+                lkgr_sha: out.lkgr_sha.clone(),
+                tier2_runs: out.tier2_runs_executed,
+                culprit_bundle_id: out.culprit_bundle_id.clone(),
+                action: out.extraction_action.clone(),
+                receipt_diverged: out.receipt_diverged,
+            })
+        }
+    }
+
+    if !rt.quarantine_agent.is_empty() {
+        let q_bundles = try { list_quarantine_bundles()? } catch {
+            e => fail EngineError.StoreFailed { detail: std.text.show(e) }
+        }
+        for i in 0..q_bundles.len() {
+            let qb = q_bundles[i]
+            if qb.state == vein_core.BundleState.Quarantined {
+                let rec = run_quarantine_recovery(rt.origin_bare, rt.scratch_dir, rt.config, qb.id, rt.quarantine_agent)?
+                recovery_results.push(vein_core.TrainTickRecoveryResult {
+                    bundle_id: rec.bundle_id.clone(),
+                    final_state: rec.final_state,
+                    fix_attempts: rec.fix_attempts,
+                    relanded_commit_sha: rec.relanded_commit_sha.clone(),
+                    test_tamper_blocked: rec.test_tamper_blocked,
+                    detail: rec.detail.clone(),
+                })
+                if rec.final_state == vein_core.BundleState.ReQueued {
+                    let post = run_tier2_batch(rt.origin_bare, rt.scratch_dir, rt.config, qb.domain, rt.central_runner_id)?
+                    domain_results.push(vein_core.TrainTickDomainResult {
+                        domain: post.domain.clone(),
+                        ran: true,
+                        passed: post.passed,
+                        lkgr_sha: post.lkgr_sha.clone(),
+                        tier2_runs: post.tier2_runs_executed,
+                        culprit_bundle_id: post.culprit_bundle_id.clone(),
+                        action: post.extraction_action.clone(),
+                        receipt_diverged: post.receipt_diverged,
+                    })
+                }
+            }
+        }
+    }
+
+    vein_core.TrainTickResponse {
+        domains: domain_results,
+        recoveries: recovery_results,
+    }
+}

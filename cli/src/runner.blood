@@ -1,0 +1,374 @@
+namespace vein_cli
+
+@derive(Eq, Show)
+pub struct GitSnapshot {
+    pub commit_sha: str,
+    pub parent_sha: str,
+    pub tree_sha: str,
+    pub test_suite_sha: str,
+    pub author: str,
+    pub touched_paths: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct CmdResult {
+    pub exit_code: i64,
+    pub elapsed_ms: u64,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+priv fn hex_digit(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let idx = n & 15u64
+    digits[idx..(idx + 1)].clone()
+}
+
+pub fn u64_to_hex(v: u64) -> str {
+    let out = ""
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        out.push(hex_digit(v >> shift))
+    }
+    out
+}
+
+pub fn hash_str(s: str) -> str {
+    let h = std.hash.Xxh64.new(0u64)
+    let bytes = std.bytes.of_str(s)
+    h.update(bytes.view_of())
+    "xxh64:${u64_to_hex(h.finish())}"
+}
+
+pub fn tail_text(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let start = s.floor_char_boundary(s.len() - max_bytes)
+    s[start..s.len()].clone()
+}
+
+priv fn exit_to_i64(ex: std.sys.Exit) -> i64 {
+    match ex {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { number } => 128 + number.to_i64(),
+        std.sys.Exit.Unknown => 1,
+    }
+}
+
+pub fn run_cmd(program: str, args: Vec<str>, cwd: str) -> CmdResult needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        CmdResult {
+            exit_code: exit_to_i64(out.status),
+            elapsed_ms: out.elapsed_ms,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        }
+    } catch {
+        std.sys.Nonzero { output } => CmdResult {
+            exit_code: exit_to_i64(output.status),
+            elapsed_ms: output.elapsed_ms,
+            stdout: output.stdout,
+            stderr: output.stderr,
+        },
+        _ => ?,
+    }
+}
+
+pub fn git_stdout(args: Vec<str>, cwd: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let r = run_cmd("git", args, cwd)?
+    if r.exit_code != 0 { return "" }
+    r.stdout.trim()
+}
+
+pub fn env_fingerprint() -> str needs { std.sys.Process } {
+    let res = try { run_cmd("uname", ["-sm"], "")? } catch { _ => return "unknown" }
+    let raw = res.stdout.trim().replace(" ", "-")
+    if raw.is_empty() { "unknown" } else { raw }
+}
+
+/// Computes a deterministic hash of all test-file blob entries in the Git tree at HEAD
+/// so weakening or deleting test files changes `test_suite_sha`.
+pub fn compute_test_suite_sha(cwd: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let tree_listing = git_stdout(["ls-tree", "-r", "HEAD"], cwd)?
+    let lines = tree_listing.lines()
+    let kept = ""
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.contains("test")
+            || line.contains("spec")
+            || line.contains("guardrails")
+            || line.contains("tier1")
+            || line.contains("tier2")
+            || line.contains("wasm_check")
+        {
+            kept.push(line)
+            kept.push("\n")
+        }
+    }
+    if kept.is_empty() {
+        return hash_str("no-tests:$tree_listing")
+    }
+    hash_str(kept)
+}
+
+pub fn compute_merge_base(cwd: str, trunk: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let head = git_stdout(["rev-parse", "HEAD"], cwd)?
+    let mb_remote = git_stdout(["merge-base", "origin/$trunk", "HEAD"], cwd)?
+    if !mb_remote.is_empty() && mb_remote != head {
+        return mb_remote
+    }
+    let mb_local = git_stdout(["merge-base", trunk.clone(), "HEAD"], cwd)?
+    if !mb_local.is_empty() && mb_local != head {
+        return mb_local
+    }
+    git_stdout(["rev-parse", "HEAD^"], cwd)?
+}
+
+pub fn snapshot_git_for_trunk(cwd: str, trunk: str) -> GitSnapshot needs { std.sys.Process } fails { std.sys.IoError } {
+    let commit_sha = git_stdout(["rev-parse", "HEAD"], cwd)?
+    let parent_sha = git_stdout(["rev-parse", "HEAD^"], cwd)?
+    let tree_sha = git_stdout(["rev-parse", "HEAD^{tree}"], cwd)?
+    let author = git_stdout(["log", "-1", "--format=%an"], cwd)?
+    let base = compute_merge_base(cwd, trunk)?
+    let diff_raw = if !base.is_empty() && base != commit_sha {
+        git_stdout(["diff", "--name-only", "$base..HEAD"], cwd)?
+    } else if parent_sha.is_empty() {
+        git_stdout(["ls-tree", "-r", "--name-only", "HEAD"], cwd)?
+    } else {
+        git_stdout(["diff", "--name-only", "HEAD^..HEAD"], cwd)?
+    }
+    let lines = diff_raw.lines()
+    let touched: Vec<str> = []
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if !trimmed.is_empty() {
+            touched.push(trimmed)
+        }
+    }
+    let test_suite_sha = compute_test_suite_sha(cwd)?
+    GitSnapshot {
+        commit_sha,
+        parent_sha,
+        tree_sha,
+        test_suite_sha,
+        author: if author.is_empty() { "unknown" } else { author },
+        touched_paths: touched,
+    }
+}
+
+pub fn snapshot_git(cwd: str) -> GitSnapshot needs { std.sys.Process } fails { std.sys.IoError } {
+    snapshot_git_for_trunk(cwd, "dev")?
+}
+
+/// Packages commits ahead of `origin/<trunk>` (or `HEAD^..HEAD`) into a compact base64-encoded
+/// `git bundle` so `vein land` can transmit commits over HTTP without shared filesystem access.
+pub fn create_git_bundle_b64(cwd: str, trunk: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let head = git_stdout(["rev-parse", "HEAD"], cwd)?
+    if head.is_empty() { return "" }
+    let base = compute_merge_base(cwd, trunk)?
+    let rev_range = if !base.is_empty() && base != head {
+        "$base..HEAD"
+    } else {
+        "HEAD"
+    }
+
+    let mk = run_cmd("mktemp", ["-d", "/tmp/vein-bnd-XXXXXX"], "")?
+    if mk.exit_code != 0 { return "" }
+    let dir = mk.stdout.trim()
+    defer {
+        let _ = try { run_cmd("rm", ["-rf", dir.clone()], "")? } catch { _ => CmdResult { exit_code: 0, elapsed_ms: 0, stdout: "", stderr: "" } }
+    }
+
+    let bnd_path = "$dir/change.bundle"
+    let mk_bnd = run_cmd("git", ["bundle", "create", bnd_path.clone(), rev_range], cwd)?
+    if mk_bnd.exit_code != 0 { return "" }
+
+    let enc = run_cmd(
+        "/bin/sh",
+        ["-c", "base64 < \"$1\" | tr -d '\\r\\n'", "--", bnd_path],
+        "",
+    )?
+    if enc.exit_code != 0 { return "" }
+    enc.stdout.trim()
+}
+
+pub fn detect_domain(cfg: vein_core.TrainConfig, touched: Vec<str>, explicit_domain: str) -> Option<vein_core.DomainConfig> {
+    if !explicit_domain.is_empty() {
+        for i in 0..cfg.domains.len() {
+            if cfg.domains[i].name == explicit_domain {
+                return .Some(cfg.domains[i].clone())
+            }
+        }
+        return .None
+    }
+    for i in 0..cfg.domains.len() {
+        let dom = cfg.domains[i]
+        for j in 0..touched.len() {
+            for k in 0..dom.paths.len() {
+                if vein_core.path_matches_pattern(touched[j], dom.paths[k]) {
+                    return .Some(dom.clone())
+                }
+            }
+        }
+    }
+    if !cfg.domains.is_empty() {
+        return .Some(cfg.domains[0].clone())
+    }
+    .None
+}
+
+pub fn any_irreversible(cfg: vein_core.TrainConfig, touched: Vec<str>) -> bool {
+    for i in 0..touched.len() {
+        if vein_core.is_irreversible_path(touched[i], cfg.irreversible_paths) {
+            return true
+        }
+    }
+    false
+}
+
+/// Signs receipt payload via standard OpenSSH (`ssh-keygen -Y sign`) when `sign_key` is set,
+/// using a kernel-unique `mktemp -d` directory so concurrent signers never collide on `/tmp`.
+pub fn sign_receipt_payload(payload: str, sign_key: str, runner_id: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    if sign_key.is_empty() {
+        return "dev-unsigned:${runner_id}:${hash_str(payload)}"
+    }
+    let ok = try {
+        let mk = run_cmd("mktemp", ["-d", "/tmp/vein-sign-XXXXXX"], "")?
+        if mk.exit_code != 0 {
+            return "dev-unsigned:${runner_id}:${hash_str(payload)}"
+        }
+        let dir = mk.stdout.trim()
+        defer {
+            let _ = try { run_cmd("rm", ["-rf", dir.clone()], "")? } catch { _ => CmdResult { exit_code: 0, elapsed_ms: 0, stdout: "", stderr: "" } }
+        }
+        let tmp = "$dir/payload.txt"
+        let sig_file = "$tmp.sig"
+        std.sys.write_text(tmp, payload)?
+        let r = run_cmd("ssh-keygen", ["-Y", "sign", "-f", sign_key.clone(), "-n", "vein-receipt", tmp.clone()], "")?
+        if r.exit_code != 0 {
+            return "dev-unsigned:${runner_id}:${hash_str(payload)}"
+        }
+        let sig = std.sys.Fs.read_text(sig_file)?
+        "ssh-ed25519:$sig"
+    } catch { _ => "dev-unsigned:${runner_id}:${hash_str(payload)}" }
+    ok
+}
+
+/// Loads a pre-signed Doomed check receipt JSON file (`doomed check --sign-receipt`).
+pub fn load_doomed_receipt_file(path: str) -> Option<vein_core.ParsedDoomedReceipt> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let raw = std.sys.Fs.read_text(path)?
+    vein_core.parse_doomed_receipt_json(raw)
+}
+
+pub fn execute_check(
+    bundle_id: str,
+    tree_sha: str,
+    test_suite_sha: str,
+    env_fp: str,
+    runner_id: str,
+    sign_key: str,
+    spec: vein_core.CheckSpec,
+    cwd: str,
+) -> vein_core.CheckReceipt needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let res = run_cmd("/bin/sh", ["-c", spec.command.clone()], cwd)?
+    let combined = "${res.stdout}\n${res.stderr}"
+
+    // 1. Native Doomed signed receipt pass-through: if the command ran `doomed check --sign-receipt --json`
+    //    and produced a matching OpenSSH SSHSIG receipt, preserve its Doomed Ed25519 signature directly!
+    match vein_core.parse_doomed_receipt_json(res.stdout) {
+        .Some(parsed) => {
+            if parsed.receipt.bundle_id == bundle_id
+                && parsed.receipt.check_name == spec.name
+                && parsed.receipt.tree_sha == tree_sha
+                && parsed.receipt.test_suite_sha == test_suite_sha
+                && parsed.receipt.signature.starts_with("ssh-ed25519:")
+            {
+                return parsed.receipt
+            }
+            let vdig = parsed.receipt.verdict_digest
+            let log_digest = hash_str("$vdig|$combined")
+            let payload = "${bundle_id}|${spec.name}|${tree_sha}|${test_suite_sha}|${env_fp}|${res.exit_code}|${log_digest}"
+            let sig = sign_receipt_payload(payload, sign_key, runner_id)
+            return vein_core.CheckReceipt {
+                id: "rcp_doomed_${hash_str(payload)}",
+                bundle_id: bundle_id.clone(),
+                check_name: spec.name.clone(),
+                command: spec.command.clone(),
+                tree_sha: tree_sha.clone(),
+                test_suite_sha: test_suite_sha.clone(),
+                env_fingerprint: env_fp.clone(),
+                exit_code: res.exit_code,
+                duration_ms: res.elapsed_ms,
+                log_digest,
+                log_tail: tail_text(parsed.receipt.log_tail, 4096u64),
+                runner_id: runner_id.clone(),
+                trust_tier: .SelfReported,
+                signature: sig,
+                provider: "doomed",
+                verdict_digest: vdig,
+            }
+        },
+        .None => (),
+    }
+
+    // 2. Native Blood k2 store verdict extraction (`blood --json check` / `blood --json test`)
+    match vein_core.parse_blood_k2_verdict(res.stdout) {
+        .Some(meta) => {
+            let eff_exit = if res.exit_code == 0 && meta.ok { 0 } else if res.exit_code != 0 { res.exit_code } else { 1 }
+            let log_digest = hash_str("${meta.verdict_digest}|$combined")
+            let payload = "${bundle_id}|${spec.name}|${tree_sha}|${test_suite_sha}|${env_fp}|${eff_exit}|${log_digest}"
+            let sig = sign_receipt_payload(payload, sign_key, runner_id)
+            return vein_core.CheckReceipt {
+                id: "rcp_blood_${hash_str(payload)}",
+                bundle_id: bundle_id.clone(),
+                check_name: spec.name.clone(),
+                command: spec.command.clone(),
+                tree_sha: tree_sha.clone(),
+                test_suite_sha: test_suite_sha.clone(),
+                env_fingerprint: env_fp.clone(),
+                exit_code: eff_exit,
+                duration_ms: res.elapsed_ms,
+                log_digest,
+                log_tail: tail_text("${meta.summary}\n$combined", 4096u64),
+                runner_id: runner_id.clone(),
+                trust_tier: .SelfReported,
+                signature: sig,
+                provider: "blood-k2",
+                verdict_digest: meta.verdict_digest,
+            }
+        },
+        .None => (),
+    }
+
+    // 3. Generic shell check receipt
+    let log_digest = hash_str(combined)
+    let payload = "${bundle_id}|${spec.name}|${tree_sha}|${test_suite_sha}|${env_fp}|${res.exit_code}|${log_digest}"
+    let sig = sign_receipt_payload(payload, sign_key, runner_id)
+    let rid = "rcp_${hash_str(payload)}"
+    vein_core.CheckReceipt {
+        id: rid,
+        bundle_id: bundle_id.clone(),
+        check_name: spec.name.clone(),
+        command: spec.command.clone(),
+        tree_sha: tree_sha.clone(),
+        test_suite_sha: test_suite_sha.clone(),
+        env_fingerprint: env_fp.clone(),
+        exit_code: res.exit_code,
+        duration_ms: res.elapsed_ms,
+        log_digest,
+        log_tail: tail_text(combined, 4096u64),
+        runner_id: runner_id.clone(),
+        trust_tier: .SelfReported,
+        signature: sig,
+        provider: "shell",
+        verdict_digest: "",
+    }
+}

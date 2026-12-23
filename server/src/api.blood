@@ -1,0 +1,440 @@
+namespace vein_server
+
+@derive(Eq, Show, std.Json)
+pub struct HealthResponse {
+    pub status: str,
+    pub engine: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReceiptAck {
+    pub accepted: bool,
+    pub receipt_id: str,
+}
+
+@derive(Eq, Show)
+pub enum ApiError {
+    BadRequest { detail: str },
+    Forbidden { detail: str },
+    NotFound { detail: str },
+    Conflict { detail: str },
+    Internal { detail: str },
+}
+
+impl http.Status for ApiError {
+    fn status(e: Self) -> u16 {
+        match e {
+            ApiError.BadRequest { .. } => 400u16,
+            ApiError.Forbidden { .. } => 403u16,
+            ApiError.NotFound { .. } => 404u16,
+            ApiError.Conflict { .. } => 409u16,
+            ApiError.Internal { .. } => 500u16,
+        }
+    }
+}
+
+@derive(http.Api)
+pub service VeinApi {
+    @http.get(path: "/health")
+    fn health() -> HealthResponse
+
+    @http.get(path: "/train/status")
+    fn status() -> vein_core.TrainStatus fails { ApiError }
+
+    @http.post(path: "/bundles/land")
+    @http.body(req)
+    fn land(req: vein_core.LandRequest) -> vein_core.LandResponse fails { ApiError }
+
+    @http.get(path: "/bundles/{id}")
+    fn get_bundle(id: str) -> vein_core.BundleDetail fails { ApiError }
+
+    @http.post(path: "/receipts", status: 201)
+    @http.body(receipt)
+    fn submit_receipt(receipt: vein_core.CheckReceipt) -> ReceiptAck fails { ApiError }
+
+    @http.post(path: "/verify/batch")
+    @http.body(req)
+    fn record_batch(req: vein_core.BatchVerifyRequest) -> vein_core.BatchVerifyResponse fails { ApiError }
+
+    @http.post(path: "/train/tick")
+    fn tick() -> vein_core.TrainTickResponse fails { ApiError }
+
+    @http.get(path: "/quarantine")
+    fn list_quarantine() -> Vec<vein_core.ChangeBundle> fails { ApiError }
+
+    @http.get(path: "/quarantine/{id}/handoff")
+    fn get_handoff(id: str) -> vein_core.QuarantineHandoff fails { ApiError }
+
+    @http.post(path: "/quarantine/{id}/transition")
+    @http.body(req)
+    fn transition_quarantine(id: str, req: vein_core.TransitionRequest) -> vein_core.ChangeBundle fails { ApiError }
+
+    @http.post(path: "/incidents/doomed")
+    @http.body(req)
+    fn ingest_doomed_incident(req: vein_core.DoomedIncidentIngestRequest) -> vein_core.IncidentIngestResponse fails { ApiError }
+}
+
+priv fn db_err(e: sql.Error) -> ApiError {
+    ApiError.Internal { detail: std.text.show(e) }
+}
+
+priv fn engine_err(e: EngineError) -> ApiError {
+    match e {
+        EngineError.SignatureInvalid { detail } => ApiError.Forbidden { detail: detail.clone() },
+        EngineError.TestTampered { detail } => ApiError.BadRequest { detail: detail.clone() },
+        EngineError.GitFailed { detail } => ApiError.Conflict { detail: detail.clone() },
+        EngineError.CheckFailed { detail } => ApiError.BadRequest { detail: detail.clone() },
+        EngineError.StoreFailed { detail } => ApiError.Internal { detail: detail.clone() },
+        EngineError.NotImplemented { feature } => ApiError.Internal { detail: feature.clone() },
+    }
+}
+
+pub layer VeinLive: VeinApi needs { sql.Db } {
+    fn health() -> HealthResponse {
+        HealthResponse { status: "ok", engine: "vein-blood-bsqlite" }
+    }
+
+    fn status() -> vein_core.TrainStatus fails { ApiError } {
+        try { build_train_status()? } catch { e => fail db_err(e) }
+    }
+
+    fn land(req: vein_core.LandRequest) -> vein_core.LandResponse fails { ApiError } {
+        let decision = vein_core.evaluate_admission(req.bundle, req.required_checks, req.receipts)
+        match decision {
+            vein_core.AdmissionDecision.Admit => {
+                let admitted = vein_core.ChangeBundle {
+                    id: req.bundle.id.clone(),
+                    repo: req.bundle.repo.clone(),
+                    domain: req.bundle.domain.clone(),
+                    commit_sha: req.bundle.commit_sha.clone(),
+                    parent_sha: req.bundle.parent_sha.clone(),
+                    tree_sha: req.bundle.tree_sha.clone(),
+                    test_suite_sha: req.bundle.test_suite_sha.clone(),
+                    irreversible: req.bundle.irreversible,
+                    entangled: req.bundle.entangled,
+                    fix_attempts: 0,
+                    max_fix_attempts: if req.bundle.max_fix_attempts == 0 { 3 } else { req.bundle.max_fix_attempts },
+                    receipt_diverged: false,
+                    context: req.bundle.context.clone(),
+                    state: .Admitted,
+                }
+                try {
+                    save_bundle(admitted)?
+                    for i in 0..req.receipts.len() {
+                        save_receipt(req.receipts[i])?
+                    }
+                } catch { e => fail db_err(e) }
+                vein_core.LandResponse {
+                    admitted: true,
+                    bundle_id: admitted.id.clone(),
+                    state: .Admitted,
+                    reason: "admitted with verified Tier-1 edge receipts",
+                    missing_checks: [],
+                }
+            },
+            vein_core.AdmissionDecision.NeedChecks { missing } => {
+                vein_core.LandResponse {
+                    admitted: false,
+                    bundle_id: req.bundle.id.clone(),
+                    state: .PendingAdmission,
+                    reason: "run missing Tier-1 checks on your compute and re-submit signed receipts",
+                    missing_checks: missing,
+                }
+            },
+            vein_core.AdmissionDecision.Reject { reason } => {
+                vein_core.LandResponse {
+                    admitted: false,
+                    bundle_id: req.bundle.id.clone(),
+                    state: .Rejected,
+                    reason,
+                    missing_checks: [],
+                }
+            },
+        }
+    }
+
+    fn get_bundle(id: str) -> vein_core.BundleDetail fails { ApiError } {
+        let maybe_b = try { load_bundle(id)? } catch { e => fail db_err(e) }
+        let .Some(b) = maybe_b else { fail ApiError.NotFound { detail: "bundle not found: $id" } }
+        let receipts = try { load_receipts(id)? } catch { e => fail db_err(e) }
+        vein_core.BundleDetail { bundle: b, receipts }
+    }
+
+    fn submit_receipt(receipt: vein_core.CheckReceipt) -> ReceiptAck fails { ApiError } {
+        if receipt.signature.trim().is_empty() {
+            fail ApiError.BadRequest { detail: "receipt must carry a signature" }
+        }
+        try { save_receipt(receipt)? } catch { e => fail db_err(e) }
+        ReceiptAck { accepted: true, receipt_id: receipt.id.clone() }
+    }
+
+    fn record_batch(req: vein_core.BatchVerifyRequest) -> vein_core.BatchVerifyResponse fails { ApiError } {
+        // Safety Invariant 1: ONLY CentralTrusted receipts may advance lkgr or adjudicate Tier-2 batches.
+        if req.central_receipt.trust_tier != vein_core.TrustTier.CentralTrusted {
+            fail ApiError.Forbidden { detail: "only CentralTrusted receipts may adjudicate Tier-2 batches or advance lkgr" }
+        }
+        try { save_receipt(req.central_receipt)? } catch { e => fail db_err(e) }
+
+        if req.passed {
+            let new_lkgr = try { mark_domain_verified(req.domain, req.up_to_bundle_id)? } catch { e => fail db_err(e) }
+            if new_lkgr.is_empty() {
+                fail ApiError.NotFound { detail: "target bundle not found: ${req.up_to_bundle_id}" }
+            }
+            return vein_core.BatchVerifyResponse {
+                domain: req.domain.clone(),
+                lkgr_sha: new_lkgr,
+                action: "lkgr_advanced",
+                affected_bundle_id: req.up_to_bundle_id.clone(),
+                receipt_diverged: false,
+            }
+        }
+
+        // Batch failed: inspect culprit bundle, check edge-vs-central divergence, choose revert vs fix-forward.
+        let maybe_culprit = try { load_bundle(req.culprit_bundle_id)? } catch { e => fail db_err(e) }
+        let .Some(c) = maybe_culprit else {
+            fail ApiError.NotFound { detail: "culprit bundle not found: ${req.culprit_bundle_id}" }
+        }
+        let existing_receipts = try { load_receipts(c.id)? } catch { e => fail db_err(e) }
+        let diverged = vein_core.detect_receipt_divergence(existing_receipts, req.central_receipt)
+
+        let updated_meta = vein_core.ChangeBundle {
+            id: c.id.clone(),
+            repo: c.repo.clone(),
+            domain: c.domain.clone(),
+            commit_sha: c.commit_sha.clone(),
+            parent_sha: c.parent_sha.clone(),
+            tree_sha: c.tree_sha.clone(),
+            test_suite_sha: c.test_suite_sha.clone(),
+            irreversible: c.irreversible,
+            entangled: c.entangled || req.entangled,
+            fix_attempts: c.fix_attempts,
+            max_fix_attempts: c.max_fix_attempts,
+            receipt_diverged: c.receipt_diverged || diverged,
+            context: c.context.clone(),
+            state: c.state,
+        }
+        let strat = vein_core.extraction_strategy(updated_meta)
+        let (next_state, action_label) = match strat {
+            vein_core.ExtractionStrategy.AutoRevertToQuarantine => (vein_core.BundleState.Quarantined, "auto_revert_quarantined"),
+            vein_core.ExtractionStrategy.FixForwardHoldLkgr => (vein_core.BundleState.FixForward, "fix_forward_lkgr_held"),
+        }
+        let final_bundle = vein_core.ChangeBundle {
+            id: updated_meta.id.clone(),
+            repo: updated_meta.repo.clone(),
+            domain: updated_meta.domain.clone(),
+            commit_sha: updated_meta.commit_sha.clone(),
+            parent_sha: updated_meta.parent_sha.clone(),
+            tree_sha: updated_meta.tree_sha.clone(),
+            test_suite_sha: updated_meta.test_suite_sha.clone(),
+            irreversible: updated_meta.irreversible,
+            entangled: updated_meta.entangled,
+            fix_attempts: updated_meta.fix_attempts,
+            max_fix_attempts: updated_meta.max_fix_attempts,
+            receipt_diverged: updated_meta.receipt_diverged,
+            context: updated_meta.context.clone(),
+            state: next_state,
+        }
+        let cur_lkgr = try {
+            save_bundle(final_bundle)?
+            get_domain_lkgr(req.domain)?
+        } catch { e => fail db_err(e) }
+
+        vein_core.BatchVerifyResponse {
+            domain: req.domain.clone(),
+            lkgr_sha: cur_lkgr,
+            action: action_label,
+            affected_bundle_id: final_bundle.id.clone(),
+            receipt_diverged: final_bundle.receipt_diverged,
+        }
+    }
+
+    fn list_quarantine() -> Vec<vein_core.ChangeBundle> fails { ApiError } {
+        try { list_quarantine_bundles()? } catch { e => fail db_err(e) }
+    }
+
+    fn tick() -> vein_core.TrainTickResponse fails { ApiError } {
+        fail ApiError.BadRequest { detail: "server is running in ledger-only mode; start vein-server with --repo and --config to enable live Tier-2 ticks" }
+    }
+
+    fn get_handoff(_id: str) -> vein_core.QuarantineHandoff fails { ApiError } {
+        fail ApiError.BadRequest { detail: "server is running in ledger-only mode; start vein-server with --repo and --config for Git handoff bundles" }
+    }
+
+    fn transition_quarantine(id: str, req: vein_core.TransitionRequest) -> vein_core.ChangeBundle fails { ApiError } {
+        let maybe_b = try { load_bundle(id)? } catch { e => fail db_err(e) }
+        let .Some(b) = maybe_b else { fail ApiError.NotFound { detail: "bundle not found: $id" } }
+        let next = vein_core.apply_quarantine_action(b.state, b.fix_attempts, b.max_fix_attempts, req.action)
+        let .Some((next_state, next_attempts)) = next else {
+            fail ApiError.Conflict { detail: "illegal quarantine transition from ${vein_core.bundle_state_to_str(b.state)}" }
+        }
+        let updated = vein_core.ChangeBundle {
+            id: b.id.clone(),
+            repo: b.repo.clone(),
+            domain: b.domain.clone(),
+            commit_sha: b.commit_sha.clone(),
+            parent_sha: b.parent_sha.clone(),
+            tree_sha: b.tree_sha.clone(),
+            test_suite_sha: b.test_suite_sha.clone(),
+            irreversible: b.irreversible,
+            entangled: b.entangled,
+            fix_attempts: next_attempts,
+            max_fix_attempts: b.max_fix_attempts,
+            receipt_diverged: b.receipt_diverged,
+            context: b.context.clone(),
+            state: next_state,
+        }
+        try { save_bundle(updated)? } catch { e => fail db_err(e) }
+        updated
+    }
+
+    fn ingest_doomed_incident(req: vein_core.DoomedIncidentIngestRequest) -> vein_core.IncidentIngestResponse fails { ApiError } {
+        let maybe_b = try { load_bundle(req.bundle_id)? } catch { e => fail db_err(e) }
+        let .Some(b) = maybe_b else { fail ApiError.NotFound { detail: "bundle not found: ${req.bundle_id}" } }
+        let replay = if !req.recording_jsonl.trim().is_empty() {
+            req.recording_jsonl.clone()
+        } else {
+            req.explore_token.clone()
+        }
+        let replay_stored = !replay.is_empty()
+        let next_state = match vein_core.extraction_strategy(b) {
+            vein_core.ExtractionStrategy.AutoRevertToQuarantine => vein_core.BundleState.Quarantined,
+            vein_core.ExtractionStrategy.FixForwardHoldLkgr => vein_core.BundleState.FixForward,
+        }
+        let updated = vein_core.ChangeBundle {
+            id: b.id.clone(),
+            repo: b.repo.clone(),
+            domain: b.domain.clone(),
+            commit_sha: b.commit_sha.clone(),
+            parent_sha: b.parent_sha.clone(),
+            tree_sha: b.tree_sha.clone(),
+            test_suite_sha: b.test_suite_sha.clone(),
+            irreversible: b.irreversible,
+            entangled: b.entangled,
+            fix_attempts: b.fix_attempts,
+            max_fix_attempts: b.max_fix_attempts,
+            receipt_diverged: true,
+            context: b.context.clone(),
+            state: next_state,
+        }
+        try {
+            if replay_stored { save_replay(b.id, replay)? }
+            save_bundle(updated)?
+        } catch { e => fail db_err(e) }
+        vein_core.IncidentIngestResponse {
+            accepted: true,
+            bundle_id: updated.id,
+            state: next_state,
+            action: "incident_quarantined",
+            replay_stored,
+        }
+    }
+}
+
+/// Live Git + OpenSSH + Tier-2 + Quarantine HTTP API layer wired directly to `engine.blood`.
+pub layer VeinEngineLive(rt: ServerRuntime): VeinApi needs { sql.Db, std.sys.Process, std.sys.Fs } {
+    fn health() -> HealthResponse {
+        HealthResponse { status: "ok", engine: "vein-live-git-ssh-bsqlite" }
+    }
+
+    fn status() -> vein_core.TrainStatus fails { ApiError } {
+        try { build_train_status()? } catch { e => fail db_err(e) }
+    }
+
+    fn land(req: vein_core.LandRequest) -> vein_core.LandResponse fails { ApiError } {
+        try { land_git_bundle_to_remote(rt, req)? } catch { e => fail engine_err(e) }
+    }
+
+    fn get_bundle(id: str) -> vein_core.BundleDetail fails { ApiError } {
+        let maybe_b = try { load_bundle(id)? } catch { e => fail db_err(e) }
+        let .Some(b) = maybe_b else { fail ApiError.NotFound { detail: "bundle not found: $id" } }
+        let receipts = try { load_receipts(id)? } catch { e => fail db_err(e) }
+        vein_core.BundleDetail { bundle: b, receipts }
+    }
+
+    fn submit_receipt(receipt: vein_core.CheckReceipt) -> ReceiptAck fails { ApiError } {
+        if !rt.allowed_signers.is_empty() {
+            let valid = try { verify_ssh_receipt(receipt, rt.allowed_signers)? } catch { e => fail engine_err(e) }
+            if !valid {
+                fail ApiError.Forbidden { detail: "invalid or unauthorized SSH signature on receipt ${receipt.id}" }
+            }
+        } else if receipt.signature.trim().is_empty() {
+            fail ApiError.BadRequest { detail: "receipt must carry a signature" }
+        }
+        try { save_receipt(receipt)? } catch { e => fail db_err(e) }
+        ReceiptAck { accepted: true, receipt_id: receipt.id.clone() }
+    }
+
+    fn record_batch(req: vein_core.BatchVerifyRequest) -> vein_core.BatchVerifyResponse fails { ApiError } {
+        if req.central_receipt.trust_tier != vein_core.TrustTier.CentralTrusted {
+            fail ApiError.Forbidden { detail: "only CentralTrusted receipts may adjudicate Tier-2 batches or advance lkgr" }
+        }
+        try { save_receipt(req.central_receipt)? } catch { e => fail db_err(e) }
+        if req.passed {
+            let new_lkgr = try { mark_domain_verified(req.domain, req.up_to_bundle_id)? } catch { e => fail db_err(e) }
+            if new_lkgr.is_empty() {
+                fail ApiError.NotFound { detail: "target bundle not found: ${req.up_to_bundle_id}" }
+            }
+            return vein_core.BatchVerifyResponse {
+                domain: req.domain.clone(),
+                lkgr_sha: new_lkgr,
+                action: "lkgr_advanced",
+                affected_bundle_id: req.up_to_bundle_id.clone(),
+                receipt_diverged: false,
+            }
+        }
+        let ext = try { extract_culprit(rt.origin_bare, rt.scratch_dir, rt.config, req.culprit_bundle_id, req.central_receipt)? } catch {
+            e => fail engine_err(e)
+        }
+        let cur_lkgr = try { get_domain_lkgr(req.domain)? } catch { e => fail db_err(e) }
+        vein_core.BatchVerifyResponse {
+            domain: req.domain.clone(),
+            lkgr_sha: cur_lkgr,
+            action: ext.reason,
+            affected_bundle_id: ext.bundle_id,
+            receipt_diverged: true,
+        }
+    }
+
+    fn tick() -> vein_core.TrainTickResponse fails { ApiError } {
+        try { run_train_tick(rt)? } catch { e => fail engine_err(e) }
+    }
+
+    fn list_quarantine() -> Vec<vein_core.ChangeBundle> fails { ApiError } {
+        try { list_quarantine_bundles()? } catch { e => fail db_err(e) }
+    }
+
+    fn get_handoff(id: str) -> vein_core.QuarantineHandoff fails { ApiError } {
+        try { prepare_quarantine_handoff(rt.origin_bare, rt.scratch_dir, id)? } catch { e => fail engine_err(e) }
+    }
+
+    fn ingest_doomed_incident(req: vein_core.DoomedIncidentIngestRequest) -> vein_core.IncidentIngestResponse fails { ApiError } {
+        try { ingest_doomed_incident_live(rt, req)? } catch { e => fail engine_err(e) }
+    }
+
+    fn transition_quarantine(id: str, req: vein_core.TransitionRequest) -> vein_core.ChangeBundle fails { ApiError } {
+        let maybe_b = try { load_bundle(id)? } catch { e => fail db_err(e) }
+        let .Some(b) = maybe_b else { fail ApiError.NotFound { detail: "bundle not found: $id" } }
+        let next = vein_core.apply_quarantine_action(b.state, b.fix_attempts, b.max_fix_attempts, req.action)
+        let .Some((next_state, next_attempts)) = next else {
+            fail ApiError.Conflict { detail: "illegal quarantine transition from ${vein_core.bundle_state_to_str(b.state)}" }
+        }
+        let updated = vein_core.ChangeBundle {
+            id: b.id.clone(),
+            repo: b.repo.clone(),
+            domain: b.domain.clone(),
+            commit_sha: b.commit_sha.clone(),
+            parent_sha: b.parent_sha.clone(),
+            tree_sha: b.tree_sha.clone(),
+            test_suite_sha: b.test_suite_sha.clone(),
+            irreversible: b.irreversible,
+            entangled: b.entangled,
+            fix_attempts: next_attempts,
+            max_fix_attempts: b.max_fix_attempts,
+            receipt_diverged: b.receipt_diverged,
+            context: b.context.clone(),
+            state: next_state,
+        }
+        try { save_bundle(updated)? } catch { e => fail db_err(e) }
+        updated
+    }
+}

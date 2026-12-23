@@ -1,0 +1,13 @@
+.blood/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+/bin/
+/vein-server
+/vein
+/vein-sim
+.DS_Store
+*.pem
+*.key
+deploy/runtime/
+

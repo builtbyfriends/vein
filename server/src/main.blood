@@ -1,0 +1,170 @@
+namespace vein_server
+
+@derive(cli.Command)
+struct ServerArgs {
+    @cli.Command(short: "p")
+    port: u64 = 7420,
+    @cli.Command(short: "d")
+    db: str = "vein.sqlite",
+    repo: str = "",
+    config: str = "",
+    allowed_signers: str = "",
+    scratch: str = "",
+    interval: u64 = 0,
+    quarantine_agent: str = "",
+    runner_id: str = "vein-central",
+    manual: bool = false,
+    allow_unsigned_dev: bool = false,
+}
+
+priv fn log_tick_summary(rep: vein_core.TrainTickResponse) needs { std.sys.Stdio } {
+    for i in 0..rep.domains.len() {
+        let d = rep.domains[i]
+        if d.ran {
+            std.sys.Stdio.eprintln(
+                "[vein-server tick] domain=${d.domain} passed=${d.passed} action=${d.action} runs=${d.tier2_runs} lkgr=${d.lkgr_sha} culprit=${d.culprit_bundle_id}"
+            )
+        }
+    }
+    for i in 0..rep.recoveries.len() {
+        let r = rep.recoveries[i]
+        std.sys.Stdio.eprintln(
+            "[vein-server recovery] bundle=${r.bundle_id} state=${vein_core.bundle_state_to_str(r.final_state)} attempts=${r.fix_attempts} relanded=${r.relanded_commit_sha} tamper_blocked=${r.test_tamper_blocked}"
+        )
+    }
+}
+
+priv fn run_live_daemon(parsed: ServerArgs, port16: u16) -> u8 needs { std.sys.Host } {
+    let cfg_path = if parsed.config.is_empty() { "examples/bwf.train.json" } else { parsed.config.clone() }
+    let cfg = try {
+        let raw = std.sys.Fs.read_text(cfg_path)?
+        std.json.decode<vein_core.TrainConfig>(raw)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vein-server error: failed to read config file: $cfg_path")
+            return 2u8
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("vein-server error: invalid UTF-8 in config file: $cfg_path")
+            return 2u8
+        },
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("vein-server error: invalid TrainConfig JSON in: $cfg_path")
+            return 2u8
+        },
+    }
+
+    if parsed.allowed_signers.is_empty() && !parsed.allow_unsigned_dev {
+        std.sys.Stdio.eprintln("vein-server error: --allowed-signers PATH is required in --repo mode (or pass --allow-unsigned-dev for local testing)")
+        return 2u8
+    }
+
+    let scratch_dir = if parsed.scratch.is_empty() { "${parsed.db}.scratch" } else { parsed.scratch.clone() }
+    let eff_interval_sec = if parsed.interval > 0 { parsed.interval } else { cfg.batch_window_seconds }
+    let eff_interval_ms = if eff_interval_sec == 0 { 60000u64 } else { eff_interval_sec * 1000u64 }
+
+    let rt = ServerRuntime {
+        origin_bare: parsed.repo.clone(),
+        config: cfg,
+        allowed_signers: parsed.allowed_signers.clone(),
+        scratch_dir: scratch_dir.clone(),
+        quarantine_agent: parsed.quarantine_agent.clone(),
+        central_runner_id: parsed.runner_id.clone(),
+        allow_unsigned_dev: parsed.allow_unsigned_dev,
+    }
+
+    let run_res = try {
+        std.sys.Fs.make_dir_all(scratch_dir)?
+        provide { sql.sqlite.Open(parsed.db, .{}), VeinEngineLive(rt.clone()), VeinApi.App } {
+            init_schema()?
+            let listener = http.listen(port16)?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer { signals.close() ?? () }
+
+            std.sys.Stdio.eprintln(
+                "vein-server (live) listening on http://127.0.0.1:${parsed.port} (repo=${parsed.repo}, db=${parsed.db}, interval=${eff_interval_sec}s, manual=${parsed.manual})"
+            )
+
+            let last_tick_ms: u64 = 0
+            let have_base: bool = false
+            let opts = http.ServeOptions {
+                config: http.Config { max_body: 16777216 },
+                tick_ms: if parsed.manual { .None } else { .Some(1000u64) },
+            }
+
+            http.serve_on_signals(listener, signals, opts, { now_ms =>
+                if !parsed.manual {
+                    if !have_base {
+                        last_tick_ms = now_ms
+                        have_base = true
+                    }
+                    let elapsed = if now_ms >= last_tick_ms { now_ms - last_tick_ms } else { 0u64 }
+                    let due_time = elapsed >= eff_interval_ms
+                    let due_batch = try { should_flush_train_batch(rt)? } catch { _ => false }
+                    if due_time || due_batch {
+                        let work = try { has_pending_train_work(rt)? } catch { _ => false }
+                        if work {
+                            try {
+                                let rep = run_train_tick(rt)?
+                                log_tick_summary(rep)
+                            } catch {
+                                e => std.sys.Stdio.eprintln("[vein-server tick] error: ${std.text.show(e)}")
+                            }
+                        }
+                        last_tick_ms = now_ms
+                    }
+                }
+                .Continue
+            })?
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vein-server I/O error")
+            return 1u8
+        },
+        _ => {
+            std.sys.Stdio.eprintln("vein-server startup or database error")
+            return 1u8
+        },
+    }
+    let _ = run_res
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let parsed = try { cli.parse<ServerArgs>(std.os.args())? } catch {
+            cli.Usage { .. } => {
+                std.sys.Stdio.eprintln("usage: vein-server [-p PORT] [-d DB_PATH] [--repo BARE_GIT --config TRAIN_JSON --allowed-signers FILE [--interval SEC] [--quarantine-agent CMD] [--manual] [--allow-unsigned-dev]]")
+                return 2u8
+            }
+        }
+        let port16: u16 = if parsed.port > 65535 { 7420u16 } else { parsed.port.to_u16() }
+        if !parsed.repo.is_empty() {
+            return run_live_daemon(parsed, port16)
+        }
+        let run_res = try {
+            provide { sql.sqlite.Open(parsed.db, .{}), VeinLive, VeinApi.App } {
+                init_schema()?
+                let listener = http.listen(port16)?
+                defer { std.sys.Net.close(move listener) ?? () }
+                let signals = std.sys.Signals.open([.Int, .Term])?
+                defer { signals.close() ?? () }
+                std.sys.Stdio.eprintln("vein-server (ledger-only) listening on http://127.0.0.1:${parsed.port} (db: ${parsed.db})")
+                http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("vein-server I/O error")
+                return 1u8
+            },
+            _ => {
+                std.sys.Stdio.eprintln("vein-server startup or database error")
+                return 1u8
+            },
+        }
+        let _ = run_res
+        0u8
+    }
+}

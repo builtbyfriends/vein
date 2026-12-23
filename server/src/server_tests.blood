@@ -1,0 +1,195 @@
+namespace vein_server
+
+priv fn sample_bundle(id: str, sha: str, irreversible: bool) -> vein_core.ChangeBundle {
+    vein_core.ChangeBundle {
+        id: id.clone(),
+        repo: "builtbyfriends/opencode",
+        domain: "services",
+        commit_sha: sha.clone(),
+        parent_sha: "base0000",
+        tree_sha: "tree_$sha",
+        test_suite_sha: "tests_v1",
+        irreversible,
+        entangled: false,
+        fix_attempts: 0,
+        max_fix_attempts: 2,
+        receipt_diverged: false,
+        context: vein_core.ContextBundle {
+            source: "bwf-thread",
+            thread_id: "thr_$id",
+            intent: "implement feature for $id",
+            transcript_digest: "xxh64:deadbeef",
+            transcript_preview: "User asked to update cli-runner",
+            author: "nvsd",
+            agent: "opencode",
+        },
+        state: .PendingAdmission,
+    }
+}
+
+priv fn edge_receipt(rid: str, bid: str, sha: str) -> vein_core.CheckReceipt {
+    vein_core.CheckReceipt {
+        id: rid.clone(),
+        bundle_id: bid.clone(),
+        check_name: "services:typecheck",
+        command: "bun turbo typecheck",
+        tree_sha: "tree_$sha",
+        test_suite_sha: "tests_v1",
+        env_fingerprint: "darwin-arm64:bun-1.4.4",
+        exit_code: 0,
+        duration_ms: 1450,
+        log_digest: "xxh64:1111",
+        log_tail: "ok",
+        runner_id: "mac-nvsd",
+        trust_tier: .SelfReported,
+        signature: "ssh-ed25519:local-sig",
+    }
+}
+
+test "end-to-end HTTP + bsqlite lifecycle: admission, divergence, quarantine, retry cap, and lkgr" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, VeinLive, VeinApi.App, http.Call.Loopback } {
+        init_schema()?
+        let api = VeinApi.Client { base: "http://local" }
+
+        assert api.health()?.status == "ok"
+
+        let req_checks: Vec<vein_core.CheckSpec> = [
+            vein_core.CheckSpec { name: "services:typecheck", command: "bun turbo typecheck" }
+        ]
+
+        // 1. Landing without edge receipts is rejected with exact missing checks.
+        let b1 = sample_bundle("bnd_1", "sha_111", false)
+        let empty_r: Vec<vein_core.CheckReceipt> = []
+        let r1 = api.land(vein_core.LandRequest {
+            bundle: b1.clone(),
+            required_checks: req_checks.clone(),
+            receipts: empty_r,
+        })?
+        assert !r1.admitted
+        assert r1.missing_checks.len() == 1
+
+        // 2. Submitting valid edge receipt admits bnd_1 optimistically to trunk.
+        let e1 = edge_receipt("rcp_e1", "bnd_1", "sha_111")
+        let r2 = api.land(vein_core.LandRequest {
+            bundle: b1,
+            required_checks: req_checks.clone(),
+            receipts: [e1],
+        })?
+        assert r2.admitted
+        assert r2.state == vein_core.BundleState.Admitted
+
+        // 3. CentralTrusted Tier-2 failure flags receipt divergence and quarantines clean bnd_1.
+        let central_fail = vein_core.CheckReceipt {
+            id: "rcp_c1",
+            bundle_id: "bnd_1",
+            check_name: "services:typecheck",
+            command: "bun run typecheck:tsc",
+            tree_sha: "tree_sha_111",
+            test_suite_sha: "tests_v1",
+            env_fingerprint: "linux-x64:tsc-7.1",
+            exit_code: 1,
+            duration_ms: 9200,
+            log_digest: "xxh64:bad",
+            log_tail: "TS2322: Type mismatch",
+            runner_id: "blacksmith-4vcpu",
+            trust_tier: .CentralTrusted,
+            signature: "central:sig",
+        }
+        let vfail = api.record_batch(vein_core.BatchVerifyRequest {
+            domain: "services",
+            up_to_bundle_id: "bnd_1",
+            passed: false,
+            culprit_bundle_id: "bnd_1",
+            entangled: false,
+            central_receipt: central_fail,
+        })?
+        assert vfail.action == "auto_revert_quarantined"
+        assert vfail.receipt_diverged
+        assert vfail.lkgr_sha == ""
+
+        // 4. Full bundle preserves commits + conversation + BOTH edge and central receipts.
+        let detail = api.get_bundle("bnd_1")?
+        assert detail.bundle.state == vein_core.BundleState.Quarantined
+        assert detail.bundle.receipt_diverged
+        assert detail.bundle.context.thread_id == "thr_bnd_1"
+        assert detail.receipts.len() == 2
+
+        // 5. Quarantine retry cap (max 2) escalates cleanly to NeedsHil.
+        let q1 = api.transition_quarantine("bnd_1", vein_core.TransitionRequest { action: .ClaimFix, note: "agent 2 attempt 1" })?
+        assert q1.state == vein_core.BundleState.Fixing && q1.fix_attempts == 1
+        let q2 = api.transition_quarantine("bnd_1", vein_core.TransitionRequest { action: .FixFailed, note: "still red" })?
+        assert q2.state == vein_core.BundleState.Quarantined
+        let q3 = api.transition_quarantine("bnd_1", vein_core.TransitionRequest { action: .ClaimFix, note: "agent 2 attempt 2" })?
+        assert q3.state == vein_core.BundleState.Fixing && q3.fix_attempts == 2
+        let q4 = api.transition_quarantine("bnd_1", vein_core.TransitionRequest { action: .FixFailed, note: "exhausted" })?
+        assert q4.state == vein_core.BundleState.NeedsHil
+
+        // 6. Irreversible DB migration commit cannot be auto-reverted -> FixForward holding lkgr.
+        let b2 = sample_bundle("bnd_mig", "sha_222", true)
+        let e2 = edge_receipt("rcp_e2", "bnd_mig", "sha_222")
+        assert api.land(vein_core.LandRequest {
+            bundle: b2,
+            required_checks: req_checks,
+            receipts: [e2],
+        })?.admitted
+        let mig_fail = vein_core.CheckReceipt {
+            id: "rcp_c2",
+            bundle_id: "bnd_mig",
+            check_name: "services:full-test",
+            command: "bun turbo test",
+            tree_sha: "tree_sha_222",
+            test_suite_sha: "tests_v1",
+            env_fingerprint: "linux-x64",
+            exit_code: 1,
+            duration_ms: 5000,
+            log_digest: "xxh64:mig",
+            log_tail: "migration error",
+            runner_id: "blacksmith-4vcpu",
+            trust_tier: .CentralTrusted,
+            signature: "central:sig2",
+        }
+        let v_mig = api.record_batch(vein_core.BatchVerifyRequest {
+            domain: "services",
+            up_to_bundle_id: "bnd_mig",
+            passed: false,
+            culprit_bundle_id: "bnd_mig",
+            entangled: false,
+            central_receipt: mig_fail,
+        })?
+        assert v_mig.action == "fix_forward_lkgr_held"
+
+        // 7. CentralTrusted pass advances domain lkgr cleanly.
+        let central_pass = vein_core.CheckReceipt {
+            id: "rcp_c3",
+            bundle_id: "bnd_mig",
+            check_name: "services:full-test",
+            command: "bun turbo test",
+            tree_sha: "tree_sha_222",
+            test_suite_sha: "tests_v1",
+            env_fingerprint: "linux-x64",
+            exit_code: 0,
+            duration_ms: 4800,
+            log_digest: "xxh64:ok",
+            log_tail: "all green",
+            runner_id: "blacksmith-4vcpu",
+            trust_tier: .CentralTrusted,
+            signature: "central:sig3",
+        }
+        let v_ok = api.record_batch(vein_core.BatchVerifyRequest {
+            domain: "services",
+            up_to_bundle_id: "bnd_mig",
+            passed: true,
+            culprit_bundle_id: "",
+            entangled: false,
+            central_receipt: central_pass,
+        })?
+        assert v_ok.action == "lkgr_advanced"
+        assert v_ok.lkgr_sha == "sha_222"
+
+        let st = api.status()?
+        assert st.total_bundles == 2
+        assert st.domains.len() == 1
+        assert st.domains[0].lkgr_sha == "sha_222"
+        assert st.domains[0].needs_hil_count == 1
+    }
+}

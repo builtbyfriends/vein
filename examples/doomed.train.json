@@ -1,0 +1,29 @@
+{
+  "repo": "doomed/app",
+  "trunk": "main",
+  "max_fix_attempts": 3,
+  "batch_window_seconds": 300,
+  "batch_max_commits": 5,
+  "irreversible_paths": [
+    "releases/state.json"
+  ],
+  "domains": [
+    {
+      "name": "app",
+      "lkgr_ref": "refs/lkgr/app",
+      "paths": ["src/**", "doomed.config.ts"],
+      "tier1_checks": [
+        {
+          "name": "doomed:check",
+          "command": "doomed check --sign-receipt --json"
+        }
+      ],
+      "tier2_checks": [
+        {
+          "name": "doomed:strict",
+          "command": "doomed check --no-cache --strict --sign-receipt --json"
+        }
+      ]
+    }
+  ]
+}

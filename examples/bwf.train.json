@@ -1,0 +1,63 @@
+{
+  "repo": "builtbyfriends/opencode",
+  "trunk": "dev",
+  "max_fix_attempts": 3,
+  "batch_window_seconds": 360,
+  "batch_max_commits": 6,
+  "irreversible_paths": [
+    "packages/bwf-core/migrations/**",
+    "packages/bwf-core/drizzle/**"
+  ],
+  "domains": [
+    {
+      "name": "services",
+      "lkgr_ref": "refs/lkgr/services",
+      "paths": ["services/**", "packages/bwf-*/**", "bun.lock"],
+      "tier1_checks": [
+        {
+          "name": "services:lint",
+          "command": "bun run lint:changed HEAD^1"
+        },
+        {
+          "name": "services:typecheck",
+          "command": "bun turbo typecheck --filter=./services/* --filter=./packages/bwf-* --concurrency=3"
+        },
+        {
+          "name": "services:unit",
+          "command": "GITHUB_ACTIONS=false bun turbo test --affected --concurrency=3"
+        }
+      ],
+      "tier2_checks": [
+        {
+          "name": "services:tsc",
+          "command": "bun run typecheck:tsc"
+        },
+        {
+          "name": "services:full-test",
+          "command": "GITHUB_ACTIONS=false bun turbo test --filter=./services/* --filter=./packages/bwf-* --concurrency=3"
+        }
+      ]
+    },
+    {
+      "name": "desktop",
+      "lkgr_ref": "refs/lkgr/desktop",
+      "paths": ["packages/desktop/**", ".github/release/**"],
+      "tier1_checks": [
+        {
+          "name": "desktop:guardrails",
+          "command": "cd packages/desktop && bash scripts/guardrails.sh"
+        }
+      ],
+      "tier2_checks": [
+        {
+          "name": "desktop:wasm-check",
+          "command": "cd packages/desktop && pwsh scripts/web.ps1 -Check"
+        },
+        {
+          "name": "desktop:macos-smoke",
+          "command": "cd packages/desktop && OPENCODE_RUNE_SMOKE_HEADLESS=1 apps/desktop/scripts/smoke-app.sh"
+        }
+      ]
+    }
+  ]
+}

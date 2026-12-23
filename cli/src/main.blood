@@ -1,0 +1,477 @@
+namespace vein_cli
+
+priv fn usage() -> str {
+    """
+vein — trustless distributed CI & context-preserving trunk CLI
+
+Commands:
+  vein check [--config FILE] [--repo DIR] [--domain NAME] [--sign-key PATH]
+  vein land --server URL --config FILE --intent TEXT [--repo DIR] [--domain NAME]
+            [--thread-id ID] [--transcript FILE] [--sign-key PATH] [--doomed-receipt FILE] [--auto-check] [--sync]
+  vein status --server URL
+  vein tick --server URL
+  vein incident ingest --server URL --bundle ID --app APP --reason TEXT [--recording FILE] [--explore-token TOKEN] [--stage trial] [--channel canary]
+  vein quarantine list --server URL
+  vein quarantine show ID --server URL
+  vein quarantine handoff ID --server URL
+  vein quarantine claim|pass|fail|hil|park|resume|abandon ID --server URL [--note TEXT]
+  vein hil show|approve|park|resume|abandon ID --server URL [--note TEXT]
+"""
+}
+
+priv fn flag_value(args: Vec<str>, name: str, fallback: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == name && i + 1 < args.len() {
+            return args[i + 1].clone()
+        }
+    }
+    fallback.clone()
+}
+
+priv fn has_flag(args: Vec<str>, name: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == name { return true }
+    }
+    false
+}
+
+priv fn load_config(path: str) -> vein_core.TrainConfig needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let raw = std.sys.Fs.read_text(path)?
+    std.json.decode<vein_core.TrainConfig>(raw)?
+}
+
+priv fn http_get_json<T: std.Json>(url: str) -> T needs { http.Client } fails { http.ClientError } {
+    let req = http.ClientRequest.get(url)
+    http.Client.execute(req)?.filter_status_ok()?.json<T>()?
+}
+
+priv fn http_post_json<B: std.Json, R: std.Json>(url: str, body: B) -> R needs { http.Client } fails { http.ClientError } {
+    let req = http.ClientRequest.post(url).with_json(body)
+    http.Client.execute(req)?.filter_status_ok()?.json<R>()?
+}
+
+priv fn http_post_empty<R: std.Json>(url: str) -> R needs { http.Client } fails { http.ClientError } {
+    let req = http.ClientRequest.post(url)
+    http.Client.execute(req)?.filter_status_ok()?.json<R>()?
+}
+
+priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let cfg_path = flag_value(args, "--config", "examples/bwf.train.json")
+    let repo_dir = flag_value(args, "--repo", ".")
+    let dom_flag = flag_value(args, "--domain", "")
+    let sign_key = flag_value(args, "--sign-key", "")
+    let doomed_receipt_path = flag_value(args, "--doomed-receipt", "")
+    let runner_id = flag_value(args, "--runner-id", "local-edge")
+
+    let res = try {
+        let cfg = load_config(cfg_path)?
+        let snap = snapshot_git(repo_dir)?
+        let .Some(dom) = detect_domain(cfg, snap.touched_paths, dom_flag) else {
+            std.sys.Stdio.eprintln("no matching domain in config")
+            return 1u8
+        }
+        let env_fp = env_fingerprint()
+        let bundle_id = "bnd_${hash_str("${snap.commit_sha}:${snap.tree_sha}").replace(":", "_")}"
+        let receipts: Vec<vein_core.CheckReceipt> = []
+        let all_ok = true
+        for i in 0..dom.tier1_checks.len() {
+            let spec = dom.tier1_checks[i]
+            std.sys.Stdio.eprintln("[vein check] running ${spec.name}: ${spec.command}")
+            let r = execute_check(bundle_id, snap.tree_sha, snap.test_suite_sha, env_fp, runner_id, sign_key, spec, repo_dir)?
+            if r.exit_code != 0 { all_ok = false }
+            receipts.push(r)
+        }
+        let encoded = std.json.encode(receipts)
+        std.sys.Stdio.write_out("$encoded\n")?
+        if all_ok { 0u8 } else { 1u8 }
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vein check error: filesystem or process I/O failed")
+            1u8
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("vein check error: invalid UTF-8 in config or output")
+            1u8
+        },
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("vein check error: failed to parse train config JSON")
+            1u8
+        },
+    }
+    res
+}
+
+priv fn cmd_land(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
+    let server = flag_value(args, "--server", "http://127.0.0.1:7420")
+    let cfg_path = flag_value(args, "--config", "examples/bwf.train.json")
+    let repo_dir = flag_value(args, "--repo", ".")
+    let dom_flag = flag_value(args, "--domain", "")
+    let intent = flag_value(args, "--intent", "")
+    let thread_id = flag_value(args, "--thread-id", "local-thread")
+    let transcript_path = flag_value(args, "--transcript", "")
+    let sign_key = flag_value(args, "--sign-key", "")
+    let doomed_receipt_path = flag_value(args, "--doomed-receipt", "")
+    let runner_id = flag_value(args, "--runner-id", "local-edge")
+    let auto_check = has_flag(args, "--auto-check")
+    let sync_after = has_flag(args, "--sync")
+
+    let res = try {
+        let cfg = load_config(cfg_path)?
+        let snap = snapshot_git_for_trunk(repo_dir, cfg.trunk)?
+        let .Some(dom) = detect_domain(cfg, snap.touched_paths, dom_flag) else {
+            std.sys.Stdio.eprintln("no matching domain in config")
+            return 1u8
+        }
+        let transcript_raw = if transcript_path.is_empty() {
+            let log_ctx = git_stdout(["log", "--no-color", "-n", "5", "--stat"], repo_dir)?
+            "intent: $intent\n\n$log_ctx"
+        } else {
+            std.sys.Fs.read_text(transcript_path)?
+        }
+        let bundle_id = "bnd_${hash_str("${snap.commit_sha}:${snap.tree_sha}").replace(":", "_")}"
+        let irr = any_irreversible(cfg, snap.touched_paths)
+        let receipts: Vec<vein_core.CheckReceipt> = []
+        if !doomed_receipt_path.is_empty() {
+            match load_doomed_receipt_file(doomed_receipt_path)? {
+                .Some(parsed) => {
+                    if !parsed.saved_shape_compatible {
+                        irr = true
+                    }
+                    receipts.push(parsed.receipt)
+                },
+                .None => {
+                    std.sys.Stdio.eprintln("vein land error: could not parse Doomed receipt file: $doomed_receipt_path")
+                    return 1u8
+                },
+            }
+        }
+        let bundle = vein_core.ChangeBundle {
+            id: bundle_id.clone(),
+            repo: cfg.repo.clone(),
+            domain: dom.name.clone(),
+            commit_sha: snap.commit_sha.clone(),
+            parent_sha: snap.parent_sha.clone(),
+            tree_sha: snap.tree_sha.clone(),
+            test_suite_sha: snap.test_suite_sha.clone(),
+            irreversible: irr,
+            entangled: false,
+            fix_attempts: 0,
+            max_fix_attempts: cfg.max_fix_attempts,
+            receipt_diverged: false,
+            context: vein_core.ContextBundle {
+                source: if transcript_path.is_empty() { "vein-cli" } else { "transcript-file" },
+                thread_id,
+                intent,
+                transcript_digest: hash_str(transcript_raw),
+                transcript_preview: tail_text(transcript_raw, 2048u64),
+                author: snap.author.clone(),
+                agent: "edge-agent",
+            },
+            state: .PendingAdmission,
+        }
+
+        let land_url = "$server/bundles/land"
+        let initial_bundle_b64 = if auto_check && receipts.is_empty() && !dom.tier1_checks.is_empty() {
+            ""
+        } else {
+            create_git_bundle_b64(repo_dir, cfg.trunk)?
+        }
+
+        let first_resp = http_post_json<vein_core.LandRequest, vein_core.LandResponse>(
+            land_url,
+            vein_core.LandRequest {
+                bundle: bundle.clone(),
+                required_checks: dom.tier1_checks.clone(),
+                receipts: receipts.clone(),
+                git_bundle_b64: initial_bundle_b64,
+                full_transcript: transcript_raw.clone(),
+            },
+        )?
+
+        if !first_resp.admitted && !first_resp.missing_checks.is_empty() && auto_check {
+            let env_fp = env_fingerprint()
+            for i in 0..first_resp.missing_checks.len() {
+                let spec = first_resp.missing_checks[i]
+                std.sys.Stdio.eprintln("[vein land] server required check ${spec.name}; running on local compute...")
+                let r = execute_check(bundle_id, snap.tree_sha, snap.test_suite_sha, env_fp, runner_id, sign_key, spec, repo_dir)?
+                receipts.push(r)
+            }
+            let git_bundle_b64 = create_git_bundle_b64(repo_dir, cfg.trunk)?
+            let second_resp = http_post_json<vein_core.LandRequest, vein_core.LandResponse>(
+                land_url,
+                vein_core.LandRequest {
+                    bundle,
+                    required_checks: dom.tier1_checks,
+                    receipts,
+                    git_bundle_b64,
+                    full_transcript: transcript_raw,
+                },
+            )?
+            if second_resp.admitted && sync_after {
+                let _ = run_cmd("git", ["fetch", "origin", cfg.trunk.clone()], repo_dir)?
+                let _ = run_cmd("git", ["reset", "--hard", "FETCH_HEAD"], repo_dir)?
+            }
+            std.sys.Stdio.write_out("${std.json.encode(second_resp)}\n")?
+            return if second_resp.admitted { 0u8 } else { 1u8 }
+        }
+
+        if first_resp.admitted && sync_after {
+            let _ = run_cmd("git", ["fetch", "origin", cfg.trunk.clone()], repo_dir)?
+            let _ = run_cmd("git", ["reset", "--hard", "FETCH_HEAD"], repo_dir)?
+        }
+        std.sys.Stdio.write_out("${std.json.encode(first_resp)}\n")?
+        if first_resp.admitted { 0u8 } else { 1u8 }
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vein land error: filesystem or process I/O failed")
+            1u8
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("vein land error: invalid UTF-8 input")
+            1u8
+        },
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("vein land error: invalid JSON config")
+            1u8
+        },
+        http.ClientError.Request { url, .. } => {
+            std.sys.Stdio.eprintln("vein land error: request failed for $url")
+            1u8
+        },
+        http.ClientError.Response { url, status, .. } => {
+            std.sys.Stdio.eprintln("vein land error: HTTP $status from $url")
+            1u8
+        },
+    }
+    res
+}
+
+priv fn cmd_status(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
+    let server = flag_value(args, "--server", "http://127.0.0.1:7420")
+    try {
+        let st = http_get_json<vein_core.TrainStatus>("$server/train/status")?
+        std.sys.Stdio.write_out("${std.json.encode(st)}\n")?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vein status error: stdout write failed")
+            1u8
+        },
+        http.ClientError.Request { url, .. } => {
+            std.sys.Stdio.eprintln("vein status error: request failed for $url")
+            1u8
+        },
+        http.ClientError.Response { url, status, .. } => {
+            std.sys.Stdio.eprintln("vein status error: HTTP $status from $url")
+            1u8
+        },
+    }
+}
+
+priv fn cmd_tick(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
+    let server = flag_value(args, "--server", "http://127.0.0.1:7420")
+    try {
+        let rep = http_post_empty<vein_core.TrainTickResponse>("$server/train/tick")?
+        std.sys.Stdio.write_out("${std.json.encode(rep)}\n")?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vein tick error: stdout write failed")
+            1u8
+        },
+        http.ClientError.Request { url, .. } => {
+            std.sys.Stdio.eprintln("vein tick error: request failed for $url")
+            1u8
+        },
+        http.ClientError.Response { url, status, .. } => {
+            std.sys.Stdio.eprintln("vein tick error: HTTP $status from $url")
+            1u8
+        },
+    }
+}
+
+priv fn parse_q_action(verb: str) -> Option<vein_core.QuarantineAction> {
+    if verb == "claim" { return .Some(vein_core.QuarantineAction.ClaimFix) }
+    if verb == "pass" { return .Some(vein_core.QuarantineAction.FixPassed) }
+    if verb == "fail" { return .Some(vein_core.QuarantineAction.FixFailed) }
+    if verb == "hil" { return .Some(vein_core.QuarantineAction.EscalateHil) }
+    if verb == "park" { return .Some(vein_core.QuarantineAction.ParkWaiting) }
+    if verb == "resume" { return .Some(vein_core.QuarantineAction.ResumeFromWait) }
+    if verb == "abandon" { return .Some(vein_core.QuarantineAction.Abandon) }
+    .None
+}
+
+priv fn cmd_quarantine(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln(usage())
+        return 2u8
+    }
+    let verb = args[1]
+    let server = flag_value(args, "--server", "http://127.0.0.1:7420")
+    try {
+        if verb == "list" {
+            let items = http_get_json<Vec<vein_core.ChangeBundle>>("$server/quarantine")?
+            std.sys.Stdio.write_out("${std.json.encode(items)}\n")?
+            return 0u8
+        }
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("missing bundle ID")
+            return 2u8
+        }
+        let id = args[2]
+        if verb == "show" {
+            let detail = http_get_json<vein_core.BundleDetail>("$server/bundles/$id")?
+            std.sys.Stdio.write_out("${std.json.encode(detail)}\n")?
+            return 0u8
+        }
+        if verb == "handoff" {
+            let handoff = http_get_json<vein_core.QuarantineHandoff>("$server/quarantine/$id/handoff")?
+            std.sys.Stdio.write_out("${std.json.encode(handoff)}\n")?
+            return 0u8
+        }
+        let .Some(act) = parse_q_action(verb) else {
+            std.sys.Stdio.eprintln("unknown quarantine action: $verb")
+            return 2u8
+        }
+        let note = flag_value(args, "--note", "")
+        let updated = http_post_json<vein_core.TransitionRequest, vein_core.ChangeBundle>(
+            "$server/quarantine/$id/transition",
+            vein_core.TransitionRequest { action: act, note },
+        )?
+        std.sys.Stdio.write_out("${std.json.encode(updated)}\n")?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vein quarantine error: stdout write failed")
+            1u8
+        },
+        http.ClientError.Request { url, .. } => {
+            std.sys.Stdio.eprintln("vein quarantine error: request failed for $url")
+            1u8
+        },
+        http.ClientError.Response { url, status, .. } => {
+            std.sys.Stdio.eprintln("vein quarantine error: HTTP $status from $url")
+            1u8
+        },
+    }
+}
+
+priv fn cmd_hil(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln(usage())
+        return 2u8
+    }
+    let verb = args[1]
+    let id = args[2]
+    let server = flag_value(args, "--server", "http://127.0.0.1:7420")
+    let note = flag_value(args, "--note", "")
+    try {
+        if verb == "show" {
+            let handoff = http_get_json<vein_core.QuarantineHandoff>("$server/quarantine/$id/handoff")?
+            std.sys.Stdio.write_out("${std.json.encode(handoff)}\n")?
+            return 0u8
+        }
+        let mapped = if verb == "approve" { "pass" } else { verb }
+        let .Some(act) = parse_q_action(mapped) else {
+            std.sys.Stdio.eprintln("unknown hil action: $verb (expected show|approve|park|resume|abandon)")
+            return 2u8
+        }
+        let updated = http_post_json<vein_core.TransitionRequest, vein_core.ChangeBundle>(
+            "$server/quarantine/$id/transition",
+            vein_core.TransitionRequest { action: act, note },
+        )?
+        std.sys.Stdio.write_out("${std.json.encode(updated)}\n")?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vein hil error: stdout write failed")
+            1u8
+        },
+        http.ClientError.Request { url, .. } => {
+            std.sys.Stdio.eprintln("vein hil error: request failed for $url")
+            1u8
+        },
+        http.ClientError.Response { url, status, .. } => {
+            std.sys.Stdio.eprintln("vein hil error: HTTP $status from $url")
+            1u8
+        },
+    }
+}
+
+priv fn cmd_incident(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
+    if args.len() < 2 || args[1] != "ingest" {
+        std.sys.Stdio.eprintln(usage())
+        return 2u8
+    }
+    let server = flag_value(args, "--server", "http://127.0.0.1:7420")
+    let bundle_id = flag_value(args, "--bundle", "")
+    let app_id = flag_value(args, "--app", "")
+    let reason = flag_value(args, "--reason", "doomed crash incident")
+    let stage = flag_value(args, "--stage", "trial")
+    let channel = flag_value(args, "--channel", "canary")
+    let incident_id = flag_value(args, "--id", "inc_cli")
+    let explore_token = flag_value(args, "--explore-token", "")
+    let rec_path = flag_value(args, "--recording", "")
+
+    if bundle_id.is_empty() || app_id.is_empty() {
+        std.sys.Stdio.eprintln("vein incident ingest requires --bundle ID and --app APP")
+        return 2u8
+    }
+    try {
+        let recording_jsonl = if rec_path.is_empty() { "" } else { std.sys.Fs.read_text(rec_path)? }
+        let resp = http_post_json<vein_core.DoomedIncidentIngestRequest, vein_core.IncidentIngestResponse>(
+            "$server/incidents/doomed",
+            vein_core.DoomedIncidentIngestRequest {
+                bundle_id,
+                incident_id,
+                app: app_id,
+                version: 0,
+                channel,
+                stage,
+                reason,
+                recording_jsonl,
+                explore_token,
+            },
+        )?
+        std.sys.Stdio.write_out("${std.json.encode(resp)}\n")?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vein incident ingest error: I/O failed")
+            1u8
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("vein incident ingest error: invalid UTF-8 in recording file")
+            1u8
+        },
+        http.ClientError.Request { url, .. } => {
+            std.sys.Stdio.eprintln("vein incident ingest error: request failed for $url")
+            1u8
+        },
+        http.ClientError.Response { url, status, .. } => {
+            std.sys.Stdio.eprintln("vein incident ingest error: HTTP $status from $url")
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    let client_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(client_cfg) } {
+        let args = std.os.args()
+        if args.is_empty() {
+            let _ = std.sys.Stdio.write_out(usage()) ?? ()
+            return 0u8
+        }
+        let sub = args[0]
+        if sub == "check" { return cmd_check(args) }
+        if sub == "land" { return cmd_land(args) }
+        if sub == "status" { return cmd_status(args) }
+        if sub == "tick" { return cmd_tick(args) }
+        if sub == "incident" { return cmd_incident(args) }
+        if sub == "quarantine" { return cmd_quarantine(args) }
+        if sub == "hil" { return cmd_hil(args) }
+        std.sys.Stdio.eprintln(usage())
+        2u8
+    }
+}

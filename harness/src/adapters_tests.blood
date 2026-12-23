@@ -1,0 +1,548 @@
+namespace vein_harness
+
+priv fn adapters_run_ok(program: str, args: Vec<str>, cwd: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let r = vein_cli.run_cmd(program, args, cwd)?
+    assert r.exit_code == 0
+    r.stdout.trim()
+}
+
+test "S15: Vein natively accepts Doomed Ed25519/SSHSIG check receipts, rejects rogue Doomed keys, and quarantines live crash incidents with deterministic replay" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-doomed-s15-")?
+        defer { close_tmp_quiet(move tmp) }
+        let root = tmp.path().clone()
+
+        let origin_bare = "$root/origin.git"
+        let seed_dir = "$root/seed"
+        let scratch_dir = "$root/scratch"
+        let signers_path = "$root/allowed_signers"
+        let doomed_cli = "/Users/zacknovosad/Projects/doomed/packages/doomed/cli/index.ts"
+        let doomed_pkg = "/Users/zacknovosad/Projects/doomed/packages/doomed"
+
+        std.sys.Fs.make_dir_all(origin_bare)?
+        std.sys.Fs.make_dir_all(seed_dir)?
+        std.sys.Fs.make_dir_all(scratch_dir)?
+        std.sys.Fs.make_dir_all("$seed_dir/src")?
+        std.sys.Fs.make_dir_all("$seed_dir/node_modules")?
+
+        let _ = adapters_run_ok("git", ["init", "--bare", "-b", "main", origin_bare.clone()], "")?
+        let _ = adapters_run_ok("git", ["init", "-b", "main", seed_dir.clone()], "")?
+        let _ = adapters_run_ok("git", ["config", "user.name", "Doomed Agent"], seed_dir)?
+        let _ = adapters_run_ok("git", ["config", "user.email", "doomed@vein.local"], seed_dir)?
+        let _ = adapters_run_ok("git", ["remote", "add", "origin", origin_bare.clone()], seed_dir)?
+
+        std.sys.write_text("$seed_dir/.gitignore", "node_modules/\ndist/\nkeys/\n")?
+        std.sys.write_text(
+            "$seed_dir/tsconfig.json",
+            r#"{"compilerOptions":{"target":"ESNext","module":"ESNext","moduleResolution":"bundler","jsx":"react-jsx","jsxImportSource":"doomed","strict":true,"noEmit":true}}"#,
+        )?
+        std.sys.write_text(
+            "$seed_dir/doomed.config.ts",
+            r#"import { defineConfig } from "doomed";
+export default defineConfig({
+  id: "com.vein.doomed.s15",
+  name: "VeinDoomed",
+  version: "1.0.0",
+  entry: "src/app.tsx",
+  window: { width: 480, height: 360 },
+});
+"#,
+        )?
+        std.sys.write_text(
+            "$seed_dir/src/counter.tsx",
+            r#"import { feature, number, Press, Stack, Text } from "doomed";
+export const Counter = feature("counter", {
+  state: { count: number(0) },
+  actions: { inc: { run: (s) => { s.count += 1; } } },
+  checks: { "non-negative": (s) => s.count >= 0 },
+  view: (s, a) => (
+    <Stack gap="sm">
+      <Text>{`Count: ${s.count}`}</Text>
+      <Press label="Increment" color="accent" onPress={() => a.inc()} />
+    </Stack>
+  ),
+});
+"#,
+        )?
+        std.sys.write_text(
+            "$seed_dir/src/app.tsx",
+            r#"import { app } from "doomed";
+import { Counter } from "./counter";
+export default app({ title: "VeinDoomed", features: [Counter], view: () => <Counter /> });
+"#,
+        )?
+        std.sys.write_text(
+            "$seed_dir/src/counter.test.ts",
+            r#"import { test } from "doomed/test";
+test("counter increments", (t) => {
+  t.sees("Count: 0");
+  t.press("Increment");
+  t.sees("Count: 1");
+});
+"#,
+        )?
+        let _ = adapters_run_ok("ln", ["-s", doomed_pkg.clone(), "$seed_dir/node_modules/doomed"], "")?
+        let _ = adapters_run_ok("git", ["add", "-A"], seed_dir)?
+        let _ = adapters_run_ok("git", ["commit", "-m", "chore: seed doomed app"], seed_dir)?
+        let _ = adapters_run_ok("git", ["push", "-u", "origin", "main"], seed_dir)?
+        let base_sha = adapters_run_ok("git", ["rev-parse", "HEAD"], seed_dir)?
+        let _ = adapters_run_ok("git", ["update-ref", "refs/lkgr/app", base_sha.clone()], origin_bare)?
+
+        // Export Doomed's Ed25519 key in OpenSSH allowed_signers format directly via `doomed keys --ssh`
+        let pub_ssh = adapters_run_ok("bun", [doomed_cli.clone(), "keys", "--ssh"], seed_dir)?
+        assert pub_ssh.starts_with("com.vein.doomed.s15 ssh-ed25519 ")
+        std.sys.write_text(signers_path, "$pub_ssh\n")?
+
+        // Configure Vein train for Doomed app (central Tier-1/Tier-2 symlinks node_modules/doomed in fresh clones)
+        let tier1_cmd = "mkdir -p node_modules && ln -sfn $doomed_pkg node_modules/doomed && bun $doomed_cli check --runs 10 --sign-receipt --json"
+        let tier2_cmd = "mkdir -p node_modules && ln -sfn $doomed_pkg node_modules/doomed && bun $doomed_cli check --no-cache --runs 10 --json"
+        let cfg = vein_core.TrainConfig {
+            repo: "doomed/s15",
+            trunk: "main",
+            max_fix_attempts: 3,
+            batch_window_seconds: 300,
+            batch_max_commits: 4,
+            irreversible_paths: ["releases/state.json"],
+            domains: [
+                vein_core.DomainConfig {
+                    name: "app",
+                    lkgr_ref: "refs/lkgr/app",
+                    paths: ["src/**", "doomed.config.ts"],
+                    tier1_checks: [
+                        vein_core.CheckSpec {
+                            name: "doomed:check",
+                            command: tier1_cmd,
+                        },
+                    ],
+                    tier2_checks: [
+                        vein_core.CheckSpec {
+                            name: "doomed:strict",
+                            command: tier2_cmd,
+                        },
+                    ],
+                },
+            ],
+        }
+
+        // Agent makes a feature change in seed_dir, commits it, and runs REAL `doomed check --sign-receipt`
+        std.sys.write_text(
+            "$seed_dir/src/counter.tsx",
+            r#"import { feature, number, Press, Stack, Text } from "doomed";
+export const Counter = feature("counter", {
+  state: { count: number(0) },
+  actions: { inc: { run: (s) => { s.count += 1; } } },
+  checks: { "non-negative": (s) => s.count >= 0 },
+  view: (s, a) => (
+    <Stack gap="sm">
+      <Text>{`Count: ${s.count}`}</Text>
+      <Press label="Increment" color="accent" onPress={() => a.inc()} />
+    </Stack>
+  ),
+});
+// feature update v2
+"#,
+        )?
+        let _ = adapters_run_ok("git", ["add", "-A"], seed_dir)?
+        let _ = adapters_run_ok("git", ["commit", "-m", "feat(counter): update counter v2"], seed_dir)?
+
+        let snap = vein_cli.snapshot_git_for_trunk(seed_dir, "main")?
+        let bundle_id = "bnd_doomed_s15_1"
+        let receipt_out = "$seed_dir/dist/check-receipt.json"
+        let check_cmd = vein_cli.run_cmd(
+            "bun",
+            [
+                doomed_cli.clone(),
+                "check",
+                "--runs",
+                "10",
+                "--receipt",
+                receipt_out.clone(),
+                "--bundle-id",
+                bundle_id.clone(),
+                "--check-name",
+                "doomed:check",
+                "--tree-sha",
+                snap.tree_sha.clone(),
+                "--test-suite-sha",
+                snap.test_suite_sha.clone(),
+                "--runner-id",
+                "doomed-edge-1",
+                "--json",
+            ],
+            seed_dir,
+        )?
+        assert check_cmd.exit_code == 0
+
+        let .Some(parsed) = vein_cli.load_doomed_receipt_file(receipt_out)? else {
+            assert false
+            return
+        }
+        assert parsed.saved_shape_compatible
+        assert parsed.receipt.provider == "doomed"
+        assert parsed.receipt.signature.starts_with("ssh-ed25519:-----BEGIN SSH SIGNATURE-----")
+
+        let bnd_b64 = vein_cli.create_git_bundle_b64(seed_dir, "main")?
+        let rt = vein_server.ServerRuntime {
+            origin_bare: origin_bare.clone(),
+            config: cfg.clone(),
+            allowed_signers: signers_path.clone(),
+            scratch_dir: scratch_dir.clone(),
+            quarantine_agent: "",
+            central_runner_id: "central-doomed",
+            allow_unsigned_dev: false,
+        }
+
+        provide { sql.sqlite.Memory, vein_server.VeinEngineLive(rt), vein_server.VeinApi.App, http.Call.Loopback } {
+            vein_server.init_schema()?
+            let api = vein_server.VeinApi.Client { base: "http://local" }
+
+            // 0. Rogue / forged SSH signature on Doomed receipt must be rejected with HTTP 403!
+            let rogue_rcp = vein_core.CheckReceipt {
+                id: parsed.receipt.id.clone(),
+                bundle_id: parsed.receipt.bundle_id.clone(),
+                check_name: parsed.receipt.check_name.clone(),
+                command: parsed.receipt.command.clone(),
+                tree_sha: parsed.receipt.tree_sha.clone(),
+                test_suite_sha: parsed.receipt.test_suite_sha.clone(),
+                env_fingerprint: parsed.receipt.env_fingerprint.clone(),
+                exit_code: parsed.receipt.exit_code,
+                duration_ms: parsed.receipt.duration_ms,
+                log_digest: parsed.receipt.log_digest.clone(),
+                log_tail: parsed.receipt.log_tail.clone(),
+                runner_id: parsed.receipt.runner_id.clone(),
+                trust_tier: parsed.receipt.trust_tier,
+                signature: "ssh-ed25519:-----BEGIN SSH SIGNATURE-----\nAAAAinvalid\n-----END SSH SIGNATURE-----\n",
+                provider: "doomed",
+                verdict_digest: parsed.receipt.verdict_digest.clone(),
+            }
+            let rogue_status = try {
+                let _ = api.land(vein_core.LandRequest {
+                    bundle: vein_core.ChangeBundle {
+                        id: bundle_id.clone(),
+                        repo: "doomed/s15",
+                        domain: "app",
+                        commit_sha: snap.commit_sha.clone(),
+                        parent_sha: snap.parent_sha.clone(),
+                        tree_sha: snap.tree_sha.clone(),
+                        test_suite_sha: snap.test_suite_sha.clone(),
+                        irreversible: false,
+                        entangled: false,
+                        fix_attempts: 0,
+                        max_fix_attempts: 3,
+                        receipt_diverged: false,
+                        context: vein_core.ContextBundle {
+                            source: "doomed-cli",
+                            thread_id: "thr_rogue",
+                            intent: "rogue",
+                            transcript_digest: "xxh64:abc",
+                            transcript_preview: "rogue",
+                            author: "Rogue",
+                            agent: "rogue",
+                        },
+                        state: .PendingAdmission,
+                    },
+                    required_checks: cfg.domains[0].tier1_checks.clone(),
+                    receipts: [rogue_rcp],
+                    git_bundle_b64: bnd_b64.clone(),
+                    full_transcript: "rogue",
+                })?
+                200u16
+            } catch {
+                http.ClientError.Response { status, .. } => status,
+                _ => 0u16,
+            }
+            assert rogue_status == 403u16
+
+            // 1. Land with Doomed's native Ed25519/SSHSIG receipt -> cryptographically verified & admitted!
+            let land_res = api.land(vein_core.LandRequest {
+                bundle: vein_core.ChangeBundle {
+                    id: bundle_id.clone(),
+                    repo: "doomed/s15",
+                    domain: "app",
+                    commit_sha: snap.commit_sha.clone(),
+                    parent_sha: snap.parent_sha.clone(),
+                    tree_sha: snap.tree_sha.clone(),
+                    test_suite_sha: snap.test_suite_sha.clone(),
+                    irreversible: false,
+                    entangled: false,
+                    fix_attempts: 0,
+                    max_fix_attempts: 3,
+                    receipt_diverged: false,
+                    context: vein_core.ContextBundle {
+                        source: "doomed-cli",
+                        thread_id: "thr_doomed_1",
+                        intent: "feat(counter): update counter v2",
+                        transcript_digest: "xxh64:abc",
+                        transcript_preview: "update counter feature cleanly",
+                        author: "Doomed Agent",
+                        agent: "doomed-agent",
+                    },
+                    state: .PendingAdmission,
+                },
+                required_checks: cfg.domains[0].tier1_checks.clone(),
+                receipts: [parsed.receipt.clone()],
+                git_bundle_b64: bnd_b64,
+                full_transcript: "User: update counter feature\nAgent: updated src/counter.tsx and verified with doomed check",
+            })?
+            assert land_res.admitted
+            assert !land_res.commit_sha.is_empty()
+
+            // 2. Central Tier-2 tick runs strict doomed check & advances refs/lkgr/app
+            let tick = api.tick()?
+            assert tick.domains.len() == 1
+            assert tick.domains[0].passed
+            assert tick.domains[0].lkgr_sha == land_res.commit_sha
+
+            // 3. Ingest a live Doomed canary crash incident with deterministic recording -> auto-reverts & attaches replay_artifact to handoff!
+            let rec_jsonl = "{\"from\":{\"state\":{\"counter\":{\"count\":0}}}}\n{\"type\":\"action\",\"name\":\"counter.inc\",\"input\":{},\"by\":\"person\",\"at\":1,\"seed\":9}\n"
+            let inc = api.ingest_doomed_incident(vein_core.DoomedIncidentIngestRequest {
+                bundle_id: bundle_id.clone(),
+                incident_id: "inc_canary_99",
+                app: "com.vein.doomed.s15",
+                version: 2000,
+                channel: "canary",
+                stage: "trial",
+                reason: "Trial failed: boom in counter",
+                recording_jsonl: rec_jsonl.clone(),
+                explore_token: "dm1_test_token",
+            })?
+            assert inc.accepted
+            assert inc.replay_stored
+            assert inc.state == vein_core.BundleState.Quarantined
+
+            let handoff = api.get_handoff(bundle_id.clone())?
+            assert handoff.replay_artifact == rec_jsonl
+            assert handoff.central_failure_receipt.provider == "doomed"
+            assert handoff.central_failure_receipt.log_tail.contains("inc_canary_99")
+            assert handoff.original_transcript.contains("updated src/counter.tsx")
+        }
+    }
+}
+
+test "S16: Vein natively accepts Blood k2 store verdicts (blood --json check / test) and detects k2 verdict divergence" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-blood-s16-")?
+        defer { close_tmp_quiet(move tmp) }
+        let root = tmp.path().clone()
+
+        let origin_bare = "$root/origin.git"
+        let seed_dir = "$root/seed"
+        let scratch_dir = "$root/scratch"
+        let key_path = "$root/agent_ed25519"
+        let signers_path = "$root/allowed_signers"
+        let blood_bin = "/Users/zacknovosad/.blood/bin/blood"
+
+        std.sys.Fs.make_dir_all(origin_bare)?
+        std.sys.Fs.make_dir_all("$seed_dir/src")?
+        std.sys.Fs.make_dir_all(scratch_dir)?
+
+        let _ = adapters_run_ok("ssh-keygen", ["-t", "ed25519", "-N", "", "-f", key_path.clone()], "")?
+        let pub_raw = std.sys.Fs.read_text("$key_path.pub")?.trim()
+        std.sys.write_text(signers_path, "blood-agent@vein.local $pub_raw\n")?
+
+        let _ = adapters_run_ok("git", ["init", "--bare", "-b", "main", origin_bare.clone()], "")?
+        let _ = adapters_run_ok("git", ["init", "-b", "main", seed_dir.clone()], "")?
+        let _ = adapters_run_ok("git", ["config", "user.name", "Blood Agent"], seed_dir)?
+        let _ = adapters_run_ok("git", ["config", "user.email", "blood@vein.local"], seed_dir)?
+        let _ = adapters_run_ok("git", ["remote", "add", "origin", origin_bare.clone()], seed_dir)?
+
+        std.sys.write_text("$seed_dir/.gitignore", ".blood/\n")?
+        std.sys.write_text("$seed_dir/package.blood", "Package { name: \"mini_blood\" }\n")?
+        std.sys.write_text(
+            "$seed_dir/src/lib.blood",
+            r#"namespace mini_blood
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+test "add works" {
+    assert add(2, 3) == 5
+}
+"#,
+        )?
+        let _ = adapters_run_ok("git", ["add", "-A"], seed_dir)?
+        let _ = adapters_run_ok("git", ["commit", "-m", "chore: seed blood package"], seed_dir)?
+        let _ = adapters_run_ok("git", ["push", "-u", "origin", "main"], seed_dir)?
+        let base_sha = adapters_run_ok("git", ["rev-parse", "HEAD"], seed_dir)?
+        let _ = adapters_run_ok("git", ["update-ref", "refs/lkgr/blood", base_sha], origin_bare)?
+
+        let cfg = vein_core.TrainConfig {
+            repo: "blood/mini",
+            trunk: "main",
+            max_fix_attempts: 3,
+            batch_window_seconds: 300,
+            batch_max_commits: 4,
+            irreversible_paths: ["package.lock"],
+            domains: [
+                vein_core.DomainConfig {
+                    name: "blood",
+                    lkgr_ref: "refs/lkgr/blood",
+                    paths: ["src/**", "package.blood"],
+                    tier1_checks: [
+                        vein_core.CheckSpec {
+                            name: "blood:check",
+                            command: "$blood_bin --json check",
+                        },
+                    ],
+                    tier2_checks: [
+                        vein_core.CheckSpec {
+                            name: "blood:check",
+                            command: "$blood_bin --json check",
+                        },
+                    ],
+                },
+            ],
+        }
+
+        // Agent edits mini_blood and runs REAL `blood --json check` via `vein_cli.execute_check`
+        std.sys.write_text(
+            "$seed_dir/src/lib.blood",
+            r#"namespace mini_blood
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+pub fn mul(a: i64, b: i64) -> i64 {
+    a * b
+}
+
+test "add works" {
+    assert add(2, 3) == 5
+    assert mul(3, 4) == 12
+}
+"#,
+        )?
+        let _ = adapters_run_ok("git", ["add", "-A"], seed_dir)?
+        let _ = adapters_run_ok("git", ["commit", "-m", "feat(math): add mul"], seed_dir)?
+
+        let snap = vein_cli.snapshot_git_for_trunk(seed_dir, "main")?
+        let bundle_id = "bnd_blood_s16_1"
+        let rcp = vein_cli.execute_check(
+            bundle_id,
+            snap.tree_sha,
+            snap.test_suite_sha,
+            vein_cli.env_fingerprint(),
+            "blood-edge-1",
+            key_path,
+            cfg.domains[0].tier1_checks[0],
+            seed_dir,
+        )?
+        assert rcp.exit_code == 0
+        assert rcp.provider == "blood-k2"
+        assert rcp.verdict_digest.starts_with("k2:check:head=")
+        assert rcp.signature.starts_with("ssh-ed25519:")
+
+        // Prove pure divergence detector catches mismatched k2 verdict digests on same (tree_sha, check_name)
+        let central_same = vein_core.CheckReceipt {
+            id: "rcp_c_same",
+            bundle_id: bundle_id.clone(),
+            check_name: rcp.check_name.clone(),
+            command: rcp.command.clone(),
+            tree_sha: rcp.tree_sha.clone(),
+            test_suite_sha: rcp.test_suite_sha.clone(),
+            env_fingerprint: "central",
+            exit_code: 0,
+            duration_ms: 10,
+            log_digest: "xxh64:1",
+            log_tail: "ok",
+            runner_id: "central",
+            trust_tier: .CentralTrusted,
+            signature: "central",
+            provider: "blood-k2",
+            verdict_digest: rcp.verdict_digest.clone(),
+        }
+        assert !vein_core.detect_receipt_divergence([rcp.clone()], central_same)
+
+        let central_diff = vein_core.CheckReceipt {
+            id: "rcp_c_diff",
+            bundle_id: bundle_id.clone(),
+            check_name: rcp.check_name.clone(),
+            command: rcp.command.clone(),
+            tree_sha: rcp.tree_sha.clone(),
+            test_suite_sha: rcp.test_suite_sha.clone(),
+            env_fingerprint: "central",
+            exit_code: 0,
+            duration_ms: 10,
+            log_digest: "xxh64:2",
+            log_tail: "ok",
+            runner_id: "central",
+            trust_tier: .CentralTrusted,
+            signature: "central",
+            provider: "blood-k2",
+            verdict_digest: "k2:check:head=0000:verdict=stale:ok=true",
+        }
+        assert vein_core.detect_receipt_divergence([rcp.clone()], central_diff)
+
+        // Land Blood k2 receipt through live VeinEngineLive HTTP + bsqlite and advance refs/lkgr/blood!
+        let bnd_b64 = vein_cli.create_git_bundle_b64(seed_dir, "main")?
+        let rt = vein_server.ServerRuntime {
+            origin_bare: origin_bare.clone(),
+            config: cfg.clone(),
+            allowed_signers: signers_path.clone(),
+            scratch_dir: scratch_dir.clone(),
+            quarantine_agent: "",
+            central_runner_id: "central-blood",
+            allow_unsigned_dev: false,
+        }
+
+        provide { sql.sqlite.Memory, vein_server.VeinEngineLive(rt), vein_server.VeinApi.App, http.Call.Loopback } {
+            vein_server.init_schema()?
+            let api = vein_server.VeinApi.Client { base: "http://local" }
+
+            let land_res = api.land(vein_core.LandRequest {
+                bundle: vein_core.ChangeBundle {
+                    id: bundle_id.clone(),
+                    repo: "blood/mini",
+                    domain: "blood",
+                    commit_sha: snap.commit_sha.clone(),
+                    parent_sha: snap.parent_sha.clone(),
+                    tree_sha: snap.tree_sha.clone(),
+                    test_suite_sha: snap.test_suite_sha.clone(),
+                    irreversible: false,
+                    entangled: false,
+                    fix_attempts: 0,
+                    max_fix_attempts: 3,
+                    receipt_diverged: false,
+                    context: vein_core.ContextBundle {
+                        source: "blood-k2",
+                        thread_id: "thr_blood_1",
+                        intent: "feat(math): add mul",
+                        transcript_digest: "xxh64:def",
+                        transcript_preview: "added mul function and verified with blood --json check",
+                        author: "Blood Agent",
+                        agent: "blood-agent",
+                    },
+                    state: .PendingAdmission,
+                },
+                required_checks: cfg.domains[0].tier1_checks.clone(),
+                receipts: [rcp.clone()],
+                git_bundle_b64: bnd_b64,
+                full_transcript: "Added mul to mini_blood and verified k2 store verdict",
+            })?
+            assert land_res.admitted
+
+            let tick = api.tick()?
+            assert tick.domains.len() == 1
+            assert tick.domains[0].passed
+            assert tick.domains[0].lkgr_sha == land_res.commit_sha
+
+            let detail = api.get_bundle(bundle_id)?
+            assert detail.bundle.state == vein_core.BundleState.Verified
+            let found_blood_edge = false
+            let found_blood_central = false
+            for i in 0..detail.receipts.len() {
+                if detail.receipts[i].provider == "blood-k2" {
+                    if detail.receipts[i].trust_tier == vein_core.TrustTier.CentralTrusted {
+                        found_blood_central = true
+                    } else {
+                        found_blood_edge = true
+                    }
+                }
+            }
+            assert found_blood_edge
+            assert found_blood_central
+        }
+    }
+}

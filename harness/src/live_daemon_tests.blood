@@ -1,0 +1,329 @@
+namespace vein_harness
+
+priv fn http_land_req(
+    w: World,
+    ws: str,
+    domain_name: str,
+    intent: str,
+    thread_id: str,
+    transcript: str,
+    sign_key: str,
+    runner_id: str,
+) -> vein_core.LandRequest needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let base_req = prepare_land_request(w, ws, domain_name, intent, thread_id, transcript, sign_key, runner_id)?
+    let bnd_b64 = vein_cli.create_git_bundle_b64(ws, w.config.trunk)?
+    vein_core.LandRequest {
+        bundle: base_req.bundle,
+        required_checks: base_req.required_checks,
+        receipts: base_req.receipts,
+        git_bundle_b64: bnd_b64,
+        full_transcript: transcript.clone(),
+    }
+}
+
+test "S13: live HTTP VeinEngineLive Git-bundle landing, zero-trust checks, tick bisection, handoff, and auto-heal" {
+    provide { std.sys.Host } {
+        let w = spawn_world("s13_http")?
+        defer { close_world(move w) }
+        let (honest_agent, _, _) = write_scripted_agents(w)?
+
+        let rt = vein_server.ServerRuntime {
+            origin_bare: w.origin_bare.clone(),
+            config: w.config.clone(),
+            allowed_signers: w.allowed_signers.clone(),
+            scratch_dir: w.scratch_dir.clone(),
+            quarantine_agent: honest_agent,
+            central_runner_id: "live-http-central",
+            allow_unsigned_dev: false,
+        }
+
+        provide { sql.sqlite.Memory, vein_server.VeinEngineLive(rt), vein_server.VeinApi.App, http.Call.Loopback } {
+            vein_server.init_schema()?
+            let api = vein_server.VeinApi.Client { base: "http://local" }
+
+            // 1. Live engine health check
+            let h = api.health()?
+            assert h.status == "ok"
+            assert h.engine == "vein-live-git-ssh-bsqlite"
+
+            // 2. Agent A edits services feature; probe with empty receipts & spoofed required_checks: []
+            let ws_a = clone_agent_ws(w, "http_a")?
+            let ws_conflict = clone_agent_ws(w, "http_conflict")?
+            let _ = commit_edit(ws_a, "services/cli-runner/http_feat.txt", "live-http-v1\n", "feat(services): http feat")?
+
+            let valid_req = http_land_req(
+                w,
+                ws_a,
+                "services",
+                "feat(services): land over HTTP",
+                "thr_http_1",
+                "full live HTTP conversation transcript #1",
+                w.agent_a_key,
+                "edge-mac-a",
+            )?
+
+            let empty_checks: Vec<vein_core.CheckSpec> = []
+            let empty_rcps: Vec<vein_core.CheckReceipt> = []
+            let probe = api.land(vein_core.LandRequest {
+                bundle: valid_req.bundle.clone(),
+                required_checks: empty_checks,
+                receipts: empty_rcps,
+                git_bundle_b64: "",
+                full_transcript: "",
+            })?
+            assert !probe.admitted
+            assert probe.state == vein_core.BundleState.PendingAdmission
+            assert probe.missing_checks.len() == 1
+            assert probe.missing_checks[0].name == "services:tier1"
+
+            // 3. Rogue SSH key rejected with HTTP 403; origin.git unchanged
+            let rogue_req = http_land_req(
+                w,
+                ws_a,
+                "services",
+                "rogue over HTTP",
+                "thr_rogue",
+                "rogue chat",
+                w.rogue_key,
+                "rogue-edge",
+            )?
+            let dev_before = origin_ref(w, "refs/heads/dev")?
+            let rogue_status = try {
+                let _ = api.land(rogue_req)?
+                200u16
+            } catch {
+                http.ClientError.Response { status, .. } => status,
+                _ => 0u16,
+            }
+            assert rogue_status == 403u16
+            assert origin_ref(w, "refs/heads/dev")? == dev_before
+
+            // 4. Tampered tree_sha rejected with HTTP 400; origin.git unchanged
+            let tampered_bundle = vein_core.ChangeBundle {
+                id: valid_req.bundle.id.clone(),
+                repo: valid_req.bundle.repo.clone(),
+                domain: valid_req.bundle.domain.clone(),
+                commit_sha: valid_req.bundle.commit_sha.clone(),
+                parent_sha: valid_req.bundle.parent_sha.clone(),
+                tree_sha: "0000000000000000000000000000000000000000",
+                test_suite_sha: valid_req.bundle.test_suite_sha.clone(),
+                irreversible: false,
+                entangled: false,
+                fix_attempts: 0,
+                max_fix_attempts: 3,
+                receipt_diverged: false,
+                context: valid_req.bundle.context.clone(),
+                state: .PendingAdmission,
+            }
+            let tamper_status = try {
+                let _ = api.land(vein_core.LandRequest {
+                    bundle: tampered_bundle,
+                    required_checks: valid_req.required_checks.clone(),
+                    receipts: valid_req.receipts.clone(),
+                    git_bundle_b64: valid_req.git_bundle_b64.clone(),
+                    full_transcript: valid_req.full_transcript.clone(),
+                })?
+                200u16
+            } catch {
+                http.ClientError.Response { status, .. } => status,
+                _ => 0u16,
+            }
+            assert tamper_status == 400u16
+            assert origin_ref(w, "refs/heads/dev")? == dev_before
+
+            // 5. Valid signed Git bundle lands over HTTP onto origin.git + refs/context/<id>
+            let land1 = api.land(valid_req.clone())?
+            assert land1.admitted
+            assert !land1.commit_sha.is_empty()
+            assert origin_ref(w, "refs/heads/dev")? == land1.commit_sha
+            let stored_ctx = vein_cli.git_stdout(["cat-file", "-p", "refs/context/${land1.bundle_id}"], w.origin_bare)?
+            assert stored_ctx == "full live HTTP conversation transcript #1"
+
+            // 6. POST /train/tick verifies services and advances refs/lkgr/services
+            let tick1 = api.tick()?
+            assert tick1.domains.len() >= 2
+            assert origin_ref(w, "refs/lkgr/services")? == land1.commit_sha
+            assert origin_ref(w, "refs/lkgr/desktop")? == land1.commit_sha
+
+            // 7. Second tick with no new commits stays idle (0 Tier-2 runs)
+            let tick_idle = api.tick()?
+            for i in 0..tick_idle.domains.len() {
+                assert !tick_idle.domains[i].ran
+                assert tick_idle.domains[i].action == "idle"
+            }
+
+            // 8. Stale overlapping PR rejected with HTTP 409 Conflict; origin.git untouched
+            let _ = commit_edit(ws_conflict, "services/cli-runner/http_feat.txt", "conflicting-v2\n", "feat(services): conflict")?
+            let conf_req = http_land_req(
+                w,
+                ws_conflict,
+                "services",
+                "conflicting change",
+                "thr_conf",
+                "conflict chat",
+                w.agent_b_key,
+                "edge-mac-b",
+            )?
+            let conf_status = try {
+                let _ = api.land(conf_req)?
+                200u16
+            } catch {
+                http.ClientError.Response { status, .. } => status,
+                _ => 0u16,
+            }
+            assert conf_status == 409u16
+            assert origin_ref(w, "refs/heads/dev")? == land1.commit_sha
+
+            // 9. Silent Tier-2 regression landed over HTTP -> POST /train/tick bisects, auto-reverts,
+            //    dispatches HonestFixAgent with full context, heals trunk, and promotes refs/lkgr/services!
+            let _ = vein_cli.run_cmd("git", ["fetch", "origin", "dev"], ws_a)?
+            let _ = vein_cli.run_cmd("git", ["reset", "--hard", "FETCH_HEAD"], ws_a)?
+            let _ = commit_edit(ws_a, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_FAIL_HTTP\n", "feat(services): hidden bug")?
+            let bug_req = http_land_req(
+                w,
+                ws_a,
+                "services",
+                "PRESERVE_INTENT_MARKER: add FEATURE_B_WORKS over HTTP",
+                "thr_bug_http",
+                "ORIGINAL_TRANSCRIPT_MARKER: user requested FEATURE_B_WORKS",
+                w.agent_a_key,
+                "edge-mac-a",
+            )?
+            let land_bug = api.land(bug_req)?
+            assert land_bug.admitted
+
+            let tick_heal = api.tick()?
+            assert tick_heal.recoveries.len() == 1
+            assert tick_heal.recoveries[0].bundle_id == land_bug.bundle_id
+            assert tick_heal.recoveries[0].final_state == vein_core.BundleState.ReQueued
+            assert !tick_heal.recoveries[0].relanded_commit_sha.is_empty()
+
+            // Live HTTP handoff API serves full provenance bundle (original transcript + recovered commit link + receipts)
+            let handoff = api.get_handoff(land_bug.bundle_id)?
+            assert handoff.original_transcript.contains("ORIGINAL_TRANSCRIPT_MARKER")
+            assert handoff.culprit_diff.contains("Vein-Recovered-From: ${land_bug.commit_sha}")
+            assert handoff.culprit_diff.contains("FEATURE_B_WORKS")
+            assert handoff.bundle.receipt_diverged
+            assert !handoff.edge_receipts.is_empty()
+            assert handoff.central_failure_receipt.exit_code != 0
+
+            // End-user outcome check on refs/lkgr/services: app works AND preserves FEATURE_B_WORKS!
+            let (rc_t2, _) = run_at_origin_ref(w, "s13_lkgr", "refs/lkgr/services", "bash services/cli-runner/tier2.sh")?
+            assert rc_t2 == 0
+            let (rc_fb, out_fb) = run_at_origin_ref(w, "s13_fb", "refs/lkgr/services", "bash services/cli-runner/feature_b.sh")?
+            assert rc_fb == 0
+            assert out_fb.contains("FEATURE_B_WORKS")
+        }
+    }
+}
+
+test "S14: live HTTP server enforces true domain & irreversible migration flags from unpacked Git diff" {
+    provide { std.sys.Host } {
+        let w = spawn_world("s14_zerotrust")?
+        defer { close_world(move w) }
+
+        let rt = vein_server.ServerRuntime {
+            origin_bare: w.origin_bare.clone(),
+            config: w.config.clone(),
+            allowed_signers: w.allowed_signers.clone(),
+            scratch_dir: w.scratch_dir.clone(),
+            quarantine_agent: "",
+            central_runner_id: "live-http-central",
+            allow_unsigned_dev: false,
+        }
+
+        provide { sql.sqlite.Memory, vein_server.VeinEngineLive(rt), vein_server.VeinApi.App, http.Call.Loopback } {
+            vein_server.init_schema()?
+            let api = vein_server.VeinApi.Client { base: "http://local" }
+
+            // Seed healthy baseline LKGR
+            let _ = api.tick()?
+            let safe_lkgr = origin_ref(w, "refs/lkgr/services")?
+            assert safe_lkgr == w.base_sha
+
+            // Agent adds an irreversible DB migration AND breaks services Tier-2
+            let ws = clone_agent_ws(w, "spoof_agent")?
+            std.sys.write_text("$ws/packages/bwf-core/migrations/0099_live.sql", "ALTER TABLE seed ADD COLUMN v INT;\n")?
+            let _ = vein_cli.run_cmd("git", ["add", "packages/bwf-core/migrations/0099_live.sql"], ws)?
+            let _ = commit_edit(ws, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_FAIL_MIG\n", "feat(bwf-core): db migration")?
+
+            // 1. Agent tries to spoof domain="desktop" with only desktop receipts -> server rejects with NeedChecks(services:tier1)!
+            let spoof_req = http_land_req(
+                w,
+                ws,
+                "desktop",
+                "spoofed desktop label on services migration",
+                "thr_spoof",
+                "spoofed transcript",
+                w.agent_a_key,
+                "edge-spoof",
+            )?
+            let spoof_resp = api.land(spoof_req)?
+            assert !spoof_resp.admitted
+            assert spoof_resp.missing_checks.len() == 1
+            assert spoof_resp.missing_checks[0].name == "services:tier1"
+
+            // 2. Agent submits real services:tier1 receipts, STILL lying `irreversible: false`
+            let honest_rcp_req = http_land_req(
+                w,
+                ws,
+                "services",
+                "db migration claiming irreversible=false",
+                "thr_mig_lie",
+                "migration transcript",
+                w.agent_a_key,
+                "edge-mig",
+            )?
+            let lying_bundle = vein_core.ChangeBundle {
+                id: honest_rcp_req.bundle.id.clone(),
+                repo: honest_rcp_req.bundle.repo.clone(),
+                domain: honest_rcp_req.bundle.domain.clone(),
+                commit_sha: honest_rcp_req.bundle.commit_sha.clone(),
+                parent_sha: honest_rcp_req.bundle.parent_sha.clone(),
+                tree_sha: honest_rcp_req.bundle.tree_sha.clone(),
+                test_suite_sha: honest_rcp_req.bundle.test_suite_sha.clone(),
+                irreversible: false,
+                entangled: false,
+                fix_attempts: 0,
+                max_fix_attempts: 3,
+                receipt_diverged: false,
+                context: honest_rcp_req.bundle.context.clone(),
+                state: .PendingAdmission,
+            }
+            let admitted = api.land(vein_core.LandRequest {
+                bundle: lying_bundle,
+                required_checks: honest_rcp_req.required_checks,
+                receipts: honest_rcp_req.receipts,
+                git_bundle_b64: honest_rcp_req.git_bundle_b64,
+                full_transcript: honest_rcp_req.full_transcript,
+            })?
+            assert admitted.admitted
+
+            // Server detected the real migration path from the unpacked Git diff!
+            let detail = api.get_bundle(admitted.bundle_id)?
+            assert detail.bundle.domain == "services"
+            assert detail.bundle.irreversible
+
+            // 3. POST /train/tick MUST hold refs/lkgr/services in FixForward (NEVER auto-revert DB migration!)
+            let tick = api.tick()?
+            let found_ff = false
+            for i in 0..tick.domains.len() {
+                if tick.domains[i].domain == "services" {
+                    assert !tick.domains[i].passed
+                    assert tick.domains[i].action == "fix_forward_lkgr_held"
+                    found_ff = true
+                }
+            }
+            assert found_ff
+            assert origin_ref(w, "refs/lkgr/services")? == safe_lkgr
+            let after_detail = api.get_bundle(admitted.bundle_id)?
+            assert after_detail.bundle.state == vein_core.BundleState.FixForward
+
+            // Live HTTP handoff API on unhealed FixForward culprit returns the exact culprit diff & transcript
+            let ff_handoff = api.get_handoff(admitted.bundle_id)?
+            assert ff_handoff.original_transcript.contains("migration transcript")
+            assert ff_handoff.culprit_diff.contains("STRICT_FAIL_MIG")
+            assert ff_handoff.bundle.irreversible
+        }
+    }
+}

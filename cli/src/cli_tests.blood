@@ -1,0 +1,34 @@
+namespace vein_cli
+
+test "bwf.train.json decodes cleanly and routes services vs desktop vs irreversible migrations" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("examples/bwf.train.json")?
+        let cfg = std.json.decode<vein_core.TrainConfig>(raw)?
+        assert cfg.repo == "builtbyfriends/opencode"
+        assert cfg.trunk == "dev"
+        assert cfg.domains.len() == 2
+
+        let svc_paths: Vec<str> = ["services/cli-runner/src/index.ts"]
+        let .Some(d1) = detect_domain(cfg, svc_paths, "") else { assert false; return }
+        assert d1.name == "services"
+        assert !any_irreversible(cfg, svc_paths)
+
+        let desk_paths: Vec<str> = ["packages/desktop/apps/desktop/src/main.rs"]
+        let .Some(d2) = detect_domain(cfg, desk_paths, "") else { assert false; return }
+        assert d2.name == "desktop"
+
+        let mig_paths: Vec<str> = ["packages/bwf-core/migrations/0042_drop_old.sql"]
+        assert any_irreversible(cfg, mig_paths)
+    }
+}
+
+test "execute_check produces deterministic signed receipt on real subprocess" {
+    provide { std.sys.Host } {
+        let spec = vein_core.CheckSpec { name: "smoke", command: "echo vein-ok" }
+        let r = execute_check("bnd_t", "tree_1", "tests_1", "darwin-arm64", "test-runner", "", spec, ".")?
+        assert r.exit_code == 0
+        assert r.log_tail.contains("vein-ok")
+        assert r.signature.starts_with("dev-unsigned:test-runner:")
+        assert r.trust_tier == vein_core.TrustTier.SelfReported
+    }
+}

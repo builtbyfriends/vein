@@ -1,0 +1,334 @@
+namespace vein_server
+
+@derive(sql.Row)
+priv struct BundleRow {
+    id: str,
+    repo: str,
+    domain: str,
+    commit_sha: str,
+    parent_sha: str,
+    tree_sha: str,
+    test_suite_sha: str,
+    irreversible: i64,
+    entangled: i64,
+    fix_attempts: i64,
+    max_fix_attempts: i64,
+    receipt_diverged: i64,
+    ctx_source: str,
+    ctx_thread_id: str,
+    ctx_intent: str,
+    ctx_transcript_digest: str,
+    ctx_transcript_preview: str,
+    ctx_author: str,
+    ctx_agent: str,
+    state: str,
+}
+
+@derive(sql.Row)
+priv struct ReceiptRow {
+    id: str,
+    bundle_id: str,
+    check_name: str,
+    command: str,
+    tree_sha: str,
+    test_suite_sha: str,
+    env_fingerprint: str,
+    exit_code: i64,
+    duration_ms: i64,
+    log_digest: str,
+    log_tail: str,
+    runner_id: str,
+    trust_tier: str,
+    signature: str,
+    provider: str,
+    verdict_digest: str,
+}
+
+@derive(sql.Row)
+priv struct ReplayRow {
+    bundle_id: str,
+    replay_artifact: str,
+}
+
+@derive(sql.Row)
+priv struct DomainLkgrRow {
+    domain: str,
+    lkgr_sha: str,
+}
+
+@derive(sql.Row)
+priv struct DomainNameRow {
+    domain: str,
+}
+
+priv fn row_to_bundle(r: BundleRow) -> vein_core.ChangeBundle {
+    let st = vein_core.bundle_state_from_str(r.state) ?? vein_core.BundleState.PendingAdmission
+    vein_core.ChangeBundle {
+        id: r.id.clone(),
+        repo: r.repo.clone(),
+        domain: r.domain.clone(),
+        commit_sha: r.commit_sha.clone(),
+        parent_sha: r.parent_sha.clone(),
+        tree_sha: r.tree_sha.clone(),
+        test_suite_sha: r.test_suite_sha.clone(),
+        irreversible: r.irreversible != 0,
+        entangled: r.entangled != 0,
+        fix_attempts: if r.fix_attempts < 0 { 0u64 } else { r.fix_attempts.to_u64() },
+        max_fix_attempts: if r.max_fix_attempts < 0 { 3u64 } else { r.max_fix_attempts.to_u64() },
+        receipt_diverged: r.receipt_diverged != 0,
+        context: vein_core.ContextBundle {
+            source: r.ctx_source.clone(),
+            thread_id: r.ctx_thread_id.clone(),
+            intent: r.ctx_intent.clone(),
+            transcript_digest: r.ctx_transcript_digest.clone(),
+            transcript_preview: r.ctx_transcript_preview.clone(),
+            author: r.ctx_author.clone(),
+            agent: r.ctx_agent.clone(),
+        },
+        state: st,
+    }
+}
+
+priv fn row_to_receipt(r: ReceiptRow) -> vein_core.CheckReceipt {
+    let tt = vein_core.trust_tier_from_str(r.trust_tier) ?? vein_core.TrustTier.SelfReported
+    vein_core.CheckReceipt {
+        id: r.id.clone(),
+        bundle_id: r.bundle_id.clone(),
+        check_name: r.check_name.clone(),
+        command: r.command.clone(),
+        tree_sha: r.tree_sha.clone(),
+        test_suite_sha: r.test_suite_sha.clone(),
+        env_fingerprint: r.env_fingerprint.clone(),
+        exit_code: r.exit_code,
+        duration_ms: if r.duration_ms < 0 { 0u64 } else { r.duration_ms.to_u64() },
+        log_digest: r.log_digest.clone(),
+        log_tail: r.log_tail.clone(),
+        runner_id: r.runner_id.clone(),
+        trust_tier: tt,
+        signature: r.signature.clone(),
+        provider: r.provider.clone(),
+        verdict_digest: r.verdict_digest.clone(),
+    }
+}
+
+pub fn init_schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+CREATE TABLE IF NOT EXISTS bundles (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT UNIQUE NOT NULL,
+    repo TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    parent_sha TEXT NOT NULL,
+    tree_sha TEXT NOT NULL,
+    test_suite_sha TEXT NOT NULL,
+    irreversible INTEGER NOT NULL,
+    entangled INTEGER NOT NULL,
+    fix_attempts INTEGER NOT NULL,
+    max_fix_attempts INTEGER NOT NULL,
+    receipt_diverged INTEGER NOT NULL,
+    ctx_source TEXT NOT NULL,
+    ctx_thread_id TEXT NOT NULL,
+    ctx_intent TEXT NOT NULL,
+    ctx_transcript_digest TEXT NOT NULL,
+    ctx_transcript_preview TEXT NOT NULL,
+    ctx_author TEXT NOT NULL,
+    ctx_agent TEXT NOT NULL,
+    state TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS receipts (
+    id TEXT PRIMARY KEY,
+    bundle_id TEXT NOT NULL,
+    check_name TEXT NOT NULL,
+    command TEXT NOT NULL,
+    tree_sha TEXT NOT NULL,
+    test_suite_sha TEXT NOT NULL,
+    env_fingerprint TEXT NOT NULL,
+    exit_code INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    log_digest TEXT NOT NULL,
+    log_tail TEXT NOT NULL,
+    runner_id TEXT NOT NULL,
+    trust_tier TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'shell',
+    verdict_digest TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS domain_lkgr (
+    domain TEXT PRIMARY KEY,
+    lkgr_sha TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bundle_replays (
+    bundle_id TEXT PRIMARY KEY,
+    replay_artifact TEXT NOT NULL
+);
+""")?
+}
+
+pub fn save_bundle(b: vein_core.ChangeBundle) needs { sql.Db } fails { sql.Error } {
+    let irr: i64 = if b.irreversible { 1 } else { 0 }
+    let ent: i64 = if b.entangled { 1 } else { 0 }
+    let div: i64 = if b.receipt_diverged { 1 } else { 0 }
+    let attempts: i64 = b.fix_attempts.to_i64()
+    let max_att: i64 = b.max_fix_attempts.to_i64()
+    let st = vein_core.bundle_state_to_str(b.state)
+    let _ = sql"""
+INSERT OR REPLACE INTO bundles (
+    id, repo, domain, commit_sha, parent_sha, tree_sha, test_suite_sha,
+    irreversible, entangled, fix_attempts, max_fix_attempts, receipt_diverged,
+    ctx_source, ctx_thread_id, ctx_intent, ctx_transcript_digest, ctx_transcript_preview,
+    ctx_author, ctx_agent, state
+) VALUES (
+    ${b.id}, ${b.repo}, ${b.domain}, ${b.commit_sha}, ${b.parent_sha}, ${b.tree_sha}, ${b.test_suite_sha},
+    $irr, $ent, $attempts, $max_att, $div,
+    ${b.context.source}, ${b.context.thread_id}, ${b.context.intent},
+    ${b.context.transcript_digest}, ${b.context.transcript_preview},
+    ${b.context.author}, ${b.context.agent}, $st
+)
+""".exec()?
+}
+
+pub fn save_receipt(r: vein_core.CheckReceipt) needs { sql.Db } fails { sql.Error } {
+    let dur: i64 = r.duration_ms.to_i64()
+    let tt = vein_core.trust_tier_to_str(r.trust_tier)
+    let _ = sql"""
+INSERT OR REPLACE INTO receipts (
+    id, bundle_id, check_name, command, tree_sha, test_suite_sha,
+    env_fingerprint, exit_code, duration_ms, log_digest, log_tail,
+    runner_id, trust_tier, signature, provider, verdict_digest
+) VALUES (
+    ${r.id}, ${r.bundle_id}, ${r.check_name}, ${r.command}, ${r.tree_sha}, ${r.test_suite_sha},
+    ${r.env_fingerprint}, ${r.exit_code}, $dur, ${r.log_digest}, ${r.log_tail},
+    ${r.runner_id}, $tt, ${r.signature}, ${r.provider}, ${r.verdict_digest}
+)
+""".exec()?
+}
+
+pub fn save_replay(bundle_id: str, replay_artifact: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+INSERT OR REPLACE INTO bundle_replays (bundle_id, replay_artifact)
+VALUES ($bundle_id, $replay_artifact)
+""".exec()?
+}
+
+pub fn load_replay(bundle_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT bundle_id, replay_artifact FROM bundle_replays WHERE bundle_id = $bundle_id".query_opt<ReplayRow>()?
+    match row {
+        .Some(r) => r.replay_artifact.clone(),
+        .None => "",
+    }
+}
+
+pub fn load_bundle(id: str) -> Option<vein_core.ChangeBundle> needs { sql.Db } fails { sql.Error } {
+    let row = sql"""
+SELECT id, repo, domain, commit_sha, parent_sha, tree_sha, test_suite_sha,
+       irreversible, entangled, fix_attempts, max_fix_attempts, receipt_diverged,
+       ctx_source, ctx_thread_id, ctx_intent, ctx_transcript_digest, ctx_transcript_preview,
+       ctx_author, ctx_agent, state
+FROM bundles WHERE id = $id
+""".query_opt<BundleRow>()?
+    match row {
+        .Some(r) => .Some(row_to_bundle(r)),
+        .None => .None,
+    }
+}
+
+pub fn load_receipts(bundle_id: str) -> Vec<vein_core.CheckReceipt> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+SELECT id, bundle_id, check_name, command, tree_sha, test_suite_sha,
+       env_fingerprint, exit_code, duration_ms, log_digest, log_tail,
+       runner_id, trust_tier, signature, provider, verdict_digest
+FROM receipts WHERE bundle_id = $bundle_id
+""".query_as<ReceiptRow>()?
+    let out: Vec<vein_core.CheckReceipt> = []
+    for i in 0..rows.len() {
+        out.push(row_to_receipt(rows[i]))
+    }
+    out
+}
+
+pub fn list_pending_domain_bundles(domain: str) -> Vec<vein_core.ChangeBundle> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+SELECT id, repo, domain, commit_sha, parent_sha, tree_sha, test_suite_sha,
+       irreversible, entangled, fix_attempts, max_fix_attempts, receipt_diverged,
+       ctx_source, ctx_thread_id, ctx_intent, ctx_transcript_digest, ctx_transcript_preview,
+       ctx_author, ctx_agent, state
+FROM bundles
+WHERE domain = $domain AND state IN ('admitted', 're_queued', 'fix_forward')
+ORDER BY seq ASC
+""".query_as<BundleRow>()?
+    let out: Vec<vein_core.ChangeBundle> = []
+    for i in 0..rows.len() {
+        out.push(row_to_bundle(rows[i]))
+    }
+    out
+}
+
+pub fn list_quarantine_bundles() -> Vec<vein_core.ChangeBundle> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+SELECT id, repo, domain, commit_sha, parent_sha, tree_sha, test_suite_sha,
+       irreversible, entangled, fix_attempts, max_fix_attempts, receipt_diverged,
+       ctx_source, ctx_thread_id, ctx_intent, ctx_transcript_digest, ctx_transcript_preview,
+       ctx_author, ctx_agent, state
+FROM bundles
+WHERE state IN ('quarantined', 'fixing', 'fix_forward', 'needs_hil', 'waiting')
+ORDER BY seq DESC
+""".query_as<BundleRow>()?
+    let out: Vec<vein_core.ChangeBundle> = []
+    for i in 0..rows.len() {
+        out.push(row_to_bundle(rows[i]))
+    }
+    out
+}
+
+pub fn set_domain_lkgr(domain: str, sha: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT OR REPLACE INTO domain_lkgr (domain, lkgr_sha) VALUES ($domain, $sha)".exec()?
+}
+
+pub fn get_domain_lkgr(domain: str) -> str needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT domain, lkgr_sha FROM domain_lkgr WHERE domain = $domain".query_opt<DomainLkgrRow>()?
+    match row {
+        .Some(r) => r.lkgr_sha.clone(),
+        .None => "",
+    }
+}
+
+pub fn mark_domain_verified(domain: str, up_to_bundle_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    let target = load_bundle(up_to_bundle_id)?
+    let .Some(tb) = target else { return "" }
+    let _ = sql"""
+UPDATE bundles SET state = 'verified'
+WHERE domain = $domain AND state IN ('admitted', 're_queued', 'fix_forward')
+  AND seq <= (SELECT seq FROM bundles WHERE id = $up_to_bundle_id)
+""".exec()?
+    set_domain_lkgr(domain, tb.commit_sha)?
+    tb.commit_sha.clone()
+}
+
+pub fn build_train_status() -> vein_core.TrainStatus needs { sql.Db } fails { sql.Error } {
+    let total_bundles_i = sql"SELECT count(*) FROM bundles".scalar<i64>()?
+    let total_receipts_i = sql"SELECT count(*) FROM receipts".scalar<i64>()?
+    let dom_rows = sql"SELECT DISTINCT domain FROM bundles ORDER BY domain ASC".query_as<DomainNameRow>()?
+    let domains: Vec<vein_core.DomainStatus> = []
+    for i in 0..dom_rows.len() {
+        let d = dom_rows[i].domain
+        let lkgr = get_domain_lkgr(d)?
+        let pending = sql"SELECT count(*) FROM bundles WHERE domain = $d AND state IN ('admitted', 're_queued')".scalar<i64>()?
+        let quar = sql"SELECT count(*) FROM bundles WHERE domain = $d AND state IN ('quarantined', 'fixing')".scalar<i64>()?
+        let ff = sql"SELECT count(*) FROM bundles WHERE domain = $d AND state = 'fix_forward'".scalar<i64>()?
+        let hil = sql"SELECT count(*) FROM bundles WHERE domain = $d AND state = 'needs_hil'".scalar<i64>()?
+        domains.push(vein_core.DomainStatus {
+            domain: d.clone(),
+            lkgr_sha: lkgr,
+            pending_count: pending.to_u64(),
+            quarantined_count: quar.to_u64(),
+            fix_forward_count: ff.to_u64(),
+            needs_hil_count: hil.to_u64(),
+        })
+    }
+    vein_core.TrainStatus {
+        total_bundles: total_bundles_i.to_u64(),
+        total_receipts: total_receipts_i.to_u64(),
+        domains,
+    }
+}

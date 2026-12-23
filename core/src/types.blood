@@ -1,0 +1,309 @@
+namespace vein_core
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum TrustTier {
+    SelfReported,
+    HarnessAttested,
+    CentralTrusted,
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum BundleState {
+    PendingAdmission,
+    Admitted,
+    Verified,
+    Quarantined,
+    Fixing,
+    ReQueued,
+    NeedsHil,
+    Waiting,
+    Abandoned,
+    FixForward,
+    Rejected,
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ExtractionStrategy {
+    AutoRevertToQuarantine,
+    FixForwardHoldLkgr,
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum QuarantineAction {
+    ClaimFix,
+    FixPassed,
+    FixFailed,
+    EscalateHil,
+    ParkWaiting,
+    ResumeFromWait,
+    Abandon,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ContextBundle {
+    pub source: str,
+    pub thread_id: str,
+    pub intent: str,
+    pub transcript_digest: str,
+    pub transcript_preview: str,
+    pub author: str,
+    pub agent: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CheckSpec {
+    pub name: str,
+    pub command: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CheckReceipt {
+    pub id: str,
+    pub bundle_id: str,
+    pub check_name: str,
+    pub command: str,
+    pub tree_sha: str,
+    pub test_suite_sha: str,
+    pub env_fingerprint: str,
+    pub exit_code: i64,
+    pub duration_ms: u64,
+    pub log_digest: str,
+    pub log_tail: str,
+    pub runner_id: str,
+    pub trust_tier: TrustTier,
+    pub signature: str,
+    pub provider: str = "shell",
+    pub verdict_digest: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ParsedVerdictMeta {
+    pub provider: str,
+    pub verdict_digest: str,
+    pub ok: bool,
+    pub cached_count: u64,
+    pub summary: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ParsedDoomedReceipt {
+    pub receipt: CheckReceipt,
+    pub saved_shape_compatible: bool,
+    pub feature_graph_hash: str,
+    pub explore_token: str,
+    pub public_key_ssh: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DoomedIncidentIngestRequest {
+    pub bundle_id: str,
+    pub incident_id: str = "",
+    pub app: str,
+    pub version: i64 = 0,
+    pub channel: str = "canary",
+    pub stage: str = "trial",
+    pub reason: str,
+    pub recording_jsonl: str = "",
+    pub explore_token: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IncidentIngestResponse {
+    pub accepted: bool,
+    pub bundle_id: str,
+    pub state: BundleState,
+    pub action: str,
+    pub replay_stored: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ChangeBundle {
+    pub id: str,
+    pub repo: str,
+    pub domain: str,
+    pub commit_sha: str,
+    pub parent_sha: str,
+    pub tree_sha: str,
+    pub test_suite_sha: str,
+    pub irreversible: bool,
+    pub entangled: bool,
+    pub fix_attempts: u64,
+    pub max_fix_attempts: u64,
+    pub receipt_diverged: bool,
+    pub context: ContextBundle,
+    pub state: BundleState,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DomainConfig {
+    pub name: str,
+    pub lkgr_ref: str,
+    pub paths: Vec<str>,
+    pub tier1_checks: Vec<CheckSpec>,
+    pub tier2_checks: Vec<CheckSpec>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TrainConfig {
+    pub repo: str,
+    pub trunk: str,
+    pub max_fix_attempts: u64,
+    pub batch_window_seconds: u64,
+    pub batch_max_commits: u64,
+    pub irreversible_paths: Vec<str>,
+    pub domains: Vec<DomainConfig>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LandRequest {
+    pub bundle: ChangeBundle,
+    pub required_checks: Vec<CheckSpec>,
+    pub receipts: Vec<CheckReceipt>,
+    pub git_bundle_b64: str = "",
+    pub full_transcript: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LandResponse {
+    pub admitted: bool,
+    pub bundle_id: str,
+    pub commit_sha: str = "",
+    pub state: BundleState,
+    pub reason: str,
+    pub missing_checks: Vec<CheckSpec>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BundleDetail {
+    pub bundle: ChangeBundle,
+    pub receipts: Vec<CheckReceipt>,
+}
+
+/// Complete 3-part handoff bundle handed to a fresh Quarantine repair agent or HIL reviewer.
+@derive(Eq, Show, std.Json)
+pub struct QuarantineHandoff {
+    pub bundle: ChangeBundle,
+    pub original_transcript: str,
+    pub culprit_diff: str,
+    pub trunk_diff_since_culprit: str,
+    pub edge_receipts: Vec<CheckReceipt>,
+    pub central_failure_receipt: CheckReceipt,
+    pub locked_test_suite_sha: str,
+    pub replay_artifact: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TrainTickDomainResult {
+    pub domain: str,
+    pub ran: bool,
+    pub passed: bool,
+    pub lkgr_sha: str,
+    pub tier2_runs: u64,
+    pub culprit_bundle_id: str,
+    pub action: str,
+    pub receipt_diverged: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TrainTickRecoveryResult {
+    pub bundle_id: str,
+    pub final_state: BundleState,
+    pub fix_attempts: u64,
+    pub relanded_commit_sha: str,
+    pub test_tamper_blocked: bool,
+    pub detail: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TrainTickResponse {
+    pub domains: Vec<TrainTickDomainResult>,
+    pub recoveries: Vec<TrainTickRecoveryResult>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BatchVerifyRequest {
+    pub domain: str,
+    pub up_to_bundle_id: str,
+    pub passed: bool,
+    pub culprit_bundle_id: str,
+    pub entangled: bool,
+    pub central_receipt: CheckReceipt,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BatchVerifyResponse {
+    pub domain: str,
+    pub lkgr_sha: str,
+    pub action: str,
+    pub affected_bundle_id: str,
+    pub receipt_diverged: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TransitionRequest {
+    pub action: QuarantineAction,
+    pub note: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DomainStatus {
+    pub domain: str,
+    pub lkgr_sha: str,
+    pub pending_count: u64,
+    pub quarantined_count: u64,
+    pub fix_forward_count: u64,
+    pub needs_hil_count: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TrainStatus {
+    pub total_bundles: u64,
+    pub total_receipts: u64,
+    pub domains: Vec<DomainStatus>,
+}
+
+pub fn trust_tier_to_str(t: TrustTier) -> str {
+    match t {
+        TrustTier.SelfReported => "self_reported",
+        TrustTier.HarnessAttested => "harness_attested",
+        TrustTier.CentralTrusted => "central_trusted",
+    }
+}
+
+pub fn trust_tier_from_str(s: str) -> Option<TrustTier> {
+    if s == "self_reported" { return .Some(TrustTier.SelfReported) }
+    if s == "harness_attested" { return .Some(TrustTier.HarnessAttested) }
+    if s == "central_trusted" { return .Some(TrustTier.CentralTrusted) }
+    .None
+}
+
+pub fn bundle_state_to_str(s: BundleState) -> str {
+    match s {
+        BundleState.PendingAdmission => "pending_admission",
+        BundleState.Admitted => "admitted",
+        BundleState.Verified => "verified",
+        BundleState.Quarantined => "quarantined",
+        BundleState.Fixing => "fixing",
+        BundleState.ReQueued => "re_queued",
+        BundleState.NeedsHil => "needs_hil",
+        BundleState.Waiting => "waiting",
+        BundleState.Abandoned => "abandoned",
+        BundleState.FixForward => "fix_forward",
+        BundleState.Rejected => "rejected",
+    }
+}
+
+pub fn bundle_state_from_str(s: str) -> Option<BundleState> {
+    if s == "pending_admission" { return .Some(BundleState.PendingAdmission) }
+    if s == "admitted" { return .Some(BundleState.Admitted) }
+    if s == "verified" { return .Some(BundleState.Verified) }
+    if s == "quarantined" { return .Some(BundleState.Quarantined) }
+    if s == "fixing" { return .Some(BundleState.Fixing) }
+    if s == "re_queued" { return .Some(BundleState.ReQueued) }
+    if s == "needs_hil" { return .Some(BundleState.NeedsHil) }
+    if s == "waiting" { return .Some(BundleState.Waiting) }
+    if s == "abandoned" { return .Some(BundleState.Abandoned) }
+    if s == "fix_forward" { return .Some(BundleState.FixForward) }
+    if s == "rejected" { return .Some(BundleState.Rejected) }
+    .None
+}

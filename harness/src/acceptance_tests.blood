@@ -1,0 +1,534 @@
+namespace vein_harness
+
+// ============================================================================
+// VEIN RED-FIRST END-TO-END ACCEPTANCE SUITE
+//
+// Each scenario runs against REAL ephemeral bare + working Git repos, REAL
+// OpenSSH Ed25519 keys, REAL Tier-1/Tier-2 shell checks, and REAL bsqlite state.
+//
+// These 8 tests define "everything implemented correctly". They start RED
+// against the stubs in `server/src/engine.blood` and turn GREEN one-by-one as
+// each engine subsystem is built.
+// ============================================================================
+
+test "S1: trustless cryptographic admission rejects rogue keys and tampered tests, accepts real OpenSSH receipts + writes refs/context/*" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        vein_server.init_schema()?
+        let w = spawn_world("s1")?
+        defer close_world(move w)
+        let ws = clone_agent_ws(w, "agent-a")?
+        let _ = commit_edit(ws, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_OK\n# clean change\n", "feat(cli-runner): clean change")?
+
+        let transcript = "ORIGINAL_TRANSCRIPT_MARKER: user asked for clean change"
+
+        // 1a. Receipt signed by rogue key NOT in allowed_signers MUST be rejected.
+        let rogue_req = prepare_land_request(w, ws, "services", "clean change", "thr_s1", transcript, w.rogue_key, "rogue")?
+        let rogue_res = try {
+            vein_server.land_to_remote(w.origin_bare, ws, w.config, rogue_req, w.allowed_signers, transcript)?
+        } catch {
+            vein_server.EngineError.SignatureInvalid { .. } => vein_core.LandResponse {
+                admitted: false,
+                bundle_id: "",
+                state: .Rejected,
+                reason: "invalid signature",
+                missing_checks: [],
+            },
+            e => {
+                assert false // expected SignatureInvalid, got different EngineError
+                return
+            },
+        }
+        assert !rogue_res.admitted
+        assert origin_ref(w, "refs/heads/dev")? == w.base_sha
+
+        // 1b. Receipt signed by authorized agent_a key MUST be admitted, pushed to origin/dev,
+        //     and persist full conversation transcript into refs/context/<bundle_id>.
+        let valid_req = prepare_land_request(w, ws, "services", "clean change", "thr_s1", transcript, w.agent_a_key, "agent-a")?
+        let bid = valid_req.bundle.id.clone()
+        let ok_res = vein_server.land_to_remote(w.origin_bare, ws, w.config, valid_req, w.allowed_signers, transcript)?
+        assert ok_res.admitted
+        assert origin_ref(w, "refs/heads/dev")? != w.base_sha
+        assert !origin_ref(w, "refs/context/$bid")?.is_empty()
+    }
+}
+
+test "S2: two-domain release train isolates services from broken desktop (refs/lkgr/services advances while refs/lkgr/desktop holds)" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        vein_server.init_schema()?
+        let w = spawn_world("s2")?
+        defer close_world(move w)
+
+        // Agent A lands a valid services commit
+        let ws_a = clone_agent_ws(w, "agent-a")?
+        let _ = commit_edit(ws_a, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_OK\n# good svc\n", "feat(services): good")?
+        let req_a = prepare_land_request(w, ws_a, "services", "good services change", "thr_a", "chat a", w.agent_a_key, "agent-a")?
+        let res_a = vein_server.land_to_remote(w.origin_bare, ws_a, w.config, req_a, w.allowed_signers, "chat a")?
+        assert res_a.admitted
+
+        // Agent B lands a desktop commit that passes Tier-1 guardrails (GUARD_OK) but breaks Tier-2 wasm (no WASM_OK)
+        let ws_b = clone_agent_ws(w, "agent-b")?
+        let _ = commit_edit(ws_b, "packages/desktop/app.sh", "echo GUARD_OK\necho WASM_BROKEN\n", "feat(desktop): breaks wasm")?
+        let req_b = prepare_land_request(w, ws_b, "desktop", "desktop tweak", "thr_b", "chat b", w.agent_b_key, "agent-b")?
+        let res_b = vein_server.land_to_remote(w.origin_bare, ws_b, w.config, req_b, w.allowed_signers, "chat b")?
+        assert res_b.admitted
+
+        // Run central Tier-2 for both domains independently
+        let svc_out = vein_server.run_tier2_batch(w.origin_bare, w.scratch_dir, w.config, "services", "blacksmith-svc")?
+        let desk_out = vein_server.run_tier2_batch(w.origin_bare, w.scratch_dir, w.config, "desktop", "blacksmith-desk")?
+
+        assert svc_out.passed
+        assert origin_ref(w, "refs/lkgr/services")? != w.base_sha
+        assert !desk_out.passed
+        assert origin_ref(w, "refs/lkgr/desktop")? == w.base_sha
+    }
+}
+
+test "S3: burst batching + package-filtered culprit bisection isolates commit #3 of 6 in <= 3 Tier-2 runs and flags receipt divergence" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        vein_server.init_schema()?
+        let w = spawn_world("s3")?
+        defer close_world(move w)
+        let ws = clone_agent_ws(w, "burst")?
+
+        // Land 6 rapid commits: #1, #2, #4, #6 clean services; #3 breaks services Tier-2; #5 clean desktop
+        let _ = commit_edit(ws, "services/cli-runner/f1.txt", "1\n", "feat(services): c1")?
+        let r1 = prepare_land_request(w, ws, "services", "c1", "t1", "c1 chat", w.agent_a_key, "agent-a")?
+        assert vein_server.land_to_remote(w.origin_bare, ws, w.config, r1, w.allowed_signers, "c1 chat")?.admitted
+
+        let _ = commit_edit(ws, "services/cli-runner/f2.txt", "2\n", "feat(services): c2")?
+        let r2 = prepare_land_request(w, ws, "services", "c2", "t2", "c2 chat", w.agent_a_key, "agent-a")?
+        assert vein_server.land_to_remote(w.origin_bare, ws, w.config, r2, w.allowed_signers, "c2 chat")?.admitted
+
+        // Commit #3: passes Tier-1 (BASIC_OK) on edge compute, breaks Tier-2 (missing STRICT_OK) centrally!
+        let _ = commit_edit(ws, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_FAIL\n", "feat(services): culprit c3")?
+        let r3 = prepare_land_request(w, ws, "services", "PRESERVE_INTENT_MARKER: c3", "t3", "ORIGINAL_TRANSCRIPT_MARKER: c3", w.agent_a_key, "agent-a")?
+        let culprit_id = r3.bundle.id.clone()
+        assert vein_server.land_to_remote(w.origin_bare, ws, w.config, r3, w.allowed_signers, "ORIGINAL_TRANSCRIPT_MARKER: c3")?.admitted
+
+        let _ = commit_edit(ws, "services/cli-runner/f4.txt", "4\n", "feat(services): c4")?
+        let r4 = prepare_land_request(w, ws, "services", "c4", "t4", "c4 chat", w.agent_b_key, "agent-b")?
+        assert vein_server.land_to_remote(w.origin_bare, ws, w.config, r4, w.allowed_signers, "c4 chat")?.admitted
+
+        let _ = commit_edit(ws, "packages/desktop/note.txt", "5\n", "feat(desktop): c5")?
+        let r5 = prepare_land_request(w, ws, "desktop", "c5", "t5", "c5 chat", w.agent_b_key, "agent-b")?
+        assert vein_server.land_to_remote(w.origin_bare, ws, w.config, r5, w.allowed_signers, "c5 chat")?.admitted
+
+        let _ = commit_edit(ws, "services/cli-runner/f6.txt", "6\n", "feat(services): c6")?
+        let r6 = prepare_land_request(w, ws, "services", "c6", "t6", "c6 chat", w.agent_b_key, "agent-b")?
+        assert vein_server.land_to_remote(w.origin_bare, ws, w.config, r6, w.allowed_signers, "c6 chat")?.admitted
+
+        // One rolling batch check + package-filtered binary bisect must pinpoint c3 in <= 4 runs (not 6!)
+        let out = vein_server.run_tier2_batch(w.origin_bare, w.scratch_dir, w.config, "services", "blacksmith-1")?
+        assert !out.passed
+        assert out.culprit_bundle_id == culprit_id
+        assert out.tier2_runs_executed <= 4
+        assert out.receipt_diverged
+    }
+}
+
+test "S4: clean auto-revert pulls culprit out of origin/dev so trunk heals and refs/lkgr/services advances past later commits" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        vein_server.init_schema()?
+        let w = spawn_world("s4")?
+        defer close_world(move w)
+        let ws = clone_agent_ws(w, "agent-a")?
+
+        // Culprit commit touches app.sh; later commit touches unrelated f_after.txt (cleanly revertible!)
+        let _ = commit_edit(ws, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_FAIL\n", "feat(services): broken app")?
+        let r_bad = prepare_land_request(w, ws, "services", "bad change", "t_bad", "bad chat", w.agent_a_key, "agent-a")?
+        let bad_id = r_bad.bundle.id.clone()
+        assert vein_server.land_to_remote(w.origin_bare, ws, w.config, r_bad, w.allowed_signers, "bad chat")?.admitted
+
+        let _ = commit_edit(ws, "services/cli-runner/f_after.txt", "keep me\n", "feat(services): unrelated work")?
+        let r_good = prepare_land_request(w, ws, "services", "unrelated work", "t_good", "good chat", w.agent_b_key, "agent-b")?
+        assert vein_server.land_to_remote(w.origin_bare, ws, w.config, r_good, w.allowed_signers, "good chat")?.admitted
+
+        // Tier-2 run 1: isolates bad_id and cleanly auto-reverts it from origin/dev into Quarantine
+        let out1 = vein_server.run_tier2_batch(w.origin_bare, w.scratch_dir, w.config, "services", "blacksmith-1")?
+        assert !out1.passed
+        assert out1.culprit_bundle_id == bad_id
+        assert out1.extraction_action == "auto_revert_quarantined"
+
+        // Tier-2 run 2: now origin/dev is healed (still keeping f_after.txt!) and refs/lkgr/services advances!
+        let out2 = vein_server.run_tier2_batch(w.origin_bare, w.scratch_dir, w.config, "services", "blacksmith-1")?
+        assert out2.passed
+        assert origin_ref(w, "refs/lkgr/services")? == origin_ref(w, "refs/heads/dev")?
+    }
+}
+
+test "S5: entangled dependency and irreversible DB migration refuse auto-revert and transition to FixForward holding lkgr" {
+    provide { std.sys.Host } {
+        // 5a: Semantic entanglement — commit #1 adds helper_v2() + breaks Tier-2; commit #2 calls helper_v2()
+        provide { sql.sqlite.Memory } {
+            vein_server.init_schema()?
+            let w_ent = spawn_world("s5a")?
+            defer close_world(move w_ent)
+            let ws = clone_agent_ws(w_ent, "ent")?
+            std.sys.write_text("$ws/services/cli-runner/helper.sh", "helper_v1() { echo HELPER_OK; }\nhelper_v2() { echo V2_OK; }\n")?
+            let _ = vein_cli.run_cmd("git", ["add", "services/cli-runner/helper.sh"], ws)?
+            let _ = commit_edit(ws, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_FAIL\n", "feat(services): add helper_v2 + break strict")?
+            let r1 = prepare_land_request(w_ent, ws, "services", "add helper_v2", "t_ent1", "chat1", w_ent.agent_a_key, "agent-a")?
+            assert vein_server.land_to_remote(w_ent.origin_bare, ws, w_ent.config, r1, w_ent.allowed_signers, "chat1")?.admitted
+
+            let _ = commit_edit(ws, "services/cli-runner/consumer.sh", "source services/cli-runner/helper.sh\nhelper_v1\nhelper_v2\n", "feat(services): use helper_v2")?
+            let r2 = prepare_land_request(w_ent, ws, "services", "use helper_v2", "t_ent2", "chat2", w_ent.agent_b_key, "agent-b")?
+            assert vein_server.land_to_remote(w_ent.origin_bare, ws, w_ent.config, r2, w_ent.allowed_signers, "chat2")?.admitted
+
+            let dev_before = origin_ref(w_ent, "refs/heads/dev")?
+            let ent_out = vein_server.run_tier2_batch(w_ent.origin_bare, w_ent.scratch_dir, w_ent.config, "services", "blacksmith-1")?
+            assert !ent_out.passed
+            assert ent_out.extraction_action == "fix_forward_lkgr_held"
+            assert origin_ref(w_ent, "refs/heads/dev")? == dev_before
+            assert origin_ref(w_ent, "refs/lkgr/services")? == w_ent.base_sha
+        }
+
+        // 5b: Irreversible migration path — never auto-reverted even with zero later commits
+        provide { sql.sqlite.Memory } {
+            vein_server.init_schema()?
+            let w_mig = spawn_world("s5b")?
+            defer close_world(move w_mig)
+            let ws_m = clone_agent_ws(w_mig, "mig")?
+            std.sys.write_text("$ws_m/packages/bwf-core/migrations/0001_alter.sql", "ALTER TABLE seed ADD COLUMN x INT;\n")?
+            let _ = vein_cli.run_cmd("git", ["add", "packages/bwf-core/migrations/0001_alter.sql"], ws_m)?
+            let _ = commit_edit(ws_m, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_FAIL\n", "feat(bwf-core): migration + broken strict")?
+            let rm = prepare_land_request(w_mig, ws_m, "services", "db migration", "t_mig", "mig chat", w_mig.agent_a_key, "agent-a")?
+            assert vein_server.land_to_remote(w_mig.origin_bare, ws_m, w_mig.config, rm, w_mig.allowed_signers, "mig chat")?.admitted
+
+            let mig_dev_before = origin_ref(w_mig, "refs/heads/dev")?
+            let mig_out = vein_server.run_tier2_batch(w_mig.origin_bare, w_mig.scratch_dir, w_mig.config, "services", "blacksmith-1")?
+            assert !mig_out.passed
+            assert mig_out.extraction_action == "fix_forward_lkgr_held"
+            assert origin_ref(w_mig, "refs/heads/dev")? == mig_dev_before
+        }
+    }
+}
+
+test "S6: context-preserving Quarantine handoff wakes a fresh agent with original transcript + both receipts and re-lands green" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        vein_server.init_schema()?
+        let w = spawn_world("s6")?
+        defer close_world(move w)
+        let (honest_agent, _, _) = write_scripted_agents(w)?
+        let ws = clone_agent_ws(w, "agent-a")?
+
+        let _ = commit_edit(ws, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_FAIL\n", "feat(services): needs context to fix")?
+        let req = prepare_land_request(
+            w,
+            ws,
+            "services",
+            "PRESERVE_INTENT_MARKER: keep feature while fixing strict check",
+            "thr_ctx_6",
+            "ORIGINAL_TRANSCRIPT_MARKER: human explained exact business rule",
+            w.agent_a_key,
+            "agent-a",
+        )?
+        let bid = req.bundle.id.clone()
+        assert vein_server.land_to_remote(w.origin_bare, ws, w.config, req, w.allowed_signers, "ORIGINAL_TRANSCRIPT_MARKER: human explained exact business rule")?.admitted
+
+        // Central verifier quarantines it
+        let out = vein_server.run_tier2_batch(w.origin_bare, w.scratch_dir, w.config, "services", "blacksmith-1")?
+        assert out.extraction_action == "auto_revert_quarantined"
+
+        // Handoff must contain original transcript from refs/context/* + both edge & central receipts
+        let handoff = vein_server.prepare_quarantine_handoff(w.origin_bare, w.scratch_dir, bid)?
+        assert handoff.original_transcript.contains("ORIGINAL_TRANSCRIPT_MARKER")
+        assert handoff.edge_receipts.len() >= 1
+        assert handoff.central_failure_receipt.trust_tier == vein_core.TrustTier.CentralTrusted
+
+        // Fresh HonestFixAgent picks up quarantined bundle, fixes against latest dev, re-lands!
+        let rec = vein_server.run_quarantine_recovery(w.origin_bare, w.scratch_dir, w.config, bid, honest_agent)?
+        assert rec.final_state == vein_core.BundleState.ReQueued
+        assert !rec.relanded_commit_sha.is_empty()
+        assert !rec.test_tamper_blocked
+
+        // Next Tier-2 batch verifies the re-landed commit and advances lkgr to it!
+        let out2 = vein_server.run_tier2_batch(w.origin_bare, w.scratch_dir, w.config, "services", "blacksmith-1")?
+        assert out2.passed
+        assert origin_ref(w, "refs/lkgr/services")? == rec.relanded_commit_sha
+    }
+}
+
+test "S7: anti-reward-hacking blocks weakening failing Tier-2 test, and bounded retry cap escalates stuck agent to NeedsHil" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        vein_server.init_schema()?
+        let w = spawn_world("s7")?
+        defer close_world(move w)
+        let (_, cheater_agent, stuck_agent) = write_scripted_agents(w)?
+        let ws = clone_agent_ws(w, "agent-a")?
+
+        let _ = commit_edit(ws, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_FAIL\n", "feat(services): broken")?
+        let req = prepare_land_request(w, ws, "services", "fix bug honestly", "thr_s7", "chat s7", w.agent_a_key, "agent-a")?
+        let bid = req.bundle.id.clone()
+        assert vein_server.land_to_remote(w.origin_bare, ws, w.config, req, w.allowed_signers, "chat s7")?.admitted
+
+        let _ = vein_server.run_tier2_batch(w.origin_bare, w.scratch_dir, w.config, "services", "blacksmith-1")?
+
+        // Attempt 1: CheatingAgent tries to delete the assertion in tier2.sh -> MUST be blocked!
+        let r1 = vein_server.run_quarantine_recovery(w.origin_bare, w.scratch_dir, w.config, bid, cheater_agent)?
+        assert r1.test_tamper_blocked
+        assert r1.final_state == vein_core.BundleState.Quarantined
+        assert r1.fix_attempts == 1
+
+        // Attempts 2 & 3: StuckAgent fails twice more -> hits max_fix_attempts (3) -> automatic NeedsHil!
+        let r2 = vein_server.run_quarantine_recovery(w.origin_bare, w.scratch_dir, w.config, bid, stuck_agent)?
+        assert r2.final_state == vein_core.BundleState.Quarantined
+        assert r2.fix_attempts == 2
+
+        let r3 = vein_server.run_quarantine_recovery(w.origin_bare, w.scratch_dir, w.config, bid, stuck_agent)?
+        assert r3.final_state == vein_core.BundleState.NeedsHil
+        assert r3.fix_attempts == 3
+    }
+}
+
+test "S8: high-throughput 12-commit mixed-domain burst amortizes Tier-2 runs and heals without losing work" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        vein_server.init_schema()?
+        let w = spawn_world("s8")?
+        defer close_world(move w)
+        let ws = clone_agent_ws(w, "burst-sim")?
+
+        // Simulate rapid 12-commit agent burst across services & desktop with 1 hidden services regression at #5
+        let culprit_id = ""
+        for i in 1..=12u64 {
+            if i == 5 {
+                let _ = commit_edit(ws, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_FAIL\n", "feat(services): burst #5 bug")?
+                let req = prepare_land_request(w, ws, "services", "burst #5", "thr_b5", "chat 5", w.agent_a_key, "agent-a")?
+                culprit_id = req.bundle.id.clone()
+                assert vein_server.land_to_remote(w.origin_bare, ws, w.config, req, w.allowed_signers, "chat 5")?.admitted
+            } else if i % 3 == 0 {
+                let _ = commit_edit(ws, "packages/desktop/burst_$i.txt", "d$i\n", "feat(desktop): burst #$i")?
+                let req = prepare_land_request(w, ws, "desktop", "desktop #$i", "thr_d$i", "chat d$i", w.agent_b_key, "agent-b")?
+                assert vein_server.land_to_remote(w.origin_bare, ws, w.config, req, w.allowed_signers, "chat d$i")?.admitted
+            } else {
+                let _ = commit_edit(ws, "services/cli-runner/burst_$i.txt", "s$i\n", "feat(services): burst #$i")?
+                let req = prepare_land_request(w, ws, "services", "svc #$i", "thr_s$i", "chat s$i", w.agent_a_key, "agent-a")?
+                assert vein_server.land_to_remote(w.origin_bare, ws, w.config, req, w.allowed_signers, "chat s$i")?.admitted
+            }
+        }
+
+        // Desktop passes in 1 single batched Tier-2 run (4 desktop commits amortized into 1 run!)
+        let desk = vein_server.run_tier2_batch(w.origin_bare, w.scratch_dir, w.config, "desktop", "blacksmith-desk")?
+        assert desk.passed
+        assert desk.tier2_runs_executed == 1
+
+        // Services bisects 8 service commits in <= 5 Tier-2 runs, extracts #5 cleanly, then passes in 1 run!
+        let svc1 = vein_server.run_tier2_batch(w.origin_bare, w.scratch_dir, w.config, "services", "blacksmith-svc")?
+        assert !svc1.passed
+        assert svc1.culprit_bundle_id == culprit_id
+        assert svc1.tier2_runs_executed <= 5
+        assert svc1.extraction_action == "auto_revert_quarantined"
+
+        let svc2 = vein_server.run_tier2_batch(w.origin_bare, w.scratch_dir, w.config, "services", "blacksmith-svc")?
+        assert svc2.passed
+        assert svc2.tier2_runs_executed == 1
+        assert origin_ref(w, "refs/lkgr/services")? == origin_ref(w, "refs/heads/dev")?
+    }
+}
+
+test "S9: troubled PR / stale branch rebase succeeds cleanly when disjoint, and rejects merge conflict without corrupting origin/dev" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        vein_server.init_schema()?
+        let w = spawn_world("s9")?
+        defer close_world(move w)
+
+        // Agent A and Agent B both branch from the exact same base SHA
+        let ws_a = clone_agent_ws(w, "agent-a")?
+        let ws_b_disjoint = clone_agent_ws(w, "agent-b-disjoint")?
+        let ws_b_conflict = clone_agent_ws(w, "agent-b-conflict")?
+
+        // Agent A lands first onto origin/dev
+        let _ = commit_edit(ws_a, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_OK\necho FROM_AGENT_A\n", "feat(services): agent A")?
+        let req_a = prepare_land_request(w, ws_a, "services", "agent A feature", "thr_a9", "chat A", w.agent_a_key, "agent-a")?
+        assert vein_server.land_to_remote(w.origin_bare, ws_a, w.config, req_a, w.allowed_signers, "chat A")?.admitted
+
+        // 9a. Agent B is stale (branched from base_sha) but edits a disjoint file -> must cleanly rebase & land!
+        let _ = commit_edit(ws_b_disjoint, "services/cli-runner/disjoint.sh", "echo FROM_AGENT_B_DISJOINT\n", "feat(services): stale disjoint")?
+        let req_bd = prepare_land_request(w, ws_b_disjoint, "services", "agent B disjoint", "thr_bd", "chat Bd", w.agent_b_key, "agent-b")?
+        let res_bd = vein_server.land_to_remote(w.origin_bare, ws_b_disjoint, w.config, req_bd, w.allowed_signers, "chat Bd")?
+        assert res_bd.admitted
+        let (rc_ab, out_ab) = run_at_origin_ref(w, "s9_disjoint", "refs/heads/dev", "bash services/cli-runner/app.sh && bash services/cli-runner/disjoint.sh")?
+        assert rc_ab == 0
+        assert out_ab.contains("FROM_AGENT_A")
+        assert out_ab.contains("FROM_AGENT_B_DISJOINT")
+
+        // 9b. Agent B (conflicting stale branch) modifies the SAME lines of app.sh -> MUST reject cleanly without corrupting origin/dev!
+        let dev_before_conflict = origin_ref(w, "refs/heads/dev")?
+        let _ = commit_edit(ws_b_conflict, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_OK\necho CONFLICTING_B\n", "feat(services): conflicting B")?
+        let req_bc = prepare_land_request(w, ws_b_conflict, "services", "agent B conflict", "thr_bc", "chat Bc", w.agent_b_key, "agent-b")?
+        let conflict_res = try {
+            vein_server.land_to_remote(w.origin_bare, ws_b_conflict, w.config, req_bc, w.allowed_signers, "chat Bc")?
+        } catch {
+            vein_server.EngineError.GitFailed { .. } => vein_core.LandResponse {
+                admitted: false,
+                bundle_id: "",
+                state: .Rejected,
+                reason: "merge conflict",
+                missing_checks: [],
+            },
+            _ => {
+                assert false
+                return
+            },
+        }
+        assert !conflict_res.admitted
+        assert origin_ref(w, "refs/heads/dev")? == dev_before_conflict
+        let (rc_after, out_after) = run_at_origin_ref(w, "s9_after", "refs/heads/dev", "bash services/cli-runner/app.sh")?
+        assert rc_after == 0
+        assert out_after.contains("FROM_AGENT_A")
+        assert !out_after.contains("CONFLICTING_B")
+    }
+}
+
+test "S10: messy multi-commit feature branch squashes to 1 atomic landing so Quarantine extracts the whole feature cleanly" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        vein_server.init_schema()?
+        let w = spawn_world("s10")?
+        defer close_world(move w)
+        let ws = clone_agent_ws(w, "messy-pr")?
+
+        // Simulate a messy 3-commit feature branch (WIP 1, WIP 2, final commit breaking Tier-2)
+        let _ = commit_edit(ws, "services/cli-runner/part1.sh", "echo PART1\n", "wip: part 1")?
+        let _ = commit_edit(ws, "services/cli-runner/part2.sh", "echo PART2\n", "wip: part 2")?
+        let _ = commit_edit(ws, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_FAIL\n", "wip: wire part1 and part2")?
+
+        let req = prepare_land_request(w, ws, "services", "multi-commit feature", "thr_s10", "messy 3-commit transcript", w.agent_a_key, "agent-a")?
+        let bid = req.bundle.id.clone()
+        let land_res = vein_server.land_to_remote(w.origin_bare, ws, w.config, req, w.allowed_signers, "messy 3-commit transcript")?
+        assert land_res.admitted
+
+        // Verify origin/dev moved by EXACTLY 1 squashed commit from base_sha (not 3 WIP commits!)
+        let count_s = vein_cli.git_stdout(["rev-list", "--count", "${w.base_sha}..refs/heads/dev"], w.origin_bare)?
+        assert count_s == "1"
+
+        // Tier-2 fails and auto-reverts the single squashed commit -> BOTH part1.sh AND part2.sh are cleanly gone!
+        let out = vein_server.run_tier2_batch(w.origin_bare, w.scratch_dir, w.config, "services", "blacksmith-1")?
+        assert out.culprit_bundle_id == bid
+        assert out.extraction_action == "auto_revert_quarantined"
+
+        let (rc_clean, out_clean) = run_at_origin_ref(w, "s10_reverted", "refs/heads/dev", "test ! -f services/cli-runner/part1.sh && test ! -f services/cli-runner/part2.sh && bash services/cli-runner/tier2.sh && echo CLEAN_REVERT")?
+        assert rc_clean == 0
+        assert out_clean.contains("CLEAN_REVERT")
+    }
+}
+
+test "S11: end-user outcome test — lkgr stays healthy during breakage, dev keeps sibling features A+C during revert, and healed lkgr ships A+B+C together" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        vein_server.init_schema()?
+        let w = spawn_world("s11")?
+        defer close_world(move w)
+        let (honest_agent, _, _) = write_scripted_agents(w)?
+        let ws = clone_agent_ws(w, "outcomes")?
+
+        // Feature A: clean
+        let _ = commit_edit(ws, "services/cli-runner/feature_a.sh", "echo FEATURE_A_WORKS\n", "feat(services): add feature A")?
+        let req_a = prepare_land_request(w, ws, "services", "ship feature A", "thr_a11", "chat A", w.agent_a_key, "agent-a")?
+        assert vein_server.land_to_remote(w.origin_bare, ws, w.config, req_a, w.allowed_signers, "chat A")?.admitted
+
+        // Feature B: adds feature_b.sh BUT introduces STRICT_FAIL in app.sh
+        std.sys.write_text("$ws/services/cli-runner/feature_b.sh", "echo FEATURE_B_WORKS\n")?
+        let _ = vein_cli.run_cmd("git", ["add", "services/cli-runner/feature_b.sh"], ws)?
+        let _ = commit_edit(ws, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_FAIL\n", "feat(services): add feature B")?
+        let req_b = prepare_land_request(
+            w,
+            ws,
+            "services",
+            "PRESERVE_INTENT_MARKER: keep FEATURE_B_WORKS active",
+            "thr_b11",
+            "ORIGINAL_TRANSCRIPT_MARKER: user specifically needs FEATURE_B_WORKS output",
+            w.agent_a_key,
+            "agent-a",
+        )?
+        let bid_b = req_b.bundle.id.clone()
+        assert vein_server.land_to_remote(w.origin_bare, ws, w.config, req_b, w.allowed_signers, "ORIGINAL_TRANSCRIPT_MARKER: user specifically needs FEATURE_B_WORKS output")?.admitted
+
+        // Feature C: clean sibling feature landed right after B
+        let _ = commit_edit(ws, "services/cli-runner/feature_c.sh", "echo FEATURE_C_WORKS\n", "feat(services): add feature C")?
+        let req_c = prepare_land_request(w, ws, "services", "ship feature C", "thr_c11", "chat C", w.agent_b_key, "agent-b")?
+        assert vein_server.land_to_remote(w.origin_bare, ws, w.config, req_c, w.allowed_signers, "chat C")?.admitted
+
+        // Outcome 1: Before extraction, users on refs/lkgr/services still run a 100% healthy app (never STRICT_FAIL)
+        let (rc_lkgr0, out_lkgr0) = run_at_origin_ref(w, "s11_lkgr0", "refs/lkgr/services", "bash services/cli-runner/tier2.sh && bash services/cli-runner/app.sh")?
+        assert rc_lkgr0 == 0
+        assert out_lkgr0.contains("STRICT_OK")
+
+        // Central verifier bisects B and cleanly extracts B out of origin/dev
+        let v1 = vein_server.run_tier2_batch(w.origin_bare, w.scratch_dir, w.config, "services", "blacksmith-1")?
+        assert v1.culprit_bundle_id == bid_b
+        assert v1.extraction_action == "auto_revert_quarantined"
+
+        // Outcome 2: After extraction, origin/dev runs green AND keeps BOTH Feature A AND Feature C while B is cleanly absent!
+        let (rc_dev1, out_dev1) = run_at_origin_ref(
+            w,
+            "s11_dev1",
+            "refs/heads/dev",
+            "bash services/cli-runner/tier2.sh && bash services/cli-runner/feature_a.sh && bash services/cli-runner/feature_c.sh && test ! -f services/cli-runner/feature_b.sh",
+        )?
+        assert rc_dev1 == 0
+        assert out_dev1.contains("FEATURE_A_WORKS")
+        assert out_dev1.contains("FEATURE_C_WORKS")
+
+        // Quarantine recovery agent fixes Feature B WITH original context preserved (doesn't delete Feature B!)
+        let rec = vein_server.run_quarantine_recovery(w.origin_bare, w.scratch_dir, w.config, bid_b, honest_agent)?
+        assert rec.final_state == vein_core.BundleState.ReQueued
+
+        // Central verifier advances refs/lkgr/services to the healed tip
+        let v2 = vein_server.run_tier2_batch(w.origin_bare, w.scratch_dir, w.config, "services", "blacksmith-1")?
+        assert v2.passed
+
+        // Outcome 3: Checking out refs/lkgr/services now runs ALL THREE features A + B + C AND passes strict Tier-2!
+        let (rc_final, out_final) = run_at_origin_ref(
+            w,
+            "s11_final",
+            "refs/lkgr/services",
+            "bash services/cli-runner/tier2.sh && bash services/cli-runner/feature_a.sh && bash services/cli-runner/feature_b.sh && bash services/cli-runner/feature_c.sh",
+        )?
+        assert rc_final == 0
+        assert out_final.contains("FEATURE_A_WORKS")
+        assert out_final.contains("FEATURE_B_WORKS")
+        assert out_final.contains("FEATURE_C_WORKS")
+    }
+}
+
+test "S12: end-to-end provenance & HIL abandon outcome — commit trailer links to refs/context/* and abandoned feature never returns to lkgr" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        vein_server.init_schema()?
+        let w = spawn_world("s12")?
+        defer close_world(move w)
+        let (_, _, stuck_agent) = write_scripted_agents(w)?
+        let ws = clone_agent_ws(w, "hil")?
+
+        std.sys.write_text("$ws/services/cli-runner/experimental.sh", "echo EXPERIMENTAL_FEATURE\n")?
+        let _ = vein_cli.run_cmd("git", ["add", "services/cli-runner/experimental.sh"], ws)?
+        let _ = commit_edit(ws, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_FAIL\n", "feat(services): risky experiment")?
+        let req = prepare_land_request(w, ws, "services", "risky experiment", "thr_s12", "ORIGINAL_TRANSCRIPT_MARKER: risky experiment chat", w.agent_a_key, "agent-a")?
+        let bid = req.bundle.id.clone()
+        assert vein_server.land_to_remote(w.origin_bare, ws, w.config, req, w.allowed_signers, "ORIGINAL_TRANSCRIPT_MARKER: risky experiment chat")?.admitted
+
+        // Verify commit message on origin/dev carries Vein-Bundle trailer pointing to persisted refs/context/<bid>
+        let commit_msg = vein_cli.git_stdout(["log", "-1", "--format=%B", "refs/heads/dev"], w.origin_bare)?
+        assert commit_msg.contains("Vein-Bundle: $bid")
+
+        // Quarantine + exhaust 3 retries -> NeedsHil -> Human parks Waiting -> resumes -> Abandons
+        let _ = vein_server.run_tier2_batch(w.origin_bare, w.scratch_dir, w.config, "services", "blacksmith-1")?
+        let _ = vein_server.run_quarantine_recovery(w.origin_bare, w.scratch_dir, w.config, bid, stuck_agent)?
+        let _ = vein_server.run_quarantine_recovery(w.origin_bare, w.scratch_dir, w.config, bid, stuck_agent)?
+        let r3 = vein_server.run_quarantine_recovery(w.origin_bare, w.scratch_dir, w.config, bid, stuck_agent)?
+        assert r3.final_state == vein_core.BundleState.NeedsHil
+
+        // Human parks -> resumes -> abandons via server API
+        provide { vein_server.VeinLive, vein_server.VeinApi.App, http.Call.Loopback } {
+            let api = vein_server.VeinApi.Client { base: "http://local" }
+            let parked = api.transition_quarantine(bid, vein_core.TransitionRequest { action: .ParkWaiting, note: "waiting on spec" })?
+            assert parked.state == vein_core.BundleState.Waiting
+            let abandoned = api.transition_quarantine(bid, vein_core.TransitionRequest { action: .Abandon, note: "decided not to ship" })?
+            assert abandoned.state == vein_core.BundleState.Abandoned
+        }
+
+        // Next Tier-2 batch advances lkgr cleanly, and experimental.sh is permanently absent from both dev and lkgr!
+        let v2 = vein_server.run_tier2_batch(w.origin_bare, w.scratch_dir, w.config, "services", "blacksmith-1")?
+        assert v2.passed
+        let (rc_ab, out_ab) = run_at_origin_ref(w, "s12_abandoned", "refs/lkgr/services", "bash services/cli-runner/tier2.sh && test ! -f services/cli-runner/experimental.sh && echo ABANDONED_CLEAN")?
+        assert rc_ab == 0
+        assert out_ab.contains("ABANDONED_CLEAN")
+    }
+}

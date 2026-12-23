@@ -1,0 +1,49 @@
+namespace vein_harness
+
+test "SIM1: deterministic chaos simulator handles stale PRs, conflicts, rogue keys, auto-reverts, and heals to healthy lkgr" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        vein_server.init_schema()?
+        let tmp = std.test.TempDir.with_prefix("vein-sim-chaos-")?
+        defer { close_tmp_quiet(move tmp) }
+        let dir = tmp.path().clone()
+
+        let rep = run_chaos_sim(dir, ChaosConfig {
+            commits: 18,
+            agents: 4,
+            batch_size: 5,
+            fault_pct: 35,
+            seed: 42,
+        })?
+
+        assert rep.total_submitted == 18
+        assert rep.admitted_count >= 10
+        assert rep.lkgr_services_healthy
+        assert rep.lkgr_desktop_healthy
+        assert !rep.final_lkgr_services_sha.is_empty()
+        assert !rep.final_lkgr_desktop_sha.is_empty()
+    }
+}
+
+test "SIM2: real BWF git history replay reproduces commit topology and maintains healthy two-domain lkgr" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        vein_server.init_schema()?
+        let tmp = std.test.TempDir.with_prefix("vein-sim-replay-")?
+        defer { close_tmp_quiet(move tmp) }
+        let dir = tmp.path().clone()
+
+        let rep = run_repo_replay(dir, ReplayConfig {
+            source_repo: "/Users/zacknovosad/Projects/bwf/opencode",
+            source_ref: "origin/dev",
+            last_n: 15,
+            batch_size: 5,
+            fault_pct: 20,
+            seed: 7,
+        })?
+
+        assert rep.total_submitted == 15
+        assert rep.admitted_count >= 12
+        assert rep.lkgr_services_healthy
+        assert rep.lkgr_desktop_healthy
+        assert rep.tier2_runs_executed <= 16
+    }
+}
