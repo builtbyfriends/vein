@@ -1,11 +1,14 @@
 // The colors of code. It goes by how a word looks and not by what it means, which is right nearly always.
+import type { CanvasColor } from "doomed";
 import type { FilePatch, Line } from "./patch";
 
+/** Names in the `code` palette of `tokens.ts`, which has other colors for them than the rest of the app. */
 export const INK = {
-  text: 0xe3e4e6, comment: 0x9e9fa1, string: 0xfae0a7, keyword: 0xeaa0dd, module: 0xc39ef6, property: 0xeec192, type: 0x8ccdf2, constant: 0xa5aef8, call: 0x8fdccb, regex: 0xc96136,
-} as const;
+  text: "text", comment: "muted", string: "warning", keyword: "accent", module: "contrast", property: "borderStrong", type: "border", constant: "info", call: "success", regex: "danger",
+} as const satisfies Record<string, CanvasColor>;
+type Ink = (typeof INK)[keyof typeof INK];
 /** Where it starts in the line, what it says, and its color. */
-export type Token = readonly [at: number, text: string, color: number];
+export type Token = readonly [at: number, text: string, color: Ink];
 
 const KEYWORDS = new Set("as async await break case catch class const continue default delete do else enum extends finally for function if implements in instanceof interface is keyof let new of private protected public readonly return satisfies static super switch throw try type typeof var void while yield".split(" "));
 const MODULE = new Set(["import", "export", "from"]);
@@ -23,7 +26,7 @@ interface State {
 function script(text: string, state: State, params: ReadonlySet<string>, out: Token[]): void {
   let at = 0;
   let before = "";
-  const put = (length: number, color: number) => {
+  const put = (length: number, color: Ink) => {
     out.push([at, text.slice(at, at + length), color]);
     at += length;
   };
@@ -67,7 +70,7 @@ function script(text: string, state: State, params: ReadonlySet<string>, out: To
   }
 }
 
-function colorOf(word: string, before: string, after: string, params: ReadonlySet<string>): number {
+function colorOf(word: string, before: string, after: string, params: ReadonlySet<string>): Ink {
   const first = word[0]!;
   if (first === "/" && word.length > 1) return word[1] === "/" || word[1] === "*" ? INK.comment : INK.regex;
   if (first === '"' || first === "'" || first === "`" || /\d/.test(first)) return INK.string;
@@ -86,7 +89,7 @@ function colorOf(word: string, before: string, after: string, params: ReadonlySe
 }
 
 function other(path: string, text: string, out: Token[]): void {
-  const rules: [RegExp, number][] = /\.mdx?$/.test(path)
+  const rules: [RegExp, Ink][] = /\.mdx?$/.test(path)
     ? [[/^#+ .*/g, INK.constant], [/`[^`]*`/g, INK.string], [/\*\*[^*]+\*\*/g, INK.property], [/\[[^\]]*\]\([^)]*\)/g, INK.type]]
     : /\.(sh|ya?ml|toml|gitignore|py|rb)$/.test(path)
       ? [[/(^|\s)#.*/g, INK.comment], [/"[^"]*"|'[^']*'/g, INK.string], [/^\s*[\w.-]+(?=:)/g, INK.property], [/\$\{?\w+\}?/g, INK.constant], [/\b(if|then|fi|else|for|do|done|exit|export|set|def|return|import)\b/g, INK.keyword]]

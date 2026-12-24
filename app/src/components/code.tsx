@@ -1,15 +1,15 @@
 // Draws lines of code. Each color is one text with spaces where the others are, so they line up in any monospaced font.
-import { Canvas, Scroll, Stack, type Drawing } from "doomed";
+import { Canvas, Scroll, Stack, Surface, type CanvasColor, type Drawing } from "doomed";
 import { pairs, ROW, rowsOf, WRAP_AT } from "./bands";
 import { colorsOf, type Token } from "./highlight";
 import { definitionOf, type FilePatch, type Line, type Place } from "./patch";
 import { Room } from "./bits";
 
-const ADDED = 0x233725;
-const REMOVED = 0x40221f;
-const PLAIN = 0x1a1a1b;
-const AIMED = 0x3a4a63;
-const NUMBER = { add: 0x65b862, drop: 0xe5706b, same: 0x88898c } as const;
+// These are names in the `lines` and `code` palettes of `tokens.ts`.
+const BEHIND = { add: "surfaceHigh", drop: "control", same: "surfaceLow" } as const;
+const AIMED = "background";
+const NONE = "surface";
+const NUMBER = { add: "success", drop: "danger", same: "muted" } as const;
 const GUTTER = 60;
 /** Of one character. Fonts differ by a few percent, so a press goes to the nearest name. */
 const CHARACTER = 7.22;
@@ -38,7 +38,7 @@ interface RowOf {
   to: number;
 }
 
-const colorOf = (line: Line | undefined, target: number) => (!line ? 0x161617 : target > 0 && line.now === target ? AIMED : line.kind === "add" ? ADDED : line.kind === "drop" ? REMOVED : PLAIN);
+const colorOf = (line: Line | undefined, target: number): CanvasColor => (!line ? NONE : target > 0 && line.now === target ? AIMED : BEHIND[line.kind]);
 
 function rowsFrom(lines: readonly (Line | undefined)[], heights: readonly number[], columns: number): RowOf[] {
   return lines.flatMap((line, index) => Array.from({ length: heights[index]! }, (_, row) => ({ line, from: columns ? row * columns : 0, to: columns ? (row + 1) * columns : Infinity })));
@@ -62,7 +62,7 @@ function codeShapes(rows: readonly RowOf[], { file, files, names, target }: Prop
     const y = index * ROW;
     shapes.push({ box: true, x: 0, y, width: widthOf(file), height: ROW, color: colorOf(row.line, target) });
     if (!row.line) return;
-    const layers = new Map<number, string>();
+    const layers = new Map<Token[2], string>();
     let under = "";
     for (const [at, text, color] of cut(colors.get(row.line) ?? [], row)) {
       if (!text.trim()) continue;
@@ -71,7 +71,7 @@ function codeShapes(rows: readonly RowOf[], { file, files, names, target }: Prop
       if (names && isName(text) && definitionOf(files, text, file.path)) under += " ".repeat(at - under.length) + "_".repeat(text.length);
     }
     for (const [color, text] of layers) shapes.push({ x: 0, y: y + 4, text, size: "xs", mono: true, color });
-    if (under) shapes.push({ x: 0, y: y + 6, text: under, size: "xs", mono: true, color: 0xb4b4b5, alpha: 0.45 });
+    if (under) shapes.push({ x: 0, y: y + 6, text: under, size: "xs", mono: true, color: "text", alpha: 0.4 });
   });
   return shapes;
 }
@@ -114,32 +114,36 @@ function Side({ rows, side, props }: { key?: string; rows: readonly RowOf[]; sid
   };
   return (
     <Stack direction="row" gap="none" width="fill">
-      <Stack gap="none" label={`${props.file.path} line numbers`}>
-        {each((some, at) => (
-          <Stack key={`numbers${at}`} gap="none" cursor="pointer" dragSlop={0} onDragEnd={press(some, (row) => row?.line?.now && props.onLine(row.line.now))}>
-            <Canvas plain label={`${side} numbers ${at}`} width={GUTTER} height={some.length * ROW} shapes={gutterShapes(some, side, props.target)} />
-          </Stack>
-        ))}
-      </Stack>
-      <Scroll label={`${props.file.path} code`} width="fill" gap="none">
-        <Stack gap="none">
+      <Surface palette="lines" color="surfaceLow" border="none" radius="none" padding="none">
+        <Stack gap="none" label={`${props.file.path} line numbers`}>
           {each((some, at) => (
-            <Stack
-              key={`code${at}`}
-              direction="row"
-              gap="none"
-              end={
-                <Stack gap="none" dragSlop={0} onDragEnd={press(some, (row, x) => {
-                  const place = nameAt(props, row, x);
-                  if (place) props.onName(place, row!.line!.now);
-                })}>
-                  <Canvas plain label={some.map(({ line }) => line?.text ?? "").join("\n")} width={widthOf(props.file)} height={some.length * ROW} shapes={codeShapes(some, props)} />
-                </Stack>
-              }
-            />
+            <Stack key={`numbers${at}`} gap="none" cursor="pointer" dragSlop={0} onDragEnd={press(some, (row) => row?.line?.now && props.onLine(row.line.now))}>
+              <Canvas plain label={`${side} numbers ${at}`} width={GUTTER} height={some.length * ROW} shapes={gutterShapes(some, side, props.target)} />
+            </Stack>
           ))}
         </Stack>
-      </Scroll>
+      </Surface>
+      <Surface palette="code" color="surfaceLow" border="none" radius="none" padding="none" width="fill">
+        <Scroll label={`${props.file.path} code`} width="fill" gap="none">
+          <Stack gap="none">
+            {each((some, at) => (
+              <Stack
+                key={`code${at}`}
+                direction="row"
+                gap="none"
+                end={
+                  <Stack gap="none" dragSlop={0} onDragEnd={press(some, (row, x) => {
+                    const place = nameAt(props, row, x);
+                    if (place) props.onName(place, row!.line!.now);
+                  })}>
+                    <Canvas plain label={some.map(({ line }) => line?.text ?? "").join("\n")} width={widthOf(props.file)} height={some.length * ROW} shapes={codeShapes(some, props)} />
+                  </Stack>
+                }
+              />
+            ))}
+          </Stack>
+        </Scroll>
+      </Surface>
     </Stack>
   );
 }
