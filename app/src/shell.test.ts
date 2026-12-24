@@ -45,9 +45,9 @@ test("Backspace takes back the last letter", (t) => {
   t.seesNo("Left!", "Your answer");
 });
 
-for (const width of [1440, 1240, 1160]) {
-  test(`nothing overlaps, gets cut off or is hard to read at ${width} wide`, (t) => {
-    const look = () => void t.audit({ width, height: 900, design, isDark: true });
+for (const [width, theme] of [[1440, "dark"], [1240, "dark"], [1160, "dark"], [1240, "light"]] as const) {
+  test(`nothing overlaps, gets cut off or is hard to read at ${width} wide in ${theme} mode`, (t) => {
+    const look = () => void t.audit({ width, height: 900, design, isDark: theme === "dark" });
     look();
     for (const page of ["Tasks", "Agents", "Code", "Reviews"]) {
       t.click(page);
