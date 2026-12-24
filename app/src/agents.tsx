@@ -51,7 +51,7 @@ export const Agents = feature("agents", {
                         <Who name={agent.id} muted={false} />
                         <Text size="xs" color="muted">{line(!task && "Idle", `${count(landed.get(agent.id) ?? 0, "change")} landed`, agent.lastSeenAt ? `seen ${ago(now, agent.lastSeenAt)}` : "never seen")}</Text>
                       </Stack>
-                      {s.revoking !== agent.id && <Press label="Revoke key" variant="ghost" compact onPress={() => a.ask({ name: agent.id })} />}
+                      {s.revoking !== agent.id && <Press id={`revoke-${agent.id}`} label="Revoke key" variant="ghost" compact onPress={() => a.ask({ name: agent.id })} />}
                     </Stack>
                     {task && <Row label={task.title} look={taskLook[task.status]} detail={task.repo} onPress={() => Router.actions.push({ path: `/tasks/${task.id}` })} />}
                     {s.revoking === agent.id && (

@@ -71,7 +71,7 @@ export const Overview = feature("overview", {
                     {!task && (
                       <Stack><Press label="Create a task" variant="ghost" compact onPress={() => Review.actions.makeTask({ changeId: id })}><Stack direction="row" gap="sm" align="center"><Icon name="spark" color="muted" /><Text size="sm" color="muted" truncate>Create</Text></Stack></Press></Stack>
                     )}
-                    <Stack><Press id="link-task" label="Link a task" variant="ghost" compact onPress={() => Review.actions.menu({ id: "task" })}><Stack direction="row" gap="sm" align="center"><Icon name="plus" color="muted" /><Text size="sm" color="muted" truncate>{task ? "Change" : "Link task"}</Text></Stack></Press></Stack>
+                    <Stack><Press id="link-task" label="Link a task" variant="ghost" compact onPress={() => Review.actions.menu({ id: "task" })}><Stack direction="row" gap="sm" align="center"><Icon name="plus" color="muted" /><Text size="sm" color="muted" truncate>{task ? "Change" : "Link"}</Text></Stack></Press></Stack>
                   </Stack>
                 </Surface>
                 {failed && change.state !== "verified" && <Stack gap="sm"><Text weight="medium">{`${failed.name} failed`}</Text><Plain label={`${failed.name} output`}>{failed.log.trim()}</Plain></Stack>}

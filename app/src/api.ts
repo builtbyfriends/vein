@@ -76,7 +76,7 @@ const seed = {
   decisions: [
     { ...decision, id: "ask_menu", kind: "question", agent: "bob", taskId: "task_menu", question: "Where should the menu go?", context: "Both fit on a phone.", options: [{ label: "On top", consequence: "It pushes the page down." }, { label: "On the left", consequence: "It hides on phones." }], recommended: 0, askedAt: at - 600_000 },
     { ...decision, id: "ask_tax", kind: "escalation", agent: "", changeId: "bnd_tax", question: "What should happen with “Add tax to the total”?", context: "3 of 3 automatic fixes were tried.", options: [{ label: "Try again", consequence: "Opens a new task." }, { label: "Park it", consequence: "It waits for you." }, { label: "Drop it", consequence: "Closes it." }], askedAt: at - 300_000 },
-    { ...decision, id: "ask_purge", kind: "approval", repo: "shop", agent: "ada", changeId: "ask_purge", question: "Let ada delete old orders?", context: "Vein can't undo this one.", options: [{ label: "Approve", consequence: "It lands." }, { label: "Refuse", consequence: "It doesn't." }], askedAt: at - 200_000 },
+    { ...decision, id: "ask_purge", kind: "approval", repo: "shop", agent: "ada", changeId: "ask_purge", question: "Land “Delete old orders”?", context: "Vein can't undo this one.", options: [{ label: "Let it land", consequence: "It lands." }, { label: "Don't land it", consequence: "It doesn't." }], askedAt: at - 200_000 },
   ],
   agents: [
     { id: "ada", doing: "", lastSeenAt: at - 60_000, revoked: false },

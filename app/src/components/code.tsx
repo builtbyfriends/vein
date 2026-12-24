@@ -9,7 +9,7 @@ const ADDED = 0x233725;
 const REMOVED = 0x40221f;
 const PLAIN = 0x1a1a1b;
 const AIMED = 0x3a4a63;
-const NUMBER = { add: 0x65b862, drop: 0xe5706b, same: 0x626366 } as const;
+const NUMBER = { add: 0x65b862, drop: 0xe5706b, same: 0x88898c } as const;
 const GUTTER = 60;
 /** Of one character. Fonts differ by a few percent, so a press goes to the nearest name. */
 const CHARACTER = 7.22;

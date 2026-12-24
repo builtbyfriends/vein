@@ -54,9 +54,9 @@ export function Fact({ label, children }: { label: string; children?: Node }) {
 }
 
 /** One line in a list. */
-export function Row({ label, look, detail, end, onPress }: { label: string; look: Look; detail?: string; end?: Node; onPress: () => void }) {
+export function Row({ id, label, look, detail, end, onPress }: { id?: string; label: string; look: Look; detail?: string; end?: Node; onPress: () => void }) {
   return (
-    <Press label={label} variant="ghost" compact width="fill" onPress={onPress}>
+    <Press id={id} label={label} variant="ghost" compact width="fill" onPress={onPress}>
       <Stack direction="row" gap="sm" align="center">
         <Mark look={look} />
         <Stack width="fill"><Text size="sm" truncate>{label}</Text></Stack>

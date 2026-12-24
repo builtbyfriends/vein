@@ -71,7 +71,7 @@ export const Task = feature("task", {
               <Fact label="Changes">
                 <Stack gap="none">
                   {changes.map((change) => (
-                    <Row key={change.id} label={change.title} look={changeLook[change.state]} detail={changeLook[change.state].label} onPress={go(`/changes/${change.id}`)} />
+                    <Row key={change.id} id={`change-${change.id}`} label={change.title} look={changeLook[change.state]} detail={changeLook[change.state].label} onPress={go(`/changes/${change.id}`)} />
                   ))}
                 </Stack>
               </Fact>

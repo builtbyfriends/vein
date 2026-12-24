@@ -141,7 +141,7 @@ function ThreadCard({ thread, props }: { key?: string; thread: Thread; props: Ca
     <Surface color="surfaceLow" border="none" radius="none" padding="sm">
       <Surface label={name} color="surfaceHigh" border="strong" radius="sm" padding="none">
         <Stack gap="none">
-          <Press label={open ? `Collapse ${name}` : name} variant="ghost" compact width="fill" onPress={() => (isNew ? hands.closeDraft(thread.id) : hands.toggle(thread.id, !open))}>
+          <Press id={`thread-${thread.id}`} label={open ? `Collapse ${name}` : name} variant="ghost" compact width="fill" onPress={() => (isNew ? hands.closeDraft(thread.id) : hands.toggle(thread.id, !open))}>
             <Stack direction="row" gap="sm" align="center" end={finding?.resolved ? <Stack direction="row" gap="xs" align="center"><Icon name="statusDone" color="muted" /><Text size="sm" color="muted" truncate>Resolved</Text></Stack> : <Icon name={open ? "chevronDown" : "chevronRight"} color="muted" />}>
               <Room height={26} />
               <Text size="sm" color="muted" truncate>{isNew ? "Cancel" : open ? "Collapse" : name}</Text>

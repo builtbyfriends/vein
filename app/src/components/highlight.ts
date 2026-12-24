@@ -2,7 +2,7 @@
 import type { FilePatch, Line } from "./patch";
 
 export const INK = {
-  text: 0xe3e4e6, comment: 0x949597, string: 0xfae0a7, keyword: 0xeaa0dd, module: 0xc39ef6, property: 0xeec192, type: 0x8ccdf2, constant: 0xa5aef8, call: 0x8fdccb, regex: 0xc96136,
+  text: 0xe3e4e6, comment: 0x9e9fa1, string: 0xfae0a7, keyword: 0xeaa0dd, module: 0xc39ef6, property: 0xeec192, type: 0x8ccdf2, constant: 0xa5aef8, call: 0x8fdccb, regex: 0xc96136,
 } as const;
 /** Where it starts in the line, what it says, and its color. */
 export type Token = readonly [at: number, text: string, color: number];

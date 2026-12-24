@@ -1,5 +1,5 @@
 // Text that people and agents write. It knows headings, lists, links, and code, and shows everything else as it is.
-import { Link, Stack, Surface, Text, type TextSize } from "doomed";
+import { Link, Press, Stack, Surface, Text, type TextSize } from "doomed";
 import { Room } from "./bits";
 
 type Block = { kind: "text" | "title" | "heading" | "item" | "code"; text: string };
@@ -90,7 +90,11 @@ export function Words({ children, size = "md", color, bold, onFile }: Look & { k
       </Stack>
     ) : style === "link" ? (
       <Stack key={index} direction="row" gap="none">
-        <Link label={text} href={to} onOpen={onFile && !/^\w+:/.test(to) ? () => onFile(to) : undefined}>{text}</Link>
+        {onFile && !/^\w+:/.test(to) ? (
+          <Press label={text} variant="ghost" compact onPress={() => onFile(to)}><Text size={size} color="info">{text}</Text></Press>
+        ) : (
+          <Link label={text} href={to}>{text}</Link>
+        )}
         {space && <Text size={size}>{space}</Text>}
       </Stack>
     ) : (

@@ -47,8 +47,8 @@ export function Check({ label, name, on, onPress }: { label: string; name?: stri
   );
 }
 
-const PEOPLE = 0x58b2ff;
-const AGENTS = 0x4d8f63;
+const PEOPLE = 0x2f72b6;
+const AGENTS = 0x3f7d55;
 
 export function Face({ name, person }: { name: string; person: boolean }) {
   const letters = person ? name.split(/\s+/).map((word) => word.slice(0, 1)).join("").slice(0, 2) : name.slice(0, 1);
