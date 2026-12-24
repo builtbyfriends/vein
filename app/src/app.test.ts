@@ -174,3 +174,14 @@ test("a card that someone opened closes when all is marked as reviewed", (t) => 
   t.press("Diff");
   t.seesNo("Fold api/total.ts");
 });
+
+test("recent pages go back past the tabs of a change", (t) => {
+  t.press("Agents");
+  t.press("Tasks");
+  t.press("Reviews");
+  for (const title of ["Delete old orders", "Change the font", "Add tax to the total"]) {
+    for (const press of ["Reviews", title, "Guide", "Diff"]) t.press(press);
+  }
+  t.press("Recent pages");
+  for (const page of ["Inbox", "Agents", "Delete old orders"]) t.sees(page, "Recent pages");
+});

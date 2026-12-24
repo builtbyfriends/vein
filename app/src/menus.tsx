@@ -32,7 +32,7 @@ export const Menus = feature("menus", {
     );
 
     if (menu === "history") {
-      const seen = [...new Set(Router.state.history.toReversed())].slice(0, 12);
+      const seen = [...new Set(Router.state.history.toReversed())];
       const taskNamed = (path: string) => {
         const title = db.tasks.get(path.replace("/tasks/", ""))?.title;
         return title && `Task: ${title}`;
@@ -42,6 +42,7 @@ export const Menus = feature("menus", {
       const pageOf = (path: string) => openChange(path)?.id ?? path;
       const entries = seen
         .filter((path, index) => seen.findIndex((one) => pageOf(one) === pageOf(path)) === index)
+        .slice(0, 12)
         .map((path): Entry => ({ icon: openChange(path) ? "change" : "page", label: nameOf(path), onPress: () => go(path) }));
       return show("menu-history", "Recent pages", <Entries groups={[entries]} />);
     }
