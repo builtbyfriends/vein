@@ -206,7 +206,7 @@ export const sync = defineSync({
         tx.events.put({ id, at: now, repo: task.repo, taskId, changeId: "", actor: actor ?? "You", text: "wrote", body: body.trim() });
       },
     },
-    /** Takes the task away from the agent that has it, if there is one. */
+    /** An agent that has the task loses it. A closed task still names who had it last. */
     setTaskOpen: {
       input: { taskId: text(), open: flag() },
       run: (tx, { taskId, open }, { now, actor }) => {

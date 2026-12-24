@@ -8,6 +8,7 @@ import { landHead } from "../demo/land";
 import { edit, seed } from "../demo/seed";
 import { sync } from "../src/sync";
 import { matches } from "./gate";
+import { textOf } from "./git";
 import { startHub, type RunningHub } from "./server";
 
 let dir: string;
@@ -71,6 +72,11 @@ test("the patterns match what vein-server matches", () => {
   expect(matches("a.txt", "a.txt")).toBe(true);
 });
 
+test("a long file never ends in half a character", () => {
+  expect(textOf(Buffer.from("aé"), 2)).toBe("a");
+  expect(textOf(Buffer.from("aé"), 3)).toBe("aé");
+});
+
 test("the person's key is private, and an agent's key is only kept as a hash", async () => {
   expect(statSync(join(dir, "hub/person.key")).mode & 0o777).toBe(0o600);
   const stored = await readFile(join(dir, "hub/hub.sqlite-wal")).catch(() => readFile(join(dir, "hub/hub.sqlite")));
@@ -89,6 +95,7 @@ test("the API only answers agents", async () => {
 
 test("one agent has a task at a time, and the next one can read what happened", async () => {
   const { body: task } = await call(ada, "create_task", { repo: "shop", title: "Add a discount" });
+  expect((await call(ada, "list_tasks", { status: "" })).body.map((one: any) => one.id)).toContain(task.id);
   expect((await call(ada, "claim_task", { task: task.id })).body.status).toBe("working");
   expect((await call(bob, "claim_task", { task: task.id })).body.error).toBe("ada has this task");
   expect((await call(bob, "finish_task", { task: task.id, summary: "Done" })).status).toBe(409);
@@ -112,6 +119,9 @@ test("an agent waits for a person's answer, and can't answer for them", async ()
   await Bun.sleep(30);
   await press(person, "answer", { decisionId: question.id, choice: 1, note: "Dollars later" });
   expect((await waiting).body).toMatchObject({ status: "answered", answer: "Euros", note: "Dollars later" });
+
+  const { body: bare } = await call(ada, "ask_human", { question: "Which size?", options: [{ label: "Small", consequence: null }] });
+  expect(running.hub.row("decisions", bare.id)!.options[0]!.consequence).toBe("");
 
   const again = await press(person, "answer", { decisionId: question.id, choice: 0, note: "" });
   expect(again.body.results[0].status).toBe("rejected");
@@ -201,6 +211,7 @@ test("an agent can't do what is for a person or for vein-server", async () => {
   expect((await transition("ParkWaiting")).status).toBe(403);
   expect((await transition("ClaimFix")).status).toBe(404);
   expect((await post("/r/shop/receipts", ada, { trust_tier: "CentralTrusted" })).status).toBe(403);
+  expect((await post("/r/shop/incidents/doomed", ada, { bundle_id: "b1" })).status).toBe(403);
   expect((await post("/r/shop/verify/batch", ada, {})).status).toBe(404);
   expect((await post("/r/shop/train/tick", undefined, {})).status).toBe(401);
 });

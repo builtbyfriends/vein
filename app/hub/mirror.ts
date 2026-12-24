@@ -87,7 +87,7 @@ export class Mirror {
     const problem = error instanceof Error ? error.message : String(error);
     const before = this.hub.row("repos", name);
     if (before?.problem === problem) return;
-    this.hub.write((tx) => tx.repos.put({ description: "", trunk: "main", headSha: "", cloneUrl: "", engineOnline: true, upstream: "", ...before, id: name, problem }));
+    this.hub.write((tx) => tx.repos.put({ description: "", trunk: "", headSha: "", cloneUrl: "", engineOnline: false, upstream: "", ...before, id: name, problem }));
   }
 
   private async readOnce(repo: RepoConfig): Promise<void> {

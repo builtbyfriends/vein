@@ -69,10 +69,10 @@ export const operations: Record<string, Operation> = {
   list_tasks: operation(
     "Tasks, newest first.",
     { repo: { ...id("Only this repo"), optional: true }, status: { ...id("open, working, done, or closed. open unless you say otherwise"), optional: true } },
-    (hub, _agent, { repo, status = "open" }) =>
+    (hub, _agent, { repo, status }) =>
       hub
         .rows("tasks")
-        .filter((task) => task.status === status && (!repo || task.repo === repo))
+        .filter((task) => task.status === (status?.trim() || "open") && (!repo || task.repo === repo))
         .sort((a, b) => b.createdAt - a.createdAt)
         .slice(0, 100)
         .map(taskFor),
@@ -244,7 +244,7 @@ function optionsIn(name: string, value: unknown): { label: string; consequence: 
   if (!Array.isArray(value) || value.length > 4 || !value.every(fits)) {
     throw new Refused(400, `${name} takes up to 4 options, such as {"label": "Keep both", "consequence": "Old links still work"}. A label has up to 60 characters`);
   }
-  return value.map(({ label, consequence = "" }) => ({ label, consequence }));
+  return value.map(({ label, consequence }) => ({ label, consequence: consequence ?? "" }));
 }
 
 /** For MCP clients and for `GET /api`. */

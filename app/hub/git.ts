@@ -25,13 +25,16 @@ export async function pathsAt(repo: string, sha: string): Promise<{ paths: strin
   return { paths: all.slice(0, MAX_PATHS).join("\n"), more: Math.max(0, all.length - MAX_PATHS) };
 }
 
+/** Leaves out a character that the limit cuts in half. */
+export const textOf = (bytes: Uint8Array, limit: number) => new TextDecoder().decode(bytes.subarray(0, limit), { stream: bytes.length > limit });
+
 /** Runs to the end before it returns, because a sync mutator can't wait. */
 export function fileAt(repo: string, sha: string, path: string): { content: string; note: string } {
   const run = Bun.spawnSync(["git", "cat-file", "blob", `${sha}:${path}`], { cwd: repo, env, stdout: "pipe", stderr: "pipe", maxBuffer: 20_000_000 });
   if (!run.success) return { content: "", note: "This file isn't in the latest version, or it is too large to show." };
   if (run.stdout.subarray(0, 8000).includes(0)) return { content: "", note: "This file isn't text." };
   const note = run.stdout.length > MAX_FILE_BYTES ? `Only the first ${MAX_FILE_BYTES / 1000} KB are here.` : "";
-  return { content: run.stdout.subarray(0, MAX_FILE_BYTES).toString(), note };
+  return { content: textOf(run.stdout, MAX_FILE_BYTES), note };
 }
 
 export interface Landing {

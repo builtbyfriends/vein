@@ -56,6 +56,8 @@ export async function throughGate(hub: Hub, caller: Caller, repo: RepoConfig, re
     if (/central/i.test(String(body.trust_tier))) return say(403, "Central receipts only come from vein-server itself");
     return forward();
   }
+  // vein-server takes the change in an incident off trunk, without checking who reports it.
+  if (path === "/incidents/doomed" && caller.kind === "agent") return say(403, "Only a person can report an incident. Use ask_human if you found one");
   if (WRITES.includes(path)) return forward();
   return say(404, `Not found: POST ${path}`);
 }
