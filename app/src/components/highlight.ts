@@ -15,20 +15,20 @@ import toml from "@shikijs/langs-precompiled/toml";
 import tsx from "@shikijs/langs-precompiled/tsx";
 import typescript from "@shikijs/langs-precompiled/typescript";
 import yaml from "@shikijs/langs-precompiled/yaml";
-import type { CanvasColor } from "doomed";
+import { ink } from "../tokens";
 import type { FilePatch, Line } from "./patch";
 
 const LANGUAGES = [css, go, html, jsonc, markdown, python, rust, shell, sql, toml, tsx, typescript, yaml];
 /** Files that are read as another language. */
 const READ_AS: Record<string, string> = { javascript: "tsx", jsx: "tsx", json: "jsonc", mdx: "markdown", lock: "jsonc", gitignore: "toml" };
 
-/** Names in the `code` palette of `tokens.ts`, which has other colors for them than the rest of the app. */
 const INK = {
-  text: "text", comment: "muted", string: "warning", keyword: "accent", module: "contrast", property: "borderStrong", type: "border", constant: "info", call: "success", regex: "danger",
-} as const satisfies Record<string, CanvasColor>;
+  text: ink.codeText, comment: ink.codeComment, string: ink.codeString, keyword: ink.codeKeyword, module: ink.codeModule,
+  property: ink.codeProperty, type: ink.codeType, constant: ink.codeConstant, call: ink.codeCall, regex: ink.codeRegex,
+};
 type Ink = keyof typeof INK;
 /** Words in these aren't names. */
-const PROSE = new Set<string>([INK.comment, INK.string, INK.regex]);
+const PROSE = new Set<Token[2]>([INK.comment, INK.string, INK.regex]);
 /** Where it starts in the line, what it says, and its color. */
 export type Token = readonly [at: number, text: string, color: (typeof INK)[Ink]];
 

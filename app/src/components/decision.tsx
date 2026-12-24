@@ -76,7 +76,7 @@ export function DecisionDetail({ decision, now, note, diff, about, onNote, onAns
               width="fill"
               value={note}
               onChange={onNote}
-              onSubmit={own ? () => onAnswer(-1) : undefined}
+              onSubmit={own && note.trim() ? () => onAnswer(-1) : undefined}
             />
             {own && <Press label="Send" color="accent" disabled={!note.trim()} onPress={() => onAnswer(-1)} />}
           </Stack>
@@ -84,7 +84,7 @@ export function DecisionDetail({ decision, now, note, diff, about, onNote, onAns
       )}
       {diff && (
         <Fact label="What it changes">
-          <Diff text={diff} />
+          <Diff id={`diff-${decision.id}`} diff={diff} />
         </Fact>
       )}
       {about && (

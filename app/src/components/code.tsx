@@ -4,13 +4,10 @@ import { pairs, ROW, rowsOf, WRAP_AT } from "./bands";
 import { colorsOf, type Token } from "./highlight";
 import { blended, type Edit } from "./edits";
 import { definitionOf, placeIn, type FilePatch, type Line, type Place } from "./patch";
-import { Room } from "./bits";
+import { ink } from "../tokens";
 
-// These are names in the `lines` and `code` palettes of `tokens.ts`.
-const BEHIND = { add: "surfaceHigh", drop: "control", same: "surfaceLow" } as const;
-const AIMED = "background";
-const NONE = "surface";
-const NUMBER = { add: "success", edit: "info", drop: "danger", same: "borderStrong" } as const;
+const BEHIND = { add: ink.addedLine, drop: ink.removedLine, same: "surfaceLow" } as const;
+const NUMBER = { add: ink.addedNumber, edit: ink.editedNumber, drop: ink.removedNumber, same: ink.sameNumber } as const;
 const SIGN = { add: "+", edit: "~", drop: "−", same: "" } as const;
 /** In the gutter: where numbers end, the bar of a line that isn't the same, and the middle of its sign. */
 const [NUMBERS, BAR, SIGNS] = [38, 46, 58];
@@ -51,7 +48,7 @@ interface RowOf {
 
 export const editId = ({ path }: FilePatch, line: number | string) => `edit:${path}:${line}`;
 export const widthOfText = (characters: number) => GUTTER + Math.ceil(characters * CHARACTER) + 16;
-const colorOf = (line: Line | undefined, { target, style }: Props): CanvasColor => (!line ? NONE : target > 0 && line.now === target ? AIMED : style === "regular" ? BEHIND[line.kind] : BEHIND.same);
+const colorOf = (line: Line | undefined, { target, style }: Props): CanvasColor => (!line ? ink.noLine : target > 0 && line.now === target ? ink.aimedLine : style === "regular" ? BEHIND[line.kind] : BEHIND.same);
 /** Whether this line shows what it was edited from. */
 const editOf = (line: Line | undefined, { file, style }: Props): Edit | undefined => (line && style === "blended" && line.kind === "add" ? blended(file).edits.get(line) : undefined);
 const kindOf = (line: Line, props: Props) => (editOf(line, props) ? "edit" : line.kind);
@@ -101,7 +98,7 @@ function codeShapes(rows: readonly RowOf[], props: Props): Drawing[] {
       if (names && isName(text) && definitionOf(files, text, file.path)) under += " ".repeat(at - under.length) + "_".repeat(text.length);
     }
     for (const [color, text] of layers) shapes.push({ x: 0, y: y + 4, text, size: "xs", mono: true, color });
-    if (under) shapes.push({ x: 0, y: y + 6, text: under, size: "xs", mono: true, color: "text", alpha: 0.4 });
+    if (under) shapes.push({ x: 0, y: y + 6, text: under, size: "xs", mono: true, color: ink.codeText, alpha: 0.4 });
   });
   return shapes;
 }
@@ -156,14 +153,14 @@ function Side({ rows, side, props }: { key?: string; rows: readonly RowOf[]; sid
     at = end;
   }
   /** Pieces far away are only as tall as they would be. */
-  const each = (draw: (piece: RowOf[], at: number) => unknown) => pieces.map(({ rows: some, at, shows }) => (shows ? draw(some, at) : <Room key={`far${at}`} height={some.length * ROW} />)) as any;
+  const each = (draw: (piece: RowOf[], at: number) => unknown) => pieces.map(({ rows: some, at, shows }) => (shows ? draw(some, at) : <Stack key={`far${at}`} minHeight={some.length * ROW} />)) as any;
   const press = (some: RowOf[], act: (row: RowOf | undefined, x: number) => void) => (event: { dx: number; dy: number; ratioX: number; ratioY: number; width: number; height: number; cancelled: boolean }) => {
     if (event.cancelled || Math.hypot(event.dx, event.dy) > 4) return;
     act(some[Math.floor((event.ratioY * event.height) / ROW)], event.ratioX * event.width);
   };
   return (
     <Stack direction="row" gap="none" width="fill">
-      <Surface palette="lines" color="surfaceLow" border="none" radius="none" padding="none">
+      <Surface color="surfaceLow" border="none" radius="none" padding="none">
         <Stack gap="none" label={`${props.file.path} line numbers`}>
           {each((some, at) => (
             <Stack key={`numbers${at}`} gap="none" cursor="pointer" dragSlop={0} onDragEnd={press(some, (row, x) => {
@@ -176,7 +173,7 @@ function Side({ rows, side, props }: { key?: string; rows: readonly RowOf[]; sid
           ))}
         </Stack>
       </Surface>
-      <Surface palette="code" color="surfaceLow" border="none" radius="none" padding="none" width="fill">
+      <Surface color="surfaceLow" border="none" radius="none" padding="none" width="fill">
         <Scroll label={`${props.file.path} code`} width="fill" gap="none">
           <Stack gap="none">
             {each((some, at) => (

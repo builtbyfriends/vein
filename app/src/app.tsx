@@ -8,8 +8,8 @@ import { Code } from "./code";
 import { Diff } from "./diff";
 import { Guide } from "./guide";
 import { Inbox } from "./inbox";
-import { Menus } from "./menus";
 import { Overview } from "./overview";
+import { Panels } from "./panels";
 import { Review } from "./review";
 import { Router } from "./router";
 import { Shell } from "./shell";
@@ -20,11 +20,11 @@ import { Tasks } from "./tasks";
 export default app({
   title: "Vein",
   sync,
-  features: [Router, Clock, Shell, Inbox, Tasks, Task, Review, Changes, Change, Overview, Guide, Diff, Talk, Menus, Code, Agents],
+  features: [Router, Clock, Shell, Inbox, Tasks, Task, Review, Changes, Change, Overview, Guide, Diff, Talk, Panels, Code, Agents],
   view: () => (
     <Stack height="fill" gap="none">
       <Shell />
-      <Menus />
+      <Panels />
     </Stack>
   ),
 });

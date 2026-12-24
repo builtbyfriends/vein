@@ -54,10 +54,8 @@ export const Review = feature("review", {
     back: text(),
     backLine: number(0),
     focus: text(),
-    menu: text(),
-    /** The menu that a press outside just closed. That press can be on its own button, which must not open it again. */
-    shut: text(),
-    shutAt: number(0),
+    /** What is open over the page: `settings`, `commits`, or the id of an edited line. */
+    panel: text(),
     oldest: flag(false),
     stars: list(text()),
     error: text(),
@@ -109,7 +107,7 @@ export const Review = feature("review", {
         s.backLine = fromLine;
         s.commented = false;
         s.commits = [];
-        s.menu = "";
+        s.panel = "";
         s.open[cardId(path)] = true;
         if (line) s.open[`source:${path}`] = true;
         s.focus = line ? lineId(path) : cardId(path);
@@ -124,18 +122,11 @@ export const Review = feature("review", {
         s.focus = cardId(path);
       },
     },
-    menu: {
-      input: { id: text() },
-      run: (s, { id }, { now }) => {
-        s.menu = s.menu === id || (s.shut === id && now - s.shutAt < 500) ? "" : id;
-        s.shut = "";
-      },
-    },
-    shut: {
-      run: (s, _, { now }) => {
-        s.shut = s.menu;
-        s.shutAt = now;
-        s.menu = "";
+    /** The panel that is open already closes. */
+    show: {
+      input: { panel: text() },
+      run: (s, { panel }) => {
+        s.panel = s.panel === panel ? "" : panel;
       },
     },
     /** Marks everything in the guide as read, or as not read. */
@@ -148,7 +139,6 @@ export const Review = feature("review", {
             delete s.open[cardId(what)];
           }
         }
-        s.menu = "";
       },
     },
     pickCommit: {
@@ -161,21 +151,18 @@ export const Review = feature("review", {
       input: { repo: text() },
       run: (s, { repo }) => {
         s.repo = repo;
-        s.menu = "";
       },
     },
     star: {
       input: { id: text() },
       run: (s, { id }) => {
         s.stars = s.stars.includes(id) ? s.stars.filter((one) => one !== id) : [...s.stars, id];
-        s.menu = "";
       },
     },
     copy: {
       input: { text: text() },
       run: (s, { text }, { ui }) => {
         ui.copy(text);
-        s.menu = "";
       },
     },
     setRead: {
@@ -202,21 +189,18 @@ export const Review = feature("review", {
         const id = uid();
         mutate.createTask({ id, repo: change.repo, title: change.title, body: "" });
         mutate.linkTask({ changeId, taskId: id });
-        s.menu = "";
       },
     },
     linkTask: {
       input: { changeId: text(), taskId: text() },
       run: (s, { changeId, taskId }, { mutate }) => {
         mutate.linkTask({ changeId, taskId });
-        s.menu = "";
       },
     },
     answer: {
       input: { decisionId: text(), choice: number(0) },
       run: (s, { decisionId, choice }, { mutate }) => {
         s.error = "";
-        s.menu = "";
         mutate.answer({ decisionId, choice, note: "" });
       },
     },
@@ -224,7 +208,6 @@ export const Review = feature("review", {
       input: { id: text(), drop: flag() },
       run: (s, { id, drop }, { mutate }) => {
         s.error = "";
-        s.menu = "";
         mutate.unpark({ changeId: id, drop });
       },
     },

@@ -1,12 +1,13 @@
 // The frame of a change: where it is, its three pages, and what someone can do with it.
-import { Banner, Icon, Press, Stack, Text, feature } from "doomed";
+import { Banner, Icon, Menu, Press, Stack, Text, feature } from "doomed";
 import { Talk } from "./agent";
-import { ChangeIcon, Count, Pill, Rest, Room, Tool } from "./components/bits";
+import { ChangeIcon, Count, MenuTool, Pill, Rest, Room, Tool } from "./components/bits";
 import { Column, Nothing, Page } from "./components/frame";
 import { changeLook } from "./components/words";
 import { Diff } from "./diff";
 import { factsOf } from "./facts";
 import { Guide } from "./guide";
+import { changeItems, copyItems, taskItems } from "./menus";
 import { Overview } from "./overview";
 import { openChange, pathOf, Review, TABS } from "./review";
 import { Router } from "./router";
@@ -27,33 +28,36 @@ export const Change = feature("change", {
     const task = db.tasks.get(change.taskId);
     const starred = s.stars.includes(id);
     return (
-      <Stack gap="none" height="fill" width="fill" label={change.title}>
-        <Stack direction="row" gap="none" align="center">
-          <Room width={8} height={43} />
-          <Stack>
-            <Press label={task ? `Task: ${task.title}` : "No task"} variant="ghost" compact onPress={task ? go(`/tasks/${task.id}`) : () => a.menu({ id: "more" })}>
-              <Stack maxWidth={180}><Text size="sm" color="muted" truncate>{task?.title ?? "No task"}</Text></Stack>
-            </Press>
+      <Stack gap="sm" height="fill" width="fill" label={change.title}>
+        <Stack direction="row" gap="none" align="center" minHeight={43} padding={{ x: "sm", y: "none" }}>
+          {task ? (
+            <Stack>
+              <Press label={`Task: ${task.title}`} variant="ghost" compact onPress={go(`/tasks/${task.id}`)}>
+                <Stack maxWidth={180}><Text size="sm" color="muted" truncate>{task.title}</Text></Stack>
+              </Press>
+            </Stack>
+          ) : (
+            <Menu id="menu-task" label="Tasks for this change" triggerLabel="No task" items={taskItems(change, db, Review)} trigger={<Text size="sm" color="muted" truncate>No task</Text>} />
+          )}
+          <Stack direction="row" gap="sm" align="center">
+            <Icon name="chevronRight" size={12} color="muted" />
+            <ChangeIcon />
+            <Text size="sm" truncate>{change.title}</Text>
+            <Count added={change.added} removed={change.removed} />
           </Stack>
-          <Icon name="chevronRight" size={12} color="muted" />
-          <Room width={8} />
-          <ChangeIcon />
-          <Room width={8} />
-          <Text size="sm" truncate>{change.title}</Text>
-          <Room width={8} />
-          <Count added={change.added} removed={change.removed} />
           <Tool label={starred ? "Remove from favorites" : "Favorite"} icon="star" color={starred ? "warning" : "muted"} onPress={() => a.star({ id })} />
-          <Tool id="menu-more" label="More" icon="more" on={s.menu === "more"} onPress={() => a.menu({ id: "more" })} />
+          <MenuTool id="menu-more" label="Change actions" triggerLabel="More" icon="more" items={changeItems(change, db, Review, Router)} />
           <Rest />
-          <Stack>
-            <Press id="menu-link" label={`Copy from ${change.repo}`} variant="ghost" compact onPress={() => a.menu({ id: "link" })}>
-              <Stack direction="row" gap="sm" align="center"><Icon name="change" color="muted" /><Text size="xs" mono color="muted" truncate>{`${change.repo}#${change.commitSha.slice(0, 7)}`}</Text></Stack>
-            </Press>
-          </Stack>
+          <Menu
+            id="menu-link"
+            label="Copy"
+            triggerLabel={`Copy from ${change.repo}`}
+            placement="bottom-end"
+            items={copyItems(change, db, Review)}
+            trigger={<Stack direction="row" gap="sm" align="center"><Icon name="change" color="muted" /><Text size="xs" mono color="muted" truncate>{`${change.repo}#${change.commitSha.slice(0, 7)}`}</Text></Stack>}
+          />
           <Tool label={s.side ? "Full width" : "Show the list"} icon="expand" onPress={() => a.flip({ what: "side" })} />
-          <Room width={8} />
         </Stack>
-        <Room height={8} />
         <Stack direction="row" gap="none" align="center">
           <Room width={13} />
           <Stack direction="row" gap="sm" label="Pages of this change" width="fill">
@@ -70,11 +74,11 @@ export const Change = feature("change", {
           </Stack>
           <Room width={8} />
         </Stack>
-        <Room height={8} />
         {s.error && <Banner title="That didn't go through" message={s.error} color="danger" />}
         <Stack direction="row" gap="none" height="fill">
           {tab === "Overview" ? <Overview /> : tab === "Guide" ? <Guide /> : <Diff />}
           {s.agent && <Talk />}
+          {(s.agent || tab !== "Overview") && <Room width={8} />}
         </Stack>
       </Stack>
     );

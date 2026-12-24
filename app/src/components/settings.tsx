@@ -1,41 +1,6 @@
-// The rows of the menus on the review page.
-import { Canvas, Divider, Icon, Press, Stack, Text } from "doomed";
+// The rows of the settings and of the commits.
+import { Canvas, Press, Stack, Text } from "doomed";
 import { Check, Pill, Room } from "./bits";
-
-export interface Entry {
-  icon: string;
-  label: string;
-  detail?: string;
-  color?: "danger";
-  onPress: () => void;
-}
-
-/** Groups with a line between them. */
-export function Entries({ groups }: { groups: readonly (readonly (Entry | false | undefined)[])[] }) {
-  const shown = groups.map((group) => group.filter((one) => !!one)).filter((group) => group.length > 0);
-  return (
-    <Stack gap="xs">
-      {shown.map((group, index) => (
-        <Stack key={index} gap="xs">
-          {index > 0 && <Divider />}
-          <Stack gap="none">
-            {group.map(({ icon, label, detail, color, onPress }) => (
-              <Press key={label} label={label} variant="ghost" compact width="fill" onPress={onPress}>
-                <Stack direction="row" gap="none" align="center" end={detail ? <Text size="xs" color="muted" truncate>{detail}</Text> : undefined}>
-                  <Room height={22} />
-                  <Icon name={icon} color={color ?? "muted"} />
-                  <Room width={10} />
-                  <Text size="sm" color={color} truncate>{label}</Text>
-                  <Room width={20} />
-                </Stack>
-              </Press>
-            ))}
-          </Stack>
-        </Stack>
-      ))}
-    </Stack>
-  );
-}
 
 export function Setting({ label, on, onFlip }: { key?: string; label: string; on: boolean; onFlip: () => void }) {
   return (
@@ -51,8 +16,8 @@ export function Setting({ label, on, onFlip }: { key?: string; label: string; on
 /** Two choices, for what a switch wouldn't explain. The second one is the one that is `on`. */
 export function Either({ label, choices, on, onFlip }: { label: string; choices: readonly [string, string]; on: boolean; onFlip: () => void }) {
   return (
-    <Stack direction="row" gap="none" align="center" label={label}>
-      <Room width={9} height={32} />
+    <Stack direction="row" gap="none" align="center" label={label} minHeight={32}>
+      <Room width={9} />
       <Stack width="fill"><Text size="sm" color="muted" truncate>{label}</Text></Stack>
       {choices.map((choice, index) => {
         const isOn = (index === 1) === on;
@@ -66,13 +31,10 @@ export function CommitRow({ title, detail, on, onPress }: { key?: string; title:
   return (
     <Stack direction="row" gap="none">
       <Check label="" name={title} on={on} onPress={onPress} />
-      <Stack gap="none" width="fill">
-        <Room height={5} />
+      <Stack gap="none" width="fill" padding={{ x: "none", y: "xs" }}>
         <Text size="sm" truncate>{title}</Text>
         <Text size="xs" mono color="muted" truncate>{detail}</Text>
-        <Room height={6} />
       </Stack>
-      <Room width={6} />
     </Stack>
   );
 }

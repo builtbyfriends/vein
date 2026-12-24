@@ -1,7 +1,7 @@
 // One changed file: its name, its code, and what people and agents said between the lines.
-import { Divider, Icon, Input, Press, Stack, Surface, Text, type Drawing } from "doomed";
+import { Divider, Icon, Input, Press, Stack, Surface, Text, type Drawing, type MenuItem } from "doomed";
 import { CUT, heightOf, TOP, type Band, type Thread } from "./bands";
-import { Check, Count, Face, FileName, Priority, Rest, Room, Tool } from "./bits";
+import { Check, Count, Face, FileName, MenuTool, Priority, Rest, Room } from "./bits";
 import { Code, type Style } from "./code";
 import { removedLabel } from "./edits";
 import type { FilePatch, Line, Place } from "./patch";
@@ -17,7 +17,8 @@ export interface Hands {
   closeDraft: (id: string) => void;
   /** Sends the draft with this id. */
   send: (draft: string, path: string, line: number, findingId: string) => void;
-  menu: (id: string) => void;
+  /** Shows what an edited line was, or hides it. */
+  edit: (id: string) => void;
 }
 export interface Look {
   now: number;
@@ -25,8 +26,8 @@ export interface Look {
   wrap: boolean;
   names: boolean;
   counts: boolean;
-  /** The menu that is open. */
-  menu: string;
+  /** The edited line that shows what it was. */
+  edit: string;
 }
 export interface CardProps {
   key?: string;
@@ -39,6 +40,8 @@ export interface CardProps {
   tests?: readonly { name: string; line: number; isGroup: boolean }[];
   folded: boolean;
   isRead: boolean;
+  /** What its menu has. */
+  actions: readonly MenuItem[];
   target: number;
   back?: Place;
   look: Look;
@@ -67,8 +70,7 @@ export function FileCard(props: CardProps) {
   return (
     <Surface label={file.path} color="surfaceLow" padding="none" radius="md">
       <Stack gap="none">
-        <Stack direction="row" gap="none" align="center" backdrop={header(folded)}>
-          <Room width={8} height={TOP - 1} />
+        <Stack direction="row" gap="sm" align="center" minHeight={TOP - 1} padding={{ x: "sm", y: "none" }} backdrop={header(folded)}>
           <Stack width="fill">
             <Stack>
               <Press id={id} label={`${folded ? "Open" : "Fold"} ${file.path}`} variant="ghost" compact a11y={{ role: "button", expanded: !folded }} onPress={() => hands.toggle(id, folded)}>
@@ -77,23 +79,22 @@ export function FileCard(props: CardProps) {
             </Stack>
           </Stack>
           {folded && file.isGone && <Text size="sm" color="muted" truncate>Show deleted file</Text>}
-          {folded && file.isGone && <Room width={12} />}
           {look.counts && <Count added={file.added} removed={file.removed} />}
-          <Room width={8} />
-          <Check label="Reviewed" name={`Reviewed ${file.path}`} on={isRead} onPress={() => hands.read(file.path, !isRead)} />
-          <Tool id={`more:${file.path}`} label={`Actions for ${file.path}`} icon="more" onPress={() => hands.menu(`file:${file.path}`)} />
-          <Room width={6} />
+          <Stack direction="row" gap="none" align="center">
+            <Check label="Reviewed" name={`Reviewed ${file.path}`} on={isRead} onPress={() => hands.read(file.path, !isRead)} />
+            <MenuTool id={`more:${file.path}`} label={`Actions for ${file.path}`} icon="more" items={props.actions} />
+          </Stack>
         </Stack>
         {!folded && <Divider />}
         {!folded && (tests ? <Tests {...props} tests={tests} /> : <Bands {...props} />)}
-        {!folded && <Room height={6} />}
+        {!folded && <Stack minHeight={6} />}
       </Stack>
     </Surface>
   );
 }
 
 /** The code of a file, without its name. */
-export function Bands(props: Omit<CardProps, "folded" | "isRead" | "id">) {
+export function Bands(props: Omit<CardProps, "folded" | "isRead" | "id" | "actions">) {
   const { file, files, bands, look, isOpen, hands, target, back, near } = props;
   let y = props.top + TOP;
   return (
@@ -108,14 +109,14 @@ export function Bands(props: Omit<CardProps, "folded" | "isRead" | "id">) {
               files={files}
               lines={lines}
               style={style}
-              open={look.menu}
+              open={look.edit}
               wrap={look.wrap}
               names={look.names}
               target={target}
               near={(from, to) => near(top + from, top + to)}
               onName={(place, from) => hands.goTo(place, { path: file.path, line: from })}
               onLine={(line) => hands.draft(`${file.path}:${line}`, "")}
-              onEdit={hands.menu}
+              onEdit={hands.edit}
             />
         );
         if (band.kind === "code") return code(band.lines, look.split ? "split" : "blended", top);
@@ -125,12 +126,9 @@ export function Bands(props: Omit<CardProps, "folded" | "isRead" | "id">) {
           return (
             <Stack key={band.id} gap="none">
               <Press label={`${open ? "Hide" : "Show"}: ${says}`} variant="ghost" flush width="fill" a11y={{ role: "button", expanded: open }} onPress={() => hands.toggle(band.id, !open)}>
-                <Stack direction="row" gap="none" align="center" backdrop={hairline}>
-                  <Room width={1} height={CUT} />
+                <Stack direction="row" gap="none" align="center" minHeight={CUT} backdrop={hairline}>
                   <Rest />
-                  <Surface color="surfaceLow" border="none" radius="none" padding="none">
-                    <Stack direction="row" gap="none"><Room width={10} /><Text size="xs" color="danger" truncate>{says}</Text><Room width={10} /></Stack>
-                  </Surface>
+                  <Surface color="surfaceLow" border="none" radius="none" padding={{ x: 10, y: 0 }}><Text size="xs" color="danger" truncate>{says}</Text></Surface>
                   <Room width={12} />
                 </Stack>
               </Press>
@@ -156,8 +154,8 @@ export function Bands(props: Omit<CardProps, "folded" | "isRead" | "id">) {
         return (
           <Stack key={band.id || `gap${index}`} gap="none" backdrop={hidden}>
             <Press label={says} variant="ghost" compact width="fill" disabled={!band.id} onPress={() => hands.toggle(band.id, true)}>
-              <Stack direction="row" gap="none" align="center">
-                <Room width={12} height={18} />
+              <Stack direction="row" gap="none" align="center" minHeight={18}>
+                <Room width={12} />
                 {band.id && <Icon name={index === 0 ? "up" : "down"} size={12} color="muted" />}
                 <Room width={36} />
                 <Text size="sm" color="muted" truncate>{says}</Text>
@@ -170,7 +168,7 @@ export function Bands(props: Omit<CardProps, "folded" | "isRead" | "id">) {
   );
 }
 
-function ThreadCard({ thread, props }: { key?: string; thread: Thread; props: Omit<CardProps, "folded" | "isRead" | "id"> }) {
+function ThreadCard({ thread, props }: { key?: string; thread: Thread; props: Omit<CardProps, "folded" | "isRead" | "id" | "actions"> }) {
   const { finding, said } = thread;
   const { file, isOpen, hands, drafts, look } = props;
   const open = isOpen(thread.id);
@@ -182,8 +180,7 @@ function ThreadCard({ thread, props }: { key?: string; thread: Thread; props: Om
       <Surface label={name} color="surfaceHigh" border="strong" radius="sm" padding="none">
         <Stack gap="none">
           <Press id={`thread-${thread.id}`} label={open ? `Collapse ${name}` : name} variant="ghost" compact width="fill" onPress={() => (isNew ? hands.closeDraft(thread.id) : hands.toggle(thread.id, !open))}>
-            <Stack direction="row" gap="sm" align="center" end={finding?.resolved ? <Stack direction="row" gap="xs" align="center"><Icon name="statusDone" color="muted" /><Text size="sm" color="muted" truncate>Resolved</Text></Stack> : <Icon name={open ? "chevronDown" : "chevronRight"} color="muted" />}>
-              <Room height={26} />
+            <Stack direction="row" gap="sm" align="center" minHeight={26} end={finding?.resolved ? <Stack direction="row" gap="xs" align="center"><Icon name="statusDone" color="muted" /><Text size="sm" color="muted" truncate>Resolved</Text></Stack> : <Icon name={open ? "chevronDown" : "chevronRight"} color="muted" />}>
               <Text size="sm" color="muted" truncate>{isNew ? "Cancel" : open ? "Collapse" : name}</Text>
             </Stack>
           </Press>
@@ -226,7 +223,7 @@ const Byline = ({ name, person, says }: { name: string; person: boolean; says: s
 export function Reply({ label, placeholder, value, onChange, onSend }: { label: string; placeholder: string; value: string; onChange: (text: string) => void; onSend: () => void }) {
   return (
     <Stack direction="row" gap="sm" align="center">
-      <Input label={label} placeholder={placeholder} variant="plain" width="fill" value={value} onChange={onChange} onSubmit={onSend} />
+      <Input label={label} placeholder={placeholder} variant="plain" width="fill" value={value} onChange={onChange} onSubmit={value.trim() ? onSend : undefined} />
       <Stack><Press label="Send" color="accent" compact radius="full" disabled={!value.trim()} onPress={onSend}><Icon name="up" /></Press></Stack>
     </Stack>
   );

@@ -34,7 +34,7 @@ export function Files(props: Props) {
         const id = `group:${name}`;
         return (
           some.length > 0 && (
-            <Stack key={name} gap="none">
+            <Stack key={name} gap="xs">
               <Surface color="surfaceLow" border="none" radius="sm" padding="none">
                 <Press label={name} variant="ghost" compact width="fill" a11y={{ role: "button", expanded: isOpen(id) }} onPress={() => onToggle(id, !isOpen(id))}>
                   <Stack direction="row" gap="sm" align="center" end={<Count {...sumOf(some)} />}>
@@ -44,8 +44,7 @@ export function Files(props: Props) {
                   </Stack>
                 </Press>
               </Surface>
-              <Room height={4} />
-              {isOpen(id) && (props.flat ? some.map((file) => <Row key={file.path} file={file} props={props} folder />) : <Tree files={some} props={props} />)}
+              {isOpen(id) && (props.flat ? <Stack gap="none">{some.map((file) => <Row key={file.path} file={file} props={props} folder />)}</Stack> : <Tree files={some} props={props} />)}
             </Stack>
           )
         );
@@ -70,11 +69,11 @@ function Tree({ files, props }: { files: readonly FilePatch[]; props: Props }) {
           <Press key={path} label={path} variant="ghost" compact width="fill" a11y={{ role: "button", expanded: isExpanded }} onPress={() => props.onToggle(`folder:${path}`, !isExpanded)}>
             <Stack direction="row" gap="none" align="center">
               {depth > 0 && <Room width={depth * 18} />}
-              <Icon name={isExpanded ? "folderOpen" : "folder"} color="muted" />
-              <Room width={8} />
-              <Text size="sm" color="muted" truncate>{flattenedSegments?.map((segment) => segment.name).join("/") ?? name}</Text>
-              <Room width={8} />
-              <Caret open={isExpanded} />
+              <Stack direction="row" gap="sm" align="center">
+                <Icon name={isExpanded ? "folderOpen" : "folder"} color="muted" />
+                <Text size="sm" color="muted" truncate>{flattenedSegments?.map((segment) => segment.name).join("/") ?? name}</Text>
+                <Caret open={isExpanded} />
+              </Stack>
             </Stack>
           </Press>
         );

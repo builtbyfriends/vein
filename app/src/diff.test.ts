@@ -215,7 +215,7 @@ test("removed lines hide between the others until someone opens them", (t) => {
 
 test("an edited line shows once, and what it was over it", (t) => {
   openChange(t, "Delete old orders", "Diff");
-  t.do("review.menu", { id: "edit:api/total.ts:26" });
+  t.do("review.show", { panel: "edit:api/total.ts:26" });
   t.sees("Rounds down", "What changed in this line");
   t.sees("Rounds up", "What changed in this line");
   t.key("Escape");

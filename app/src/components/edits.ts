@@ -111,7 +111,7 @@ function editOf(old: Line, now: Line, parts: readonly ChangeObject<string>[]): E
 const DEFINES = /^(\s*)(?:[a-z]+\s+){0,3}(function|class|interface|type|enum|const|let|def|fn|struct)\s+([A-Za-z_$][\w$]*)/;
 const count = (many: number, what: string) => `${many} ${what}${many === 1 ? "" : "s"}`;
 
-const clipped = (text: string) => (text.length > 48 ? `${text.slice(0, 47).trimEnd()}…` : text);
+export const clipped = (text: string, most = 48) => (text.length > most ? `${text.slice(0, most - 1).trimEnd()}…` : text);
 
 /** Says what lines were, from their text alone: "Removed 2 imports (3 lines)". */
 export function removedLabel(lines: readonly Line[]): string {
