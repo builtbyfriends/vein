@@ -1,6 +1,6 @@
 // What Vein shows inside of a coding tool. It only knows what the tool gives it, and `bridge.ts` does the talking.
 import { Icon, Stack, Surface, Text, type Node, choice, feature, list, map, number, record, text } from "doomed";
-import { Room, Tool } from "../../src/components/bits";
+import { Tool } from "../../src/components/bits";
 import { Mark } from "../../src/components/marks";
 import { line } from "../../src/components/words";
 import type { Card as Shown } from "./blocks";
@@ -9,6 +9,9 @@ import { BlockView } from "./views";
 /** For a file of a change. */
 export const keyOf = (change: string, path: string) => `${change}:${path}`;
 const filesIn = (json: string) => (json ? JSON.stringify((JSON.parse(json) as Shown).blocks.filter(({ kind }) => kind === "files")) : "");
+
+/** As high as the button at the end of the title. */
+const TITLE = 28;
 
 const Sheet = ({ label, children }: { label: string; children?: Node }) => (
   <Surface label={label} color="surfaceLow" border="none" radius="none" padding="md"><Stack gap="md">{children}</Stack></Surface>
@@ -88,15 +91,14 @@ export const Card = feature("card", {
     const { title, detail, look, link, blocks } = JSON.parse(s.json) as Shown;
     return (
       <Sheet label={title}>
-        <Stack gap="none">
+        <Stack direction="row" gap="sm">
           {/* The icons are level with the title, and not with both lines. */}
-          <Stack direction="row" gap="sm" align="center" end={<Tool label="Open in Vein" icon="link" onPress={() => a.visit({ url: link })} />}>
-            {look && <Mark look={look} />}
-            <Stack width="fill"><Text role="heading" weight="medium" truncate>{title}</Text></Stack>
-          </Stack>
-          <Stack direction="row" gap="sm">
-            {look && <Room width={18} />}
-            <Stack width="fill"><Text size="sm" color="muted" truncate>{line(look?.label, detail)}</Text></Stack>
+          {look && <Stack direction="row" align="center" minHeight={TITLE}><Mark look={look} /></Stack>}
+          <Stack gap="none" width="fill">
+            <Stack direction="row" gap="sm" align="center" minHeight={TITLE} end={<Tool label="Open in Vein" icon="link" onPress={() => a.visit({ url: link })} />}>
+              <Stack width="fill"><Text role="heading" weight="medium" truncate>{title}</Text></Stack>
+            </Stack>
+            <Text size="sm" color="muted" truncate>{line(look?.label, detail)}</Text>
           </Stack>
         </Stack>
         {s.problem && (

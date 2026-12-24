@@ -1,7 +1,5 @@
-// The colors of code. Shiki reads the code, as it does for Pierre's diffs, and the colors are Linear's.
-import { getFiletypeFromFileName } from "@pierre/diffs";
-import { createHighlighterCoreSync, type HighlighterCore } from "@shikijs/core";
-import { createJavaScriptRawEngine } from "@shikijs/engine-javascript/raw";
+// The colors of code. Doomed's code package reads it, and the colors are Linear's.
+import { highlighter } from "@doomed/code";
 import css from "@shikijs/langs-precompiled/css";
 import go from "@shikijs/langs-precompiled/go";
 import html from "@shikijs/langs-precompiled/html";
@@ -18,9 +16,8 @@ import yaml from "@shikijs/langs-precompiled/yaml";
 import { ink } from "../tokens";
 import type { FilePatch, Line } from "./patch";
 
-const LANGUAGES = [css, go, html, jsonc, markdown, python, rust, shell, sql, toml, tsx, typescript, yaml];
-/** Files that are read as another language. */
-const READ_AS: Record<string, string> = { javascript: "tsx", jsx: "tsx", json: "jsonc", mdx: "markdown", lock: "jsonc", gitignore: "toml" };
+/** Files that are read as another language, by how their names end. */
+const READ_AS: Record<string, string> = { js: "tsx", mjs: "tsx", cjs: "tsx", jsx: "tsx", json: "jsonc", mdx: "md", lock: "jsonc", gitignore: "toml" };
 
 const INK = {
   text: ink.codeText, comment: ink.codeComment, string: ink.codeString, keyword: ink.codeKeyword, module: ink.codeModule,
@@ -33,8 +30,7 @@ const PROSE = new Set<Token[2]>([INK.comment, INK.string, INK.regex]);
 export type Token = readonly [at: number, text: string, color: (typeof INK)[Ink]];
 
 /** What the languages call the parts of code. The longest name that fits a part decides. */
-const SCOPES: Record<Ink, string[]> = {
-  text: ["source", "keyword.operator", "storage.type.function.arrow", "punctuation", "meta.template.expression"],
+const SCOPES: Record<Exclude<Ink, "text">, string[]> = {
   comment: ["comment", "punctuation.definition.comment"],
   string: ["string", "constant.numeric", "constant.character", "punctuation.definition.string", "markup.inline.raw", "markup.fenced_code"],
   keyword: ["keyword", "storage", "keyword.operator.new", "keyword.operator.expression", "punctuation.definition.template-expression", "entity.name.tag", "markup.bold"],
@@ -45,29 +41,10 @@ const SCOPES: Record<Ink, string[]> = {
   call: ["entity.name.function", "support.function"],
   regex: ["string.regexp"],
 };
-/** Shiki only gives back colors, so each of these stands for a name in `INK`. */
-const INKS = Object.keys(SCOPES) as Ink[];
-const markerOf = (ink: Ink) => `#0000${String(INKS.indexOf(ink) + 10)}`;
-const inkOf = new Map(INKS.map((ink) => [markerOf(ink), INK[ink]]));
-const THEME = {
-  name: "vein",
-  type: "dark" as const,
-  fg: markerOf("text"),
-  bg: "#000000",
-  settings: [{ settings: { foreground: markerOf("text") } }, ...INKS.map((ink) => ({ scope: SCOPES[ink], settings: { foreground: markerOf(ink) } }))],
-};
-/** Finding the colors of longer lines stops the app for too long. */
-const LONGEST = 1000;
-
-let shiki: HighlighterCore | undefined;
-/** Not made before some code shows, because that takes a while. */
-const reader = () => (shiki ??= createHighlighterCoreSync({ themes: [THEME], langs: LANGUAGES, engine: createJavaScriptRawEngine() }));
-
-function languageOf(path: string): string | undefined {
-  const extension = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
-  const names = [getFiletypeFromFileName(path), extension].map((name) => READ_AS[name] ?? name);
-  return names.find((name) => reader().getLoadedLanguages().includes(name));
-}
+const code = highlighter([css, go, html, jsonc, markdown, python, rust, shell, sql, toml, tsx, typescript, yaml], {
+  scopes: SCOPES,
+  plain: ["source", "keyword.operator", "storage.type.function.arrow", "punctuation", "meta.template.expression"],
+});
 
 const known = new WeakMap<FilePatch, Map<Line, Token[]>>();
 
@@ -76,15 +53,14 @@ export function colorsOf(file: FilePatch): Map<Line, Token[]> {
   const before = known.get(file);
   if (before) return before;
   const colors = new Map<Line, Token[]>();
-  const lang = languageOf(file.path);
+  const as = READ_AS[file.path.slice(file.path.lastIndexOf(".") + 1).toLowerCase()];
   const isScript = /\.[cm]?[jt]sx?$/.test(file.path);
   const read = (lines: readonly Line[]) => {
-    if (!lang) return lines.forEach((line) => colors.set(line, [[0, line.text, INK.text]]));
-    const tokens = reader().codeToTokensBase(lines.map(({ text }) => text).join("\n"), { lang, theme: THEME.name, tokenizeMaxLineLength: LONGEST });
+    const runs = code.lines(as ? `code.${as}` : file.path, lines.map(({ text }) => text).join("\n"));
     lines.forEach((line, index) => {
       let at = 0;
-      colors.set(line, tokens[index]!.flatMap(({ content, color: marker }) => {
-        const color = inkOf.get(marker ?? "") ?? INK.text;
+      colors.set(line, runs[index]!.flatMap(({ text: content, color: name }) => {
+        const color = INK[name ?? "text"];
         // Shiki joins words of one color, but each name has to be on its own to lead to its definition.
         const words = isScript && !PROSE.has(color) ? content.match(/[\w$]+|[^\w$]+/g)! : [content];
         return words.map((text): Token => {

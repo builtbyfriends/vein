@@ -1,7 +1,7 @@
 // What opens over the review pages: the settings, the commits, and what an edited line was.
 import { Divider, Icon, Press, Scroll, Stack, Text, feature, type Node, type Placement } from "doomed";
 import { Clock } from "./clock";
-import { Over, Room, Tool } from "./components/bits";
+import { Over, Tool } from "./components/bits";
 import { EditCard, editAt } from "./components/edit";
 import { CommitRow, Either, Setting } from "./components/settings";
 import { ago, line } from "./components/words";
@@ -21,7 +21,7 @@ export const Panels = feature("panels", {
     const change = db.changes.get(openChange(Router.state.path)?.id ?? "");
     if (!panel || !change) return null;
     const show = (anchor: string, label: string, children: Node, placement: Placement = "bottom-start") => (
-      <Over anchor={anchor} label={label} placement={placement} onDismiss={() => a.show({ panel: "" })}>{children}</Over>
+      <Over anchor={anchor} label={label} placement={placement} maxWidth={320} onDismiss={() => a.show({ panel: "" })}>{children}</Over>
     );
     if (panel === "settings") {
       return show(
@@ -43,7 +43,6 @@ export const Panels = feature("panels", {
             <Either label="Test files" choices={["Source", "Preview"]} on={s.preview} onFlip={() => a.flip({ what: "preview" })} />
             <Setting label="Hide reviewed" on={s.hide} onFlip={() => a.flip({ what: "hide" })} />
           </Stack>
-          <Room width={284} />
         </Stack>,
         "bottom-end",
       );
@@ -62,8 +61,7 @@ export const Panels = feature("panels", {
           </Press>
           <Divider />
           <Stack direction="row" gap="none" align="center">
-            <Room width={9} />
-            <Stack width="fill"><Text size="sm" weight="medium">Specific commits</Text></Stack>
+            <Stack width="fill" padding={{ x: "sm", y: "none" }}><Text size="sm" weight="medium">Specific commits</Text></Stack>
             <Tool label={s.oldest ? "Newest first" : "Oldest first"} icon={s.oldest ? "up" : "down"} onPress={() => a.flip({ what: "oldest" })} />
           </Stack>
           <Scroll label="Commit list" maxHeight={420} gap="none">
@@ -71,7 +69,6 @@ export const Panels = feature("panels", {
               <CommitRow key={commit.id} title={commit.title} detail={line(commit.sha.slice(0, 7), ago(Clock.state.now, commit.at))} on={s.commits.length === 0 || s.commits.includes(commit.id)} onPress={() => a.pickCommit({ id: commit.id })} />
             ))}
           </Scroll>
-          <Room width={300} />
         </Stack>,
       );
     }

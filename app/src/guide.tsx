@@ -1,7 +1,7 @@
 // A change in the order that its agent suggests to read it: what each part is for, beside its files.
 import { Press, Scroll, Stack, Surface, Text, feature } from "doomed";
 import { Clock } from "./clock";
-import { Check, FileRow, MenuTool, Room, Tool } from "./components/bits";
+import { Check, FileRow, MenuTool, Tool } from "./components/bits";
 import { FileCard } from "./components/file";
 import { Title } from "./components/head";
 import { Mark } from "./components/marks";
@@ -54,7 +54,7 @@ export const Guide = feature("guide", {
     const current = currentOf(tops);
     const chip = (label: string, look: Look, onPress?: () => void) => (
       <Stack gap="xs">
-        <Stack direction="row" gap="none"><Room width={6} /><Text size="sm" color="muted" truncate>{label}</Text></Stack>
+        <Stack padding={{ x: "sm", y: "none" }}><Text size="sm" color="muted" truncate>{label}</Text></Stack>
         <Stack>
           <Press label={`${label}: ${look.label}`} variant="outline" radius="full" compact onPress={onPress ?? (() => {})}>
             <Stack direction="row" gap="xs" align="center"><Mark look={look} /><Text size="sm" truncate>{look.label}</Text></Stack>
@@ -79,17 +79,14 @@ export const Guide = feature("guide", {
     return (
       <Stack gap="none" height="fill" width="fill">
         {atStart && (
-          <Stack key="title" gap={18}>
-            <Stack />
-            <Stack direction="row" gap="none">
-              <Room width={30} />
-              <Stack width="fill"><Title title={change.title} agent={change.agent} trunk={db.repos.get(change.repo)?.trunk ?? "main"} from={change.commitSha.slice(0, 7)} /></Stack>
-              <MenuTool id="menu-guide" label="Guide actions" icon="more" items={guideItems(id, Review)} />
-              <Tool id="menu-settings" label="View settings" icon="display" onPress={() => a.show({ panel: "settings" })} />
-            </Stack>
-            <Stack direction="row" gap="none">
-              <Room width={24} />
-              <Stack direction="row" gap="sm" width="fill">
+          <Surface key="title" color="surface" border="none" radius="none" padding={{ x: "md", y: 18 }}>
+            <Stack gap={18}>
+              <Stack direction="row" gap="none">
+                <Stack width="fill" padding={{ x: "sm", y: "none" }}><Title title={change.title} agent={change.agent} trunk={db.repos.get(change.repo)?.trunk ?? "main"} from={change.commitSha.slice(0, 7)} /></Stack>
+                <MenuTool id="menu-guide" label="Guide actions" icon="more" items={guideItems(id, Review)} />
+                <Tool id="menu-settings" label="View settings" icon="display" onPress={() => a.show({ panel: "settings" })} />
+              </Stack>
+              <Stack direction="row" gap="sm">
                 {chip("Status", facts.status)}
                 {chip("Reviewer", facts.person)}
                 {chip("Agents", facts.findings, firstFinding && (() => hands.goTo({ path: firstFinding.path, line: firstFinding.line })))}
@@ -97,8 +94,7 @@ export const Guide = feature("guide", {
                 {chip("Branch", facts.branch)}
               </Stack>
             </Stack>
-            <Stack />
-          </Stack>
+          </Surface>
         )}
         <Stack key="files" direction="row" gap="sm" height="fill">
           <Ticks names={chapters.map(({ title }) => title)} now={now} onPick={(index) => parts[index]?.cards[0] && show(parts[index].cards[0].file.path)} />
@@ -120,8 +116,7 @@ export const Guide = feature("guide", {
             </Scroll>
           </Stack>
           <Scroll label="Guide" height="fill" width="fill" gap="none" onScroll={onScroll(tops)}>
-            <Stack gap="md">{parts.map(({ cards }, index) => <Stack key={index} gap="md">{cards.map(({ file, props }) => <FileCard key={cardId(file.path)} {...props} />)}</Stack>)}</Stack>
-            <Stack minHeight={AFTER} />
+            <Stack gap="md" minHeight={y + AFTER}>{parts.map(({ cards }, index) => <Stack key={index} gap="md">{cards.map(({ file, props }) => <FileCard key={cardId(file.path)} {...props} />)}</Stack>)}</Stack>
           </Scroll>
         </Stack>
       </Stack>

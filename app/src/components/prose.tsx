@@ -105,8 +105,16 @@ export function Words({ children, size = "md", color, bold, onFile }: Look & { k
   );
 }
 
-/** Before a block. Lists stay together, and with the line above them. */
-const roomBefore = (kind: Block["kind"], before?: Block["kind"]) => (!before ? 0 : kind === "title" ? 30 : kind === "item" && before !== "text" && before !== "code" ? 8 : 16);
+/** Puts each block with the ones before it, or starts a new group with it. */
+const grouped = (blocks: Block[], isWith: (block: Block, before: Block) => boolean): Block[][] =>
+  blocks.reduce<Block[][]>((groups, block) => {
+    const group = groups.at(-1);
+    if (group && isWith(block, group.at(-1)!)) group.push(block);
+    else groups.push([block]);
+    return groups;
+  }, []);
+/** Lists stay together, and with the title above them. */
+const isListed = ({ kind }: Block, before: Block) => kind === "item" && before.kind !== "text" && before.kind !== "code";
 
 export function Prose({ children, ...look }: Look & { children: string }) {
   const blocks = blocksOf(children);
@@ -122,11 +130,10 @@ export function Prose({ children, ...look }: Look & { children: string }) {
     );
   };
   return (
-    <Stack gap="none">
-      {blocks.map((block, index) => (
-        <Stack key={index} gap="none">
-          {index > 0 && <Stack minHeight={roomBefore(block.kind, blocks[index - 1]?.kind)} />}
-          {draw(block)}
+    <Stack gap={30}>
+      {grouped(blocks, ({ kind }) => kind !== "title").map((part, index) => (
+        <Stack key={index} gap="md">
+          {grouped(part, isListed).map((some, index) => <Stack key={index} gap="sm">{some.map((block, index) => <Stack key={index}>{draw(block)}</Stack>)}</Stack>)}
         </Stack>
       ))}
     </Stack>
