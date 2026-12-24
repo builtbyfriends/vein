@@ -126,7 +126,8 @@ export const Code = feature("code", {
           </Surface>
           <Column label="File" width={860}>
             {repo.problem && <Banner title="The hub can't read this repository" message={repo.problem} color="danger" />}
-            {!repo.problem && !repo.engineOnline && <Banner title="Nothing can land here now" message="Its vein-server doesn't answer. You can still read and clone the code." color="warning" />}
+            {repo.readOnly && <Text color="muted">{repo.engineOnline ? "You can look at this repository here. Changes land on its own vein-server." : "You can read the code. The hub can't see how its changes are doing, because its vein-server didn't let it in or didn't answer."}</Text>}
+            {!repo.problem && !repo.readOnly && !repo.engineOnline && <Banner title="Nothing can land here now" message="Its vein-server doesn't answer. You can still read and clone the code." color="warning" />}
             {repo.upstream && <Banner title="Not the same as upstream" message={repo.upstream} color="warning" />}
             {!openPath && (
               <Stack gap="xs">

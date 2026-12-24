@@ -35,6 +35,7 @@ export const Change = feature("change", {
 
     const { now } = Clock.state;
     const look = changeLook[change.state];
+    const canAct = !db.repos.get(change.repo)?.readOnly;
     const checks = db.checks.by("byChange", id).toSorted((one, other) => one.order - other.order);
     const failed = checks.findLast(({ exitCode, log }) => exitCode !== 0 && log);
     const task = db.tasks.get(change.taskId);
@@ -49,9 +50,9 @@ export const Change = feature("change", {
         back={back}
         action={
           <Stack direction="row" gap="sm">
-            {change.state === "waiting" && <Press label="Drop it" variant="outline" compact onPress={() => a.unpark({ id, drop: true })} />}
-            {change.state === "waiting" && <Press label="Send back to be fixed" color="accent" compact onPress={() => a.unpark({ id, drop: false })} />}
-            {change.state === "needs_hil" && <Press label="Answer in the inbox" color="accent" compact onPress={go("/")} />}
+            {canAct && change.state === "waiting" && <Press label="Drop it" variant="outline" compact onPress={() => a.unpark({ id, drop: true })} />}
+            {canAct && change.state === "waiting" && <Press label="Send back to be fixed" color="accent" compact onPress={() => a.unpark({ id, drop: false })} />}
+            {canAct && change.state === "needs_hil" && <Press label="Answer in the inbox" color="accent" compact onPress={go("/")} />}
           </Stack>
         }
       >
@@ -65,7 +66,7 @@ export const Change = feature("change", {
                 <Text color="muted">{line(change.repo, ago(now, change.landedAt))}</Text>
               </Stack>
               <Text size="xl" role="heading">{change.title}</Text>
-              <Text color="muted">{look.detail}</Text>
+              <Text color="muted">{canAct || change.state !== "needs_hil" ? look.detail : "Agents couldn't fix it. Settle it on its own vein-server."}</Text>
             </Stack>
             {failed && change.state !== "verified" && (
               <Fact label={`${failed.name} failed`}>

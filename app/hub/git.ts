@@ -78,6 +78,17 @@ export async function transcriptOf(repo: string, bundleId: string): Promise<stri
   return git(repo, ["cat-file", "blob", `refs/context/${bundleId}`]).then((text) => text.slice(0, 40_000), () => "");
 }
 
+/** The bundles that Vein keeps a conversation for. One that came in through GitHub has no trailer, so only this finds it. */
+export async function contextsOf(repo: string): Promise<string[]> {
+  return (await git(repo, ["for-each-ref", "--format=%(refname)", "refs/context"])).split("\n").filter(Boolean).map((ref) => ref.slice("refs/context/".length));
+}
+
+/** When a commit was made. Now, if it isn't here. */
+export async function timeOf(repo: string, sha: string): Promise<number> {
+  if (!/^[0-9a-f]{7,64}$/.test(sha)) return Date.now();
+  return git(repo, ["show", "-s", "--format=%ct", sha]).then((seconds) => Number(seconds) * 1000 || Date.now(), () => Date.now());
+}
+
 export interface Candidate {
   paths: string[];
   /** The same for the same edit, also after a rebase. */

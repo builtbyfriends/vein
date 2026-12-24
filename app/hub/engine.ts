@@ -27,6 +27,8 @@ export interface EngineReceipt {
 
 export interface EngineStatus {
   domains: { domain: string; lkgr_sha: string; pending_count: number; quarantined_count: number; fix_forward_count: number; needs_hil_count: number }[];
+  /** Why it doesn't match GitHub, when it says so. */
+  problem?: string;
 }
 
 export type EngineAction = "ClaimFix" | "FixPassed" | "FixFailed" | "EscalateHil" | "ParkWaiting" | "ResumeFromWait" | "Abandon";
@@ -37,6 +39,8 @@ export const snake = (name: string) => name.replace(/([a-z])([A-Z])/g, "$1_$2").
 export const stateOf = (bundle: EngineBundle) => snake(bundle.state) as ChangeState | "pending_admission";
 
 export class Engine {
+  readonly readOnly: boolean = false;
+
   constructor(readonly url: string) {}
 
   status = () => this.json<EngineStatus>("/train/status");
@@ -56,7 +60,7 @@ export class Engine {
     });
   }
 
-  private async json<T>(path: string, body?: unknown): Promise<T> {
+  protected async json<T>(path: string, body?: unknown): Promise<T> {
     const response = await this.forward(body === undefined ? "GET" : "POST", path, body === undefined ? undefined : JSON.stringify(body));
     const text = await response.text();
     if (!response.ok) throw new Error(`vein-server said ${response.status} to ${path}: ${text.slice(0, 300)}`);

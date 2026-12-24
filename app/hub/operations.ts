@@ -56,13 +56,13 @@ export const operations: Record<string, Operation> = {
   })),
 
   list_repos: operation("The repos here, with how to clone each one and land on it.", {}, (hub) =>
-    hub.rows("repos").map(({ id, description, trunk, cloneUrl, engineOnline }) => ({
+    hub.rows("repos").map(({ id, description, trunk, cloneUrl, engineOnline, readOnly }) => ({
       repo: id,
       description,
       trunk,
       clone: cloneUrl,
       land: `vein land --server ${hub.config.url}/as/$VEIN_KEY/r/${id} --config <train.json> --sign-key <key> --thread-id <task id> --intent "<what and why>" --auto-check --sync`,
-      accepts_landings: engineOnline,
+      accepts_landings: engineOnline && !readOnly,
     })),
   ),
 

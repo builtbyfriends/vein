@@ -27,6 +27,8 @@ export async function throughGate(hub: Hub, caller: Caller, repo: RepoConfig, re
   if (request.method === "GET" && READS.some((read) => read.test(path))) return pass(await engine.forward("GET", path));
   if (request.method !== "POST") return say(404, `Not found: ${request.method} ${path}`);
 
+  if (engine.readOnly) return say(403, "The hub only reads this repo. Use its own vein-server to change it");
+
   const raw = await request.text();
   let body: any = {};
   if (raw) {

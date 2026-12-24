@@ -10,6 +10,8 @@ export interface RepoConfig {
   git: string;
   /** The address of its vein-server. Agents must only be able to reach that through the hub. Without one, the hub runs it. */
   engine: string;
+  /** Its name on `sharedServer`, such as "nvsd/md". The hub only reads a repo like this. */
+  shared?: string;
   /** The same train.json that its vein-server uses. */
   train: string;
   /** Where the repo came from, for Git. New commits there come here too. */
@@ -32,6 +34,14 @@ export interface HubConfig {
   /** How often to read each repo. */
   pollMs: number;
   repos: RepoConfig[];
+  /** A vein-server that has many repos, and that something else runs. */
+  sharedServer?: {
+    url: string;
+    /** The name of the environment variable with its token. The token itself never goes in hub.json. */
+    tokenEnv: string;
+    /** Seconds that an answer counts for. It can check each request with GitHub, which has a limit. */
+    every: number;
+  };
   /** How to run a vein-server for each repo that has no `engine`. */
   veinServer?: {
     /** The program that `blood build vein_server.main` makes. */
@@ -61,11 +71,15 @@ export function loadConfig(file: string): HubConfig {
       throw new Error(`"${repo.name}" can't be a repo's name. Use lowercase letters, numbers, dots, and dashes`);
     }
     for (const key of ["git", "train"] as const) if (!repo[key]) throw new Error(`Set "${key}" for the repo ${repo.name}`);
+    if (!repo.shared) continue;
+    if (!raw.sharedServer?.url) throw new Error(`Set "sharedServer" with a "url", because ${repo.name} is on it`);
+    if (repo.engine || repo.upstream || repo.publish) throw new Error(`${repo.name} is on the shared server, so it can't have "engine", "upstream", or "publish"`);
   }
   const server = raw.veinServer;
-  const alone = repos.find((repo) => !repo.engine);
+  const alone = repos.find((repo) => !repo.engine && !repo.shared);
   if (alone && !server?.command) throw new Error(`Set "veinServer" with a "command", so that the hub can run one for ${alone.name}`);
   if (new Set(repos.map((repo) => repo.name)).size !== repos.length) throw new Error("Two repos have the same name");
+  const shared = raw.sharedServer && { url: raw.sharedServer.url.replace(/\/+$/, ""), tokenEnv: raw.sharedServer.tokenEnv ?? "VEIN_API_TOKEN", every: raw.sharedServer.every ?? 60 };
   const data = from(raw.data ?? ".vein-hub");
   return {
     person: raw.person ?? "Owner",
@@ -74,7 +88,8 @@ export function loadConfig(file: string): HubConfig {
     hostname: raw.hostname ?? "127.0.0.1",
     data,
     pollMs: raw.pollMs ?? 4000,
-    repos: repos.map((repo) => ({ ...repo, git: from(repo.git), train: from(repo.train), engine: (repo.engine ?? "").replace(/\/+$/, "") })),
+    repos: repos.map((repo) => ({ ...repo, git: from(repo.git), train: from(repo.train), engine: repo.shared ? shared!.url : (repo.engine ?? "").replace(/\/+$/, "") })),
+    sharedServer: shared,
     veinServer: server && {
       command: from(server.command),
       allowedSigners: server.allowedSigners ? from(server.allowedSigners) : join(data, "allowed_signers"),

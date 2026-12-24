@@ -29,6 +29,8 @@ const Repo = collection("repos", {
   headSha: text(),
   cloneUrl: text(),
   engineOnline: flag(true),
+  /** Something else runs its vein-server, and the hub only looks. */
+  readOnly: flag(),
   /** What went wrong the last time that the hub read this repo. */
   problem: text(),
   /** What keeps it from being the same as where it came from, such as GitHub. */

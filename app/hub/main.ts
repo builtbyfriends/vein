@@ -25,9 +25,11 @@ try {
     const { url, hub, stop } = await startHub(config);
     console.log(`Vein is at ${url}`);
     console.log(`Agents start at ${config.url}/api or ${config.url}/mcp`);
-    for (const { id, problem, engineOnline } of hub.rows("repos")) {
+    const token = config.sharedServer?.tokenEnv;
+    if (token && !process.env[token]) console.log(`Set ${token} to see how the changes in the shared repos are doing. Their code shows without it`);
+    for (const { id, problem, engineOnline, readOnly } of hub.rows("repos")) {
       if (problem) console.log(`${id}: ${problem}`);
-      else if (!engineOnline) console.log(`${id}: its vein-server doesn't answer, so nothing can land there`);
+      else if (!engineOnline && !readOnly) console.log(`${id}: its vein-server doesn't answer, so nothing can land there`);
     }
     console.log("Run `bun run hub key` to see the key that signs you in");
     for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => void stop().then(() => process.exit(0)));

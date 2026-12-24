@@ -113,7 +113,7 @@ export const Shell = feature("shell", {
             <Scroll label="Repositories" height="fill">
               <Stack gap="none">
               <Surface color="surfaceLow" padding="xs" radius="none" border="none"><Text size="sm" color="muted">Repositories</Text></Surface>
-              {db.repos.all().map((repo) => link(`/code/${repo.id}`, repo.id, icon("hash"), (repo.problem || !repo.engineOnline) && <Text size="sm" color="warning">Down</Text>))}
+              {db.repos.all().map((repo) => link(`/code/${repo.id}`, repo.id, icon("hash"), (repo.problem || (!repo.engineOnline && !repo.readOnly)) && <Text size="sm" color="warning">Down</Text>))}
               </Stack>
             </Scroll>
           </Stack>

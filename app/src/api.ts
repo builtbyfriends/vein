@@ -15,7 +15,7 @@ const change = { repo: "shop", domain: "api", author: "Zack", taskId: "", irreve
 const decision = { repo: "shop", taskId: "", changeId: "", diff: "", status: "open", choice: -1, answer: "", note: "", answeredAt: 0, recommended: -1 };
 
 const seed = {
-  repos: [{ id: "shop", description: "The online shop", trunk: "main", headSha: "4f1c2d3e4a5b", cloneUrl: "http://127.0.0.1:4300/r/shop.git", engineOnline: true, problem: "", upstream: "" }],
+  repos: [{ id: "shop", description: "The online shop", trunk: "main", headSha: "4f1c2d3e4a5b", cloneUrl: "http://127.0.0.1:4300/r/shop.git", engineOnline: true, readOnly: false, problem: "", upstream: "" }],
   domains: [{ id: "shop:api", repo: "shop", name: "api", lkgrSha: "4f1c2d3e4a5b", pending: 1, broken: 0 }],
   trees: [{ id: "shop", sha: "4f1c2d3e4a5b", paths: "README.md\napi/cart.ts\napi/tax.ts\nweb/cart.html", more: 0 }],
   files: [{ id: "shop:README.md", repo: "shop", path: "README.md", sha: "4f1c2d3e4a5b", content: "# Shop", note: "" }],

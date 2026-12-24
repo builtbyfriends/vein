@@ -6,6 +6,7 @@ import type { HubConfig, RepoConfig } from "./config";
 import { Engine } from "./engine";
 import { fileAt } from "./git";
 import { Keys } from "./keys";
+import { SharedEngine, SharedServer } from "./shared";
 
 export type Tx = Parameters<(typeof sync)["mutators"]["refresh"]["run"]>[0];
 type Rows<Name extends keyof Tx> = NonNullable<ReturnType<Tx[Name]["get"]>>;
@@ -64,7 +65,9 @@ export class Hub {
 
   constructor(readonly config: HubConfig) {
     this.keys = new Keys(config.data, config.person);
-    for (const repo of config.repos) this.engines.set(repo.name, new Engine(repo.engine));
+    const { sharedServer } = config;
+    const shared = sharedServer && new SharedServer(sharedServer.url, process.env[sharedServer.tokenEnv] ?? "", sharedServer.every * 1000);
+    for (const repo of config.repos) this.engines.set(repo.name, repo.shared ? new SharedEngine(shared!, repo.shared) : new Engine(repo.engine));
     const run = sync.mutators;
 
     this.server = createSyncServer(sync, {
@@ -102,6 +105,7 @@ export class Hub {
         unpark: (tx, input, context) => {
           const change = tx.changes.get(input.changeId);
           if (change?.state !== "waiting") throw reject("conflict", "This change isn't parked any more.");
+          if (tx.repos.get(change.repo)?.readOnly) throw reject("conflict", "The hub only reads this repo.");
           run.unpark.run(tx, input, context);
           queueMicrotask(() => this.finish(this.tell(change, input.drop ? "Abandon" : "ResumeFromWait", "")));
         },

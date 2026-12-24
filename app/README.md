@@ -35,6 +35,17 @@ bun run hub key                                      # signs you in
 
 `repo add` copies the repo, reads its scripts to find its checks, and says what it chose. Its settings are in `.vein-hub/trains/<name>.json`. The hub then runs a `vein-server` for it. For one that you run yourself, set its address as `engine` in `hub.json`.
 
+**A server that already runs.** One `vein-server` can have many repos, which it calls `owner/name`. The hub can show those, and never changes them:
+
+```json
+{
+  "sharedServer": { "url": "http://127.0.0.1:7420", "tokenEnv": "VEIN_API_TOKEN", "every": 60 },
+  "repos": [{ "name": "md", "shared": "nvsd/md", "git": "/path/to/nvsd__md.git", "train": "/path/to/nvsd__md.train.json" }]
+}
+```
+
+Put the token in that environment variable, not in `hub.json`. Without it, only the code shows. Every agent with a key can clone all repos here, so don't make keys if some of them shouldn't.
+
 `../deploy/hub/install-launchd.sh` keeps all of it running on a Mac.
 
 **GitHub.** New commits there come here within half a minute. What lands here stays here until you set `"publish": true` for the repo, because a push to trunk can deploy. Neither side is ever overwritten: if both have commits that the other lacks, the repo's page says so.

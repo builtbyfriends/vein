@@ -2,7 +2,7 @@
 import type { ChangeState } from "../src/sync";
 import { loadTrain, type RepoConfig } from "./config";
 import { stateOf, type EngineBundle, type EngineReceipt } from "./engine";
-import { fileAt, headOf, landings, pathsAt, patchOf, transcriptOf, type Patch } from "./git";
+import { contextsOf, fileAt, headOf, landings, pathsAt, patchOf, timeOf, transcriptOf, type Patch } from "./git";
 import { ESCALATION_OPTIONS, lastFailure, type Change, type Hub, type Tx } from "./hub";
 import { follow } from "./upstream";
 
@@ -87,7 +87,7 @@ export class Mirror {
     const problem = error instanceof Error ? error.message : String(error);
     const before = this.hub.row("repos", name);
     if (before?.problem === problem) return;
-    this.hub.write((tx) => tx.repos.put({ description: "", trunk: "", headSha: "", cloneUrl: "", engineOnline: false, upstream: "", ...before, id: name, problem }));
+    this.hub.write((tx) => tx.repos.put({ description: "", trunk: "", headSha: "", cloneUrl: "", engineOnline: false, readOnly: this.hub.engines.get(name)!.readOnly, upstream: "", ...before, id: name, problem }));
   }
 
   private async readOnce(repo: RepoConfig): Promise<void> {
@@ -98,7 +98,7 @@ export class Mirror {
     // First, because it can move trunk.
     const upstream = await this.upstreamOf(repo, trunk);
     const head = await headOf(repo.git, trunk);
-    const row = { id: name, description: repo.description ?? "", trunk, headSha: head, cloneUrl: `${hub.config.url}/r/${name}.git`, engineOnline: true, problem: "", upstream };
+    const row = { id: name, description: repo.description ?? "", trunk, headSha: head, cloneUrl: `${hub.config.url}/r/${name}.git`, engineOnline: true, readOnly: engine.readOnly, problem: "", upstream };
 
     const before = hub.row("repos", name);
     if (before?.headSha !== head) {
@@ -120,12 +120,13 @@ export class Mirror {
       return;
     }
     const [status, open] = answers;
+    if (status.problem) row.upstream = `Its vein-server says: ${status.problem}`;
 
     const landed = new Map<string, number>();
     for (const landing of await landings(repo.git, trunk)) if (!landed.has(landing.bundleId)) landed.set(landing.bundleId, landing.at);
     const known = new Map(hub.rows("changes").filter((change) => change.repo === name).map((change) => [change.id, change]));
     const wanted = new Set(open.map(({ id }) => id));
-    for (const id of landed.keys()) if (!known.has(id)) wanted.add(id);
+    for (const id of [...landed.keys(), ...(await contextsOf(repo.git))]) if (!known.has(id)) wanted.add(id);
     for (const change of known.values()) if (!DONE.includes(change.state)) wanted.add(change.id);
 
     const fresh: Fresh[] = [];
@@ -139,7 +140,7 @@ export class Mirror {
       const same = old?.commitSha === detail.bundle.commit_sha;
       const patch = same ? { diff: old.diff, added: old.added, removed: old.removed, files: old.files } : await patchOf(repo.git, detail.bundle.commit_sha).catch(() => ({ diff: "", added: 0, removed: 0, files: 0 }));
       const transcript = old?.transcript || (await transcriptOf(repo.git, id)) || detail.bundle.context.transcript_preview;
-      fresh.push({ ...detail, state, landedAt: old?.landedAt ?? landed.get(id) ?? Date.now(), patch, transcript });
+      fresh.push({ ...detail, state, landedAt: old?.landedAt ?? landed.get(id) ?? (await timeOf(repo.git, detail.bundle.commit_sha)), patch, transcript });
     }
 
     const domains = status.domains.map((domain) => ({
@@ -209,6 +210,8 @@ export class Mirror {
 
   /** Keeps exactly one open question for a change that needs a person, and none for one that doesn't. */
   private escalate(tx: Tx, change: Change): void {
+    // An answer here couldn't reach its vein-server.
+    if (this.hub.engines.get(change.repo)?.readOnly) return;
     const open = tx.decisions.all().find((decision) => decision.changeId === change.id && decision.kind === "escalation" && decision.status === "open");
     if (change.state !== "needs_hil") {
       if (open) tx.decisions.patch(open.id, { status: "withdrawn" });
