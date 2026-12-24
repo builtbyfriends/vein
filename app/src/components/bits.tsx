@@ -9,7 +9,7 @@ export const Room = ({ width = 1, height = 1 }: { key?: string | number; width?:
 
 // Linear draws marks in fuller colors than text.
 export const MARKS: Record<Tone, CanvasColor> = { success: 0x27a644, info: 0x5e6ad2, warning: 0xd29a00, danger: 0xe5484d, muted: "muted" };
-export const ChangeIcon = ({ label = "", tone = "success" }: { label?: string; tone?: Tone }) => (
+export const ChangeIcon = ({ label = "Change", tone = "success" }: { label?: string; tone?: Tone }) => (
   <Canvas plain label={label} width={16} height={16} shapes={CHANGE.map((points) => ({ points, stroke: 1.5, color: MARKS[tone] }))} />
 );
 
