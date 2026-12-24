@@ -8,7 +8,7 @@ import { edits, worlds } from "./world";
 import { join, remove, tempFolder } from "../hub/files";
 
 const app = join(import.meta.dir, "..");
-if (!(await Bun.file(join(app, "dist/web/index.html")).exists())) {
+if (!(await Bun.file(join(app, "dist/web/index.html")).exists()) || !(await Bun.file(join(app, "dist/card.html")).exists())) {
   const build = Bun.spawn(["bun", "run", "web"], { cwd: app, stdout: "inherit", stderr: "inherit" });
   if ((await build.exited) !== 0) process.exit(1);
 }
@@ -115,7 +115,7 @@ pass(4);
 await land("dev", "courier", edits.locker, { intent: "Offer parcel lockers", domain: "courier" });
 await mirror.readAll();
 
-console.log(`\nVein is at ${url}. The change in vein is real, and the rest is made up.\nSign in with ${hub.keys.personKey}`);
+console.log(`\nVein is at ${url}. The change in vein is real, and the rest is made up.\nSign in with ${hub.keys.personKey}\n\nCoding tools connect as ada to ${url}/mcp, with the bearer token ${keys.ada}`);
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, async () => {
     await stop();

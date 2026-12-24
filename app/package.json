@@ -5,11 +5,11 @@
   "scripts": {
     "demo": "bun demo/run.ts",
     "hub": "bun hub/main.ts",
-    "web": "bunx --bun doomed web",
+    "web": "bunx --bun doomed web && bun card/build.ts",
     "start": "bunx --bun doomed start",
     "build": "bunx --bun doomed build",
     "dmg": "bunx --bun doomed dmg",
-    "check": "bunx --bun doomed check && bunx --bun tsc -p tsconfig.hub.json && bun test hub"
+    "check": "bunx --bun doomed check && (cd card && bunx --bun doomed check) && bunx --bun tsc -p tsconfig.hub.json && bunx --bun tsc -p card/tsconfig.bridge.json && bun test hub"
   },
   "dependencies": {
     "@pierre/diffs": "1.7.3",

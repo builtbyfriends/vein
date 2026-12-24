@@ -1,5 +1,5 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": { "types": ["bun"] },
-  "include": ["hub", "demo", "doomed.config.ts"]
+  "include": ["hub", "demo", "doomed.config.ts", "card/build.ts"]
 }

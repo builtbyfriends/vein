@@ -1,8 +1,11 @@
 // Everything that an agent can do besides landing. The HTTP API and the MCP server both come from this list.
 import { PRIORITIES } from "../src/sync";
+import type { Card } from "../card/src/blocks";
+import { BLOCKS_ABOUT, BLOCKS_SCHEMA, blocksIn, changeCard, patchOf, questionCard, viewCard, workCard } from "./cards";
 import type { Hub, Decision, Task, Change } from "./hub";
+import { Refused } from "./refused";
 
-type Kind = "string" | "number" | "boolean" | "options";
+type Kind = "string" | "number" | "boolean" | "options" | "blocks";
 interface Input {
   type: Kind;
   description: string;
@@ -15,18 +18,33 @@ export interface Operation {
   description: string;
   input: Record<string, Input>;
   run(hub: Hub, agent: string, input: any): unknown;
+  /** What the person sees of it, in tools that show cards. */
+  card?(hub: Hub, agent: string, input: any, result: any): Card;
+  /** It only looks, so a tool doesn't have to ask the person first. */
+  looks?: boolean;
+  /** Only a card needs this. Agents don't see it. */
+  forCards?: boolean;
 }
 
-export class Refused extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-  ) {
-    super(message);
-  }
+const operation = (description: string, input: Record<string, Input>, run: Operation["run"], card?: Operation["card"]): Operation => ({ description, input, run, card });
+/** Only there to show a card. The agent gets what the card says, without the parts that are only for people. */
+const shows = (description: string, input: Record<string, Input>, card: (hub: Hub, agent: string, input: any) => Card): Operation => ({
+  description: `Shows the person ${description} In a tool without cards, tell them what it returns.`,
+  input,
+  card,
+  looks: true,
+  run: (hub, agent, given) => {
+    const { title, detail, look, link, blocks } = card(hub, agent, given);
+    return { title, detail, status: look?.label, link, shows: blocks.flatMap(saysOf) };
+  },
+});
+function saysOf(block: Card["blocks"][number]): string[] {
+  if (block.kind === "rows") return block.items.map(({ look, title, detail }) => `${block.title && `${block.title}: `}${title} (${look.label}${detail && `, ${detail}`})`);
+  if (block.kind === "files") return block.items.map(({ path, added, removed }) => `${path} +${added} −${removed}`);
+  if (block.kind === "question") return [`${block.question} ${block.answer || `Open: ${block.options.map(({ label }) => label).join(", ")}`}`];
+  // The agent wrote the others, except for a sentence on how a change is doing.
+  return block.kind === "text" ? [block.text] : [];
 }
-
-const operation = (description: string, input: Record<string, Input>, run: Operation["run"]): Operation => ({ description, input, run });
 const id = (description: string): Input => ({ type: "string", description, max: 200 });
 const LONG = 20_000;
 
@@ -153,6 +171,7 @@ export const operations: Record<string, Operation> = {
       );
       return decisionFor(decision);
     },
+    (hub, _agent, _input, { id }) => questionCard(hub, id),
   ),
 
   wait_for_answer: operation(
@@ -170,7 +189,7 @@ export const operations: Record<string, Operation> = {
     },
   ),
 
-  withdraw_question: operation("Takes back a question that no longer matters.", { question: id("The question's id") }, (hub, agent, { question }) => {
+  withdraw_question: operation("Takes back a question that no longer matters, or that the person answered in the chat.", { question: id("The question's id") }, (hub, agent, { question }) => {
     const decision = need(hub.row("decisions", question), `question ${question}`);
     if (decision.agent !== agent || decision.kind !== "question") throw new Refused(403, "You can only withdraw your own questions");
     if (decision.status !== "open") throw new Refused(409, `This question is ${decision.status}`);
@@ -271,6 +290,24 @@ export const operations: Record<string, Operation> = {
       return { note: note.id };
     },
   ),
+
+  show_change: shows("a change: how it is doing, its checks, findings, and files with their code. Use it after you land something, and when they ask about a change.", { change: id("The change's id") }, (hub, _agent, { change }) => changeCard(hub, change)),
+
+  show_work: shows("what is going on: what needs them, open changes, tasks to start, and what landed.", { repo: { ...id("Only this repo"), optional: true } }, (hub, _agent, { repo }) => workCard(hub, repo)),
+
+  show_question: shows("a question that was asked before. ask_human already shows a new one.", { question: id("The question's id") }, (hub, _agent, { question }) => questionCard(hub, question)),
+
+  show_view: shows(
+    "a card that you put together yourself, for when none of the others fits: a summary of a day, a comparison, a plan with choices.",
+    { title: { type: "string", description: "What the card is about", max: 120 }, blocks: { type: "blocks", description: BLOCKS_ABOUT } },
+    (hub, agent, { title, blocks }) => viewCard(hub, agent, title, blocks),
+  ),
+
+  read_patch: {
+    ...operation("The code of one file of a change.", { change: id("The change's id"), path: { type: "string", description: "The file", max: 1000 } }, (hub, _agent, { change, path }) => patchOf(hub, change, path)),
+    looks: true,
+    forCards: true,
+  },
 };
 
 function change(hub: Hub, agent: string, task: Task, fields: Partial<Task>, text: string, body = "") {
@@ -294,8 +331,8 @@ export function checked(name: string, { input: shape }: Operation, input: unknow
       if (optional) continue;
       throw new Refused(400, `${name} needs "${key}"`);
     }
-    if (type === "options") {
-      out[key] = optionsIn(name, value);
+    if (type === "options" || type === "blocks") {
+      out[key] = type === "blocks" ? blocksIn(value) : optionsIn(name, value);
       continue;
     }
     if (typeof value !== type || (type === "number" && !Number.isFinite(value))) throw new Refused(400, `"${key}" must be a ${type}`);
@@ -322,7 +359,7 @@ export function schemaOf({ input }: Operation) {
   return {
     type: "object",
     properties: Object.fromEntries(
-      Object.entries(input).map(([key, { type, description }]) => [key, type === "options" ? { type: "array", maxItems: 4, items: option, description } : { type, description }]),
+      Object.entries(input).map(([key, { type, description }]) => [key, type === "options" ? { type: "array", maxItems: 4, items: option, description } : type === "blocks" ? { ...BLOCKS_SCHEMA, description } : { type, description }]),
     ),
     required: Object.keys(input).filter((key) => !input[key]!.optional),
     additionalProperties: false,

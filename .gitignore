@@ -14,5 +14,6 @@ deploy/runtime/
 
 /app/node_modules/
 /app/dist/
+/app/card/dist/
 /app/.vein-hub/
 /app/hub.json
