@@ -5,6 +5,7 @@ import { Keys } from "./keys";
 import { startHub } from "./server";
 import { addRepo } from "./setup";
 import { argsOf } from "./files";
+import { replaceSigner } from "./signers";
 
 try {
   const { values, on, rest } = argsOf(Bun.argv.slice(2), ["config", "signer", "name", "description"], ["publish"]);
@@ -38,8 +39,11 @@ try {
       // Before the key, so that a file that can't be written leaves the agent as it was.
       if (signer) {
         const file = config.veinServer!.allowedSigners;
-        const { exitCode } = await Bun.$`echo ${`${name}@vein ${signer.split(/\s+/).slice(0, 2).join(" ")}`} >> ${file}`.nothrow().quiet();
-        if (exitCode !== 0) throw new Error(`Can't write to ${file}, so ${name} has no new key`);
+        try {
+          await replaceSigner(file, `${name}@vein`, signer);
+        } catch {
+          throw new Error(`Can't write to ${file}, so ${name} has no new key`);
+        }
       }
       console.log(keys.addAgent(name));
       console.error(`This is ${name}'s key. It won't show again. An older key for ${name} no longer works.`);

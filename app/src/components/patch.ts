@@ -152,6 +152,14 @@ function definitionsIn(files: FilePatch[]): Map<string, Definition[]> {
   names.set(files, found);
   return found;
 }
+
+/** Where this line is in the file as it is now. A removed line isn't in it, so it's where the next one is, or the one before. */
+export function placeIn(lines: readonly (Line | undefined)[], line: Line): number {
+  if (line.now) return line.now;
+  const at = lines.indexOf(line);
+  return lines.slice(at).find((one) => one?.now)?.now ?? lines.slice(0, at).findLast((one) => one?.now)?.now ?? 0;
+}
+
 /** Seen from `path`, because a name can be in more than one file. */
 export const definitionOf = (files: FilePatch[], name: string, path: string): Place | undefined => {
   const places = definitionsIn(files).get(name);

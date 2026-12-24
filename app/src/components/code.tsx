@@ -2,7 +2,7 @@
 import { Canvas, Scroll, Stack, Surface, type CanvasColor, type Drawing } from "doomed";
 import { pairs, ROW, rowsOf, WRAP_AT } from "./bands";
 import { colorsOf, type Token } from "./highlight";
-import { definitionOf, type FilePatch, type Line, type Place } from "./patch";
+import { definitionOf, placeIn, type FilePatch, type Line, type Place } from "./patch";
 import { Room } from "./bits";
 
 // These are names in the `lines` and `code` palettes of `tokens.ts`.
@@ -134,7 +134,7 @@ function Side({ rows, side, props }: { key?: string; rows: readonly RowOf[]; sid
                 end={
                   <Stack gap="none" dragSlop={0} onDragEnd={press(some, (row, x) => {
                     const place = nameAt(props, row, x);
-                    if (place) props.onName(place, row!.line!.now);
+                    if (place) props.onName(place, placeIn(props.lines, row!.line!));
                   })}>
                     <Canvas plain label={some.map(({ line }) => line?.text ?? "").join("\n")} width={widthOf(props.file)} height={some.length * ROW} shapes={codeShapes(some, props)} />
                   </Stack>

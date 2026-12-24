@@ -35,3 +35,10 @@ test("a name that an agent can't have adds no signing key", async () => {
   expect(code).toBe(1);
   expect(await Bun.file(join(dir, "signers")).text()).not.toContain("Not a name");
 });
+
+test("a new signing key takes the place of the agent's old one, and only that", async () => {
+  const signers = join(dir, "signers");
+  await Bun.write(signers, "# Doomed\ndoomed ssh-ed25519 AAAADoomed\nada@vein ssh-ed25519 AAAAOld\nadam@vein ssh-ed25519 AAAAAdam");
+  expect((await hub("agent", "add", "ada", "--signer", join(dir, "ada.pub"))).code).toBe(0);
+  expect(await Bun.file(signers).text()).toBe("# Doomed\ndoomed ssh-ed25519 AAAADoomed\nadam@vein ssh-ed25519 AAAAAdam\nada@vein ssh-ed25519 AAAAC3Nza\n");
+});
