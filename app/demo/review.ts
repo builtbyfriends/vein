@@ -1,7 +1,6 @@
 // The change that waits for a review in the demo. It is the one that added this app to Vein, so all of it is real.
-import { mkdir } from "node:fs/promises";
-import { join } from "node:path";
 import { ok, sh } from "./engine";
+import { join, makeFolder } from "../hub/files";
 
 interface Review {
   title: string;
@@ -13,12 +12,12 @@ interface Review {
 }
 
 export async function readReview(): Promise<Review> {
-  return JSON.parse(Buffer.from(Bun.gunzipSync(await Bun.file(join(import.meta.dir, "review.json.gz")).bytes())).toString());
+  return JSON.parse(new TextDecoder().decode(Bun.gunzipSync(await Bun.file(join(import.meta.dir, "review.json.gz")).bytes())));
 }
 
 /** A clone with the commits of the change on it, as far apart as they were. */
 export async function applyReview(dir: string, clone: string, { commits }: Review): Promise<string> {
-  await mkdir(dir, { recursive: true });
+  await makeFolder(dir);
   await ok(dir, "git", "clone", "-q", clone, ".");
   const last = Date.parse(commits.at(-1)!.at);
   for (const { title, at, patch } of commits) {

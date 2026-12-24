@@ -1,8 +1,4 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, statSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { ok, sh } from "../demo/engine";
 import { landHead } from "../demo/land";
 import { edit, seed } from "../demo/seed";
@@ -10,6 +6,7 @@ import { sync } from "../src/sync";
 import { matches } from "./gate";
 import { clip, pathsAt, textOf } from "./git";
 import { startHub, type RunningHub } from "./server";
+import { join, remove, tempFolder } from "./files";
 
 let dir: string;
 let shop: Awaited<ReturnType<typeof seed>>;
@@ -26,7 +23,7 @@ const start = async (git = shop.git) => {
 };
 
 beforeEach(async () => {
-  dir = await mkdtemp(join(tmpdir(), "vein-hub-"));
+  dir = await tempFolder("vein-hub-");
   shop = await seed(dir);
   await start();
   person = running.hub.keys.personKey;
@@ -36,7 +33,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await running.stop();
   await shop.engine.stop();
-  await rm(dir, { recursive: true, force: true });
+  await remove(dir);
 });
 
 const post = (path: string, key: string | undefined, body: unknown) =>
@@ -73,8 +70,8 @@ test("the patterns match what vein-server matches", () => {
 });
 
 test("a long file never ends in half a character", () => {
-  expect(textOf(Buffer.from("aé"), 2)).toBe("a");
-  expect(textOf(Buffer.from("aé"), 3)).toBe("aé");
+  expect(textOf(new TextEncoder().encode("aé"), 2)).toBe("a");
+  expect(textOf(new TextEncoder().encode("aé"), 3)).toBe("aé");
 });
 
 test("a long diff is cut, also when it is all one line", () => {
@@ -90,8 +87,8 @@ test("a file with a line break in its name counts as left out of the list", asyn
 });
 
 test("the person's key is private, and an agent's key is only kept as a hash", async () => {
-  expect(statSync(join(dir, "hub/person.key")).mode & 0o777).toBe(0o600);
-  const stored = await readFile(join(dir, "hub/hub.sqlite-wal")).catch(() => readFile(join(dir, "hub/hub.sqlite")));
+  expect((await Bun.file(join(dir, "hub/person.key")).stat()).mode & 0o777).toBe(0o600);
+  const stored = await Bun.file(join(dir, "hub/hub.sqlite-wal")).text().catch(() => Bun.file(join(dir, "hub/hub.sqlite")).text());
   expect(stored.includes(ada)).toBe(false);
 });
 
@@ -159,7 +156,7 @@ test("MCP clients get the same operations", async () => {
 test("Git can clone with a key, but can't push", async () => {
   expect((await sh(dir, ["git", "clone", "-q", `${running.url}/r/shop.git`, "no"], { GIT_TERMINAL_PROMPT: "0" })).code).not.toBe(0);
   const work = await edit(join(dir, "clone"), running.url.replace("//", `//ada:${ada}@`) + "/r/shop.git", { "api/new.ts": "export {};\n" });
-  expect(existsSync(join(work, "api/cart.ts"))).toBe(true);
+  expect(await Bun.file(join(work, "api/cart.ts")).exists()).toBe(true);
   expect((await sh(work, ["git", "push", "origin", "HEAD:main"])).code).not.toBe(0);
 });
 

@@ -1,16 +1,15 @@
 // The hub's addresses:
 //   /             the app            /sync      its data, for people
 //   /api, /mcp    for agents         /r/<repo>  vein-server's API and `git clone`
-import { existsSync } from "node:fs";
-import { join } from "node:path";
 import type { HubConfig } from "./config";
 import { throughGate } from "./gate";
 import { serveGit } from "./git";
 import { Hub } from "./hub";
-import type { Caller } from "./keys";
+import { Keys, type Caller } from "./keys";
 import { Mirror } from "./mirror";
 import { checked, operations, Refused, schemaOf } from "./operations";
 import { Servers } from "./servers";
+import { join } from "./files";
 
 const WEB = join(import.meta.dir, "../dist/web");
 const SEEN_EVERY_MS = 15_000;
@@ -18,12 +17,21 @@ const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 
 const say = (status: number, error: string, headers?: Record<string, string>) => Response.json({ error }, { status, headers });
 
+/** Empty when it isn't base64. */
+function textFrom(base64: string): string {
+  try {
+    return new TextDecoder().decode(Uint8Array.fromBase64(base64));
+  } catch {
+    return "";
+  }
+}
+
 /** From `Authorization`, as a bearer key or as the password that Git sends. */
 function keyIn(request: Request): string | undefined {
   const [scheme = "", value = ""] = (request.headers.get("authorization") ?? "").split(" ");
   if (/^bearer$/i.test(scheme)) return value;
   if (!/^basic$/i.test(scheme)) return undefined;
-  const pair = Buffer.from(value, "base64").toString();
+  const pair = textFrom(value);
   return pair.slice(pair.indexOf(":") + 1);
 }
 
@@ -36,8 +44,8 @@ export interface RunningHub {
 
 export async function startHub(config: HubConfig): Promise<RunningHub> {
   const servers = new Servers(config);
-  servers.start();
-  const hub = new Hub(config);
+  await servers.start();
+  const hub = new Hub(config, await Keys.open(config.data, config.person));
   const mirror = new Mirror(hub);
 
   hub.write((tx) => {
@@ -141,7 +149,7 @@ export async function startHub(config: HubConfig): Promise<RunningHub> {
     const asset = path.match(/^\/(app\.js|styles\.css)$/)?.[1];
     if (asset) return new Response(Bun.file(join(WEB, asset)), { headers: { "Cache-Control": "no-cache" } });
     const page = join(WEB, "index.html");
-    if (!existsSync(page)) return new Response("Run `bun run web` to build the app, and load this page again.\n", { status: 503 });
+    if (!(await Bun.file(page).exists())) return new Response("Run `bun run web` to build the app, and load this page again.\n", { status: 503 });
     // Every other address is a page of the app, which finds its own files from the top.
     const html = (await Bun.file(page).text()).replace("<head>", '<head>\n  <base href="/" />');
     return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer" } });

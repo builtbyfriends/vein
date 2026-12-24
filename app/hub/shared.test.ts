@@ -1,11 +1,9 @@
 import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { landHead } from "../demo/land";
 import { edit, seed } from "../demo/seed";
 import { SharedEngine, SharedServer } from "./shared";
 import { startHub, type RunningHub } from "./server";
+import { join, remove, tempFolder } from "./files";
 
 const TOKEN = "shared-token";
 let dir: string;
@@ -26,7 +24,7 @@ const start = async () => {
 };
 
 beforeEach(async () => {
-  dir = await mkdtemp(join(tmpdir(), "vein-shared-"));
+  dir = await tempFolder("vein-shared-");
   shop = await seed(dir);
   const work = await edit(join(dir, "work"), shop.git, { "web/cart.html": "<p>Cart</p>\n" });
   id = (await landHead(work, shop.engine.url, { intent: "Rename the cart" })).bundle_id;
@@ -54,15 +52,15 @@ beforeEach(async () => {
       return new Response("", { status: 404 });
     },
   });
-  process.env.TEST_VEIN_TOKEN = TOKEN;
+  Bun.env.TEST_VEIN_TOKEN = TOKEN;
   await start();
 });
 afterEach(async () => {
-  delete process.env.TEST_VEIN_TOKEN;
+  delete Bun.env.TEST_VEIN_TOKEN;
   await running.stop();
   await server.stop(true);
   await shop.engine.stop();
-  await rm(dir, { recursive: true, force: true });
+  await remove(dir);
 });
 
 test("a shared server's repo shows its own changes, and nothing of the others", () => {
@@ -122,8 +120,8 @@ test("after a failure it asks again in seconds", async () => {
 
 test("the code shows without a token", async () => {
   await running.stop();
-  await rm(join(dir, "hub"), { recursive: true, force: true });
-  delete process.env.TEST_VEIN_TOKEN;
+  await remove(join(dir, "hub"));
+  delete Bun.env.TEST_VEIN_TOKEN;
   asked = [];
   await start();
   expect(running.hub.row("repos", "shop")).toMatchObject({ engineOnline: false, readOnly: true, problem: "" });

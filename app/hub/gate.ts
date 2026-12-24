@@ -72,7 +72,7 @@ async function land(hub: Hub, caller: Caller, repo: RepoConfig, body: any): Prom
   let approved: string | undefined;
   // Without the commits, vein-server only answers with the checks to run. It can't land anything.
   if (typeof body.git_bundle_b64 === "string" && body.git_bundle_b64.trim() && repo.askBeforeIrreversible !== false) {
-    const train = loadTrain(repo);
+    const train = await loadTrain(repo);
     let landing: Candidate;
     try {
       landing = await inspectBundle(repo.git, train.trunk, body.git_bundle_b64);

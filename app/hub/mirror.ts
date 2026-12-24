@@ -94,7 +94,7 @@ export class Mirror {
     const { hub } = this;
     const { name } = repo;
     const engine = hub.engines.get(name)!;
-    const { trunk } = loadTrain(repo);
+    const { trunk } = await loadTrain(repo);
     // First, because it can move trunk.
     const upstream = await this.upstreamOf(repo, trunk);
     const head = await headOf(repo.git, trunk);

@@ -1,8 +1,5 @@
 // Reads the bare repositories, and serves them to `git clone` and `git fetch`.
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createHash } from "node:crypto";
+import { join, remove, TEMP, tempFolder } from "./files";
 
 const MAX_PATHS = 5000;
 const MAX_FILE_BYTES = 200_000;
@@ -12,7 +9,7 @@ const MAX_REVIEW_BYTES = 400_000;
 const MAX_COMMITS = 50;
 
 // Nothing from the environment or from someone's own Git settings changes what these commands print.
-const env = { PATH: process.env.PATH ?? "", HOME: tmpdir(), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", LC_ALL: "C" };
+const env = { PATH: Bun.env.PATH ?? "", HOME: TEMP, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", LC_ALL: "C" };
 
 export async function git(cwd: string, args: string[], as: Record<string, string | undefined> = env): Promise<string> {
   const run = Bun.spawn(["git", ...args], { cwd, env: as, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
@@ -134,14 +131,14 @@ async function commitsIn(dir: string, base: string): Promise<Candidate["commits"
 
 /** What a submitted Git bundle would change on trunk. This never writes to the repository. */
 export async function inspectBundle(repo: string, trunk: string, bundleBase64: string): Promise<Candidate> {
-  const dir = await mkdtemp(join(tmpdir(), "vein-hub-"));
+  const dir = await tempFolder("vein-hub-");
   try {
     const head = await headOf(repo, trunk);
     await git(dir, ["init", "-q", "--bare", "."]);
-    await writeFile(join(dir, "objects/info/alternates"), `${join(repo, "objects")}\n`);
+    await Bun.write(join(dir, "objects/info/alternates"), `${join(repo, "objects")}\n`);
     // Git only accepts a bundle whose starting point can be reached from here.
     await git(dir, ["update-ref", "refs/heads/trunk", head]);
-    await writeFile(join(dir, "change.bundle"), Buffer.from(bundleBase64, "base64"));
+    await Bun.write(join(dir, "change.bundle"), Uint8Array.fromBase64(bundleBase64));
     await git(dir, ["fetch", "-q", "--no-tags", "change.bundle", "HEAD:refs/heads/candidate"]);
     const base = (await git(dir, ["merge-base", "trunk", "candidate"])).trim();
     // Without rename detection, so that moving a file away also counts as touching it.
@@ -152,9 +149,9 @@ export async function inspectBundle(repo: string, trunk: string, bundleBase64: s
     // and so does the mode of each file.
     const edit = patch.replace(/^@@ .*$/gm, "@@").replace(/^index [0-9a-f]+\.\.[0-9a-f]+/gm, "index");
     const changed = await patchBetween(dir, range);
-    return { paths, patch: { ...changed, diff: clip(changed.diff, MAX_REVIEW_BYTES) }, commits: await commitsIn(dir, base), fingerprint: createHash("sha256").update(edit).digest("hex").slice(0, 32) };
+    return { paths, patch: { ...changed, diff: clip(changed.diff, MAX_REVIEW_BYTES) }, commits: await commitsIn(dir, base), fingerprint: new Bun.CryptoHasher("sha256").update(edit).digest("hex").slice(0, 32) };
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await remove(dir);
   }
 }
 
@@ -175,7 +172,7 @@ export async function serveGit(request: Request, repo: string, path: string): Pr
     const refs = await run.stdout.bytes();
     if ((await run.exited) !== 0) return new Response("This repository can't be read\n", { status: 500 });
     const intro = "001e# service=git-upload-pack\n0000";
-    return new Response(Buffer.concat([Buffer.from(intro), refs]), {
+    return new Response(new Blob([intro, refs]), {
       headers: { ...headers, "Content-Type": "application/x-git-upload-pack-advertisement" },
     });
   }

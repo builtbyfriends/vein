@@ -1,8 +1,7 @@
 // `bun run hub repo add`: copies a repo here, writes its train.json, and adds it to hub.json.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import type { HubConfig } from "./config";
 import { git } from "./git";
+import { isFolder, join, makeFolder } from "./files";
 
 interface Check {
   name: string;
@@ -52,9 +51,9 @@ export async function addRepo(file: string, config: HubConfig, { from, name: giv
   if (config.repos.some((repo) => repo.name === name)) throw new Error(`There already is a repo ${name}. Give another name with --name`);
 
   const bare = join(config.data, "repos", `${name}.git`);
-  if (existsSync(bare)) throw new Error(`${bare} is already there, so this didn't touch it`);
-  mkdirSync(join(config.data, "repos"), { recursive: true });
-  await git(config.data, ["clone", "-q", "--bare", "--", upstream, bare], { ...process.env, GIT_TERMINAL_PROMPT: "0" });
+  if (await isFolder(bare)) throw new Error(`${bare} is already there, so this didn't touch it`);
+  await makeFolder(join(config.data, "repos"));
+  await git(config.data, ["clone", "-q", "--bare", "--", upstream, bare], { ...Bun.env, GIT_TERMINAL_PROMPT: "0" });
   const trunk = (await git(bare, ["symbolic-ref", "--short", "HEAD"])).trim();
   const paths = (await git(bare, ["ls-tree", "-r", "-z", "--name-only", "HEAD"])).split("\0").filter(Boolean);
   const read = (path: string) => (paths.includes(path) ? git(bare, ["cat-file", "blob", `HEAD:${path}`]) : Promise.resolve(""));
@@ -83,14 +82,13 @@ export async function addRepo(file: string, config: HubConfig, { from, name: giv
     if (tier2.length === 0) said.push("Without checks, Vein lets everything through. Add some to its train.json.");
     if (cannotUndo.size > 0) said.push(`These ask you before they land: ${train.irreversible_paths.join(", ")}`);
   }
-  mkdirSync(join(config.data, "trains"), { recursive: true });
   const trainFile = join(config.data, "trains", `${name}.json`);
-  writeFileSync(trainFile, `${JSON.stringify(train, null, 2)}\n`);
+  await Bun.write(trainFile, `${JSON.stringify(train, null, 2)}\n`);
   said.push(`Its settings are in ${trainFile}`);
   for (const { lkgr_ref } of train.domains) if (lkgr_ref) await git(bare, ["update-ref", lkgr_ref, "HEAD"]);
 
-  const raw = JSON.parse(readFileSync(file, "utf8"));
+  const raw = await Bun.file(file).json();
   raw.repos = [...(raw.repos ?? []), { name, description, git: bare, train: trainFile, upstream, publish }];
-  writeFileSync(file, `${JSON.stringify(raw, null, 2)}\n`);
+  await Bun.write(file, `${JSON.stringify(raw, null, 2)}\n`);
   return said;
 }

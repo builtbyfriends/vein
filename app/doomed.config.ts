@@ -2,7 +2,7 @@ import { defineConfig } from "doomed";
 import { design } from "./src/tokens";
 
 // Baked in at build time, so set it before `doomed web` or `doomed dmg` when the hub isn't on this computer.
-const hub = (process.env.VEIN_HUB_URL ?? "http://127.0.0.1:4300").replace(/\/+$/, "");
+const hub = (Bun.env.VEIN_HUB_URL ?? "http://127.0.0.1:4300").replace(/\/+$/, "");
 
 export default defineConfig({
   id: "dev.buildwithfriends.vein",

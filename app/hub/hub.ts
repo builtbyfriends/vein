@@ -1,5 +1,4 @@
 // The shared state of the hub: the data that windows see, what people decide, and who is waiting for an answer.
-import { join } from "node:path";
 import { createSyncServer, reject, sqliteSyncBackend } from "doomed/server";
 import { sync } from "../src/sync";
 import type { HubConfig, RepoConfig } from "./config";
@@ -7,6 +6,7 @@ import { Engine } from "./engine";
 import { fileAt } from "./git";
 import { Keys } from "./keys";
 import { SharedEngine, SharedServer } from "./shared";
+import { join } from "./files";
 
 export type Tx = Parameters<(typeof sync)["mutators"]["refresh"]["run"]>[0];
 type Rows<Name extends keyof Tx> = NonNullable<ReturnType<Tx[Name]["get"]>>;
@@ -49,7 +49,6 @@ export interface NewEvent {
 }
 
 export class Hub {
-  readonly keys: Keys;
   readonly engines = new Map<string, Engine>();
   readonly server;
   /** Changes whose vein-server is being told what a person decided. Its older state must not win meanwhile. */
@@ -63,10 +62,12 @@ export class Hub {
   private readonly unfinished = new Set<Promise<unknown>>();
   private readonly waiting = new Map<string, Set<() => void>>();
 
-  constructor(readonly config: HubConfig) {
-    this.keys = new Keys(config.data, config.person);
+  constructor(
+    readonly config: HubConfig,
+    readonly keys: Keys,
+  ) {
     const { sharedServer } = config;
-    const shared = sharedServer && new SharedServer(sharedServer.url, process.env[sharedServer.tokenEnv] ?? "", sharedServer.every * 1000);
+    const shared = sharedServer && new SharedServer(sharedServer.url, Bun.env[sharedServer.tokenEnv] ?? "", sharedServer.every * 1000);
     for (const repo of config.repos) this.engines.set(repo.name, repo.shared ? new SharedEngine(shared!, repo.shared) : new Engine(repo.engine));
     const run = sync.mutators;
 

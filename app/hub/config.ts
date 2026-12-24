@@ -1,6 +1,5 @@
 // hub.json: which repos the hub serves, and where each one's vein-server and Git repository are.
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { beside, join } from "./files";
 
 export interface RepoConfig {
   /** Part of its address, such as "vein" in /code/vein. */
@@ -60,10 +59,10 @@ export interface Train {
   irreversiblePaths: string[];
 }
 
-export function loadConfig(file: string): HubConfig {
-  if (!existsSync(file)) throw new Error(`There is no ${file}. Copy hub.example.json to start one`);
-  const raw = JSON.parse(readFileSync(file, "utf8")) as Partial<HubConfig>;
-  const from = (path: string) => resolve(dirname(resolve(file)), path);
+export async function loadConfig(file: string): Promise<HubConfig> {
+  if (!(await Bun.file(file).exists())) throw new Error(`There is no ${file}. Copy hub.example.json to start one`);
+  const raw = (await Bun.file(file).json()) as Partial<HubConfig>;
+  const from = (path: string) => beside(file, path);
   const port = raw.port ?? 4300;
   const repos = raw.repos ?? [];
   for (const repo of repos) {
@@ -99,8 +98,8 @@ export function loadConfig(file: string): HubConfig {
   };
 }
 
-export function loadTrain(repo: RepoConfig): Train {
-  const raw = JSON.parse(readFileSync(repo.train, "utf8"));
+export async function loadTrain(repo: RepoConfig): Promise<Train> {
+  const raw = await Bun.file(repo.train).json();
   if (typeof raw.trunk !== "string" || !Array.isArray(raw.irreversible_paths)) throw new Error(`${repo.train} needs "trunk" and "irreversible_paths"`);
   return { trunk: raw.trunk, irreversiblePaths: raw.irreversible_paths };
 }

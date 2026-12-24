@@ -1,22 +1,19 @@
 // bun run demo: a hub with a made-up company, its agents, and questions for you. Only the change that waits for a review is real.
-import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { operations } from "../hub/operations";
 import { startHub } from "../hub/server";
 import { landHead } from "./land";
 import { edit, seedRepo } from "./seed";
 import { applyReview, readReview } from "./review";
 import { edits, worlds } from "./world";
+import { join, remove, tempFolder } from "../hub/files";
 
 const app = join(import.meta.dir, "..");
-if (!existsSync(join(app, "dist/web/index.html"))) {
+if (!(await Bun.file(join(app, "dist/web/index.html")).exists())) {
   const build = Bun.spawn(["bun", "run", "web"], { cwd: app, stdout: "inherit", stderr: "inherit" });
   if ((await build.exited) !== 0) process.exit(1);
 }
 
-const dir = await mkdtemp(join(tmpdir(), "vein-demo-"));
+const dir = await tempFolder("vein-demo-");
 const review = await readReview();
 worlds.vein = {
   description: "Lands what agents write, and takes out what breaks",
@@ -27,7 +24,7 @@ worlds.vein = {
   },
 };
 const repos = await Promise.all(Object.entries(worlds).map(async ([name, { description, files, train }]) => ({ name, description, ...(await seedRepo(dir, name, files, train)) })));
-const port = Number(process.env.PORT ?? 4300);
+const port = Number(Bun.env.PORT ?? 4300);
 const { hub, mirror, url, stop } = await startHub({
   person: "You", url: `http://127.0.0.1:${port}`, port, hostname: "127.0.0.1", data: join(dir, "hub"), pollMs: 1500,
   repos: repos.map(({ name, description, git, engine, trainFile }) => ({ name, description, git, engine: engine.url, train: trainFile })),
@@ -123,7 +120,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, async () => {
     await stop();
     for (const { engine } of repos) await engine.stop();
-    await rm(dir, { recursive: true, force: true });
+    await remove(dir);
     process.exit(0);
   });
 }

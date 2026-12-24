@@ -1,7 +1,6 @@
 // A small repo with a vein-server stand-in, for the demo and the tests.
-import { mkdir } from "node:fs/promises";
-import { join } from "node:path";
 import { ok, startEngine, type TrainFile } from "./engine";
+import { join, makeFolder } from "../hub/files";
 
 const FILES: Record<string, string> = {
   "README.md": "# Shop\n\nThe online shop. `api/` answers requests, `web/` is the site, and `infra/` holds the database.\n",
@@ -14,7 +13,7 @@ const FILES: Record<string, string> = {
 export async function seedRepo(dir: string, name: string, files: Record<string, string>, train: TrainFile) {
   const work = join(dir, `seed-${name}`);
   const git = join(dir, `${name}.git`);
-  await mkdir(work, { recursive: true });
+  await makeFolder(work);
   await ok(work, "git", "init", "-q", "-b", train.trunk);
   for (const [path, text] of Object.entries(files)) await Bun.write(join(work, path), text);
   await ok(work, "git", "add", "-A");
@@ -43,7 +42,7 @@ export async function seed(dir: string) {
 
 /** An agent's own clone, with one commit that isn't on trunk yet. */
 export async function edit(dir: string, clone: string, files: Record<string, string>) {
-  await mkdir(dir, { recursive: true });
+  await makeFolder(dir);
   await ok(dir, "git", "clone", "-q", clone, ".");
   for (const [path, text] of Object.entries(files)) await Bun.write(join(dir, path), text);
   await ok(dir, "git", "add", "-A");

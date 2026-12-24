@@ -1,10 +1,8 @@
 // Stands in for vein-server in the demo and in the tests, on computers that don't have Blood. It has the same HTTP API
 // and moves real commits, but it doesn't verify signatures. Never land on it for real.
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import type { EngineBundle, EngineReceipt } from "../hub/engine";
 import { matches } from "../hub/gate";
+import { join, remove, tempFolder } from "../hub/files";
 
 interface Check {
   name: string;
@@ -22,7 +20,7 @@ type Bundle = EngineBundle & { tree_sha: string; parent_sha: string };
 const identity = { GIT_AUTHOR_NAME: "Vein", GIT_AUTHOR_EMAIL: "vein@example.com", GIT_COMMITTER_NAME: "Vein", GIT_COMMITTER_EMAIL: "vein@example.com" };
 
 export async function sh(cwd: string, command: string[], env: Record<string, string> = {}): Promise<{ code: number; out: string }> {
-  const run = Bun.spawn(command, { cwd, env: { ...process.env, ...identity, ...env }, stdout: "pipe", stderr: "pipe" });
+  const run = Bun.spawn(command, { cwd, env: { ...Bun.env, ...identity, ...env }, stdout: "pipe", stderr: "pipe" });
   const [out, err, code] = await Promise.all([run.stdout.text(), run.stderr.text(), run.exited]);
   return { code, out: (out + err).trim() };
 }
@@ -40,12 +38,12 @@ export function startEngine(origin: string, train: TrainFile, port = 0) {
   let queue: Promise<unknown> = Promise.resolve();
 
   const inClone = async <T>(work: (dir: string) => Promise<T>): Promise<T> => {
-    const dir = await mkdtemp(join(tmpdir(), "vein-demo-"));
+    const dir = await tempFolder("vein-demo-");
     try {
       await ok(dir, "git", "clone", "-q", "-b", train.trunk, origin, ".");
       return await work(dir);
     } finally {
-      await rm(dir, { recursive: true, force: true });
+      await remove(dir);
     }
   };
   const list = () => [...bundles.values()];
@@ -56,7 +54,7 @@ export function startEngine(origin: string, train: TrainFile, port = 0) {
     const missing = domain.tier1_checks.filter((check) => !body.receipts.some((receipt: any) => receipt.check_name === check.name && receipt.exit_code === 0 && receipt.signature));
     if (missing.length) return { admitted: false, bundle_id: bundle.id, commit_sha: "", state: "PendingAdmission", reason: "run missing Tier-1 checks", missing_checks: missing };
     return inClone(async (dir) => {
-      await Bun.write(join(dir, ".git/change.bundle"), Buffer.from(body.git_bundle_b64, "base64"));
+      await Bun.write(join(dir, ".git/change.bundle"), Uint8Array.fromBase64(body.git_bundle_b64));
       await ok(dir, "git", "fetch", "-q", ".git/change.bundle", "HEAD:refs/remotes/candidate/head");
       const touched = (await ok(dir, "git", "diff", "--name-only", "HEAD...refs/remotes/candidate/head")).split("\n");
       const merge = await sh(dir, ["git", "merge", "--squash", "refs/remotes/candidate/head"]);

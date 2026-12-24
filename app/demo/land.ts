@@ -1,6 +1,6 @@
 // What `vein land --auto-check` sends, for the demo and the tests.
-import { join } from "node:path";
 import { ok, sh } from "./engine";
+import { join } from "../hub/files";
 
 export async function landHead(dir: string, server: string, { intent, thread = "", transcript = "", domain = "", trunk = "main" }: { intent: string; thread?: string; transcript?: string; domain?: string; trunk?: string }) {
   const [commit, tree, parent] = (await ok(dir, "git", "log", "-1", "--format=%H %T %P")).split(" ") as [string, string, string];
@@ -28,5 +28,5 @@ export async function landHead(dir: string, server: string, { intent, thread = "
   }
   const file = join(dir, ".git/out.bundle");
   await ok(dir, "git", "bundle", "create", "-q", file, `origin/${trunk}..HEAD`);
-  return post(receipts, Buffer.from(await Bun.file(file).bytes()).toString("base64"));
+  return post(receipts, (await Bun.file(file).bytes()).toBase64());
 }

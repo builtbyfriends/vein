@@ -3,7 +3,7 @@ import type { RepoConfig } from "./config";
 import { git, headOf } from "./git";
 
 /** With the owner's own Git settings and SSH keys, and without a question that nobody would see. */
-const remoteEnv = () => ({ ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND ?? "ssh -o BatchMode=yes" });
+const remoteEnv = () => ({ ...Bun.env, GIT_TERMINAL_PROMPT: "0", GIT_SSH_COMMAND: Bun.env.GIT_SSH_COMMAND ?? "ssh -o BatchMode=yes" });
 
 /** Returns what someone should know, or nothing when both sides are the same. */
 export async function follow(repo: RepoConfig, trunk: string): Promise<string> {
