@@ -5,17 +5,11 @@ import { iconOf } from "./icons";
 import { nameOf, folderOf, type FilePatch } from "./patch";
 import type { Tone } from "./words";
 
-/** Room on one side of a row. Between things and all around them, use `gap` and `padding`. */
-export const Room = ({ width }: { width: number }) => <Canvas plain label="" width={width} height={1} shapes={[]} />;
-
 // Linear draws marks in fuller colors than text.
 export const MARKS: Record<Tone, CanvasColor> = { success: 0x27a644, info: 0x5e6ad2, warning: 0xd29a00, danger: 0xe5484d, muted: "muted" };
 export const ChangeIcon = ({ label = "Change", tone = "success" }: { label?: string; tone?: Tone }) => (
   <Canvas plain label={label} width={16} height={16} shapes={iconDrawing("change", 0, 0, 16, MARKS[tone])} />
 );
-
-/** Takes what is left in a row or a column. */
-export const Rest = () => <Stack width="fill" height="fill" />;
 
 export function Pill({ id, label, icon, count, on, main, bare, onPress }: { id?: string; label: string; icon?: string; count?: string | number; on?: boolean; main?: boolean; bare?: boolean; onPress: () => void }) {
   return (
@@ -46,7 +40,7 @@ export function Tool({ id, label, icon, on, off, color = "muted", onPress }: { i
 }
 
 export function Check({ label, name, on, onPress }: { label: string; name?: string; on: boolean; onPress: () => void }) {
-  const box: Drawing = { box: true, x: 0.5, y: 0.5, width: 13, height: 13, radius: 4, color: on ? "accent" : "surface", border: on ? "accent" : 0x626366 };
+  const box: Drawing = { box: true, x: 0.5, y: 0.5, width: 13, height: 13, radius: 4, color: on ? "accent" : "surface", border: on ? "accent" : ink.off };
   const tick: Drawing = { points: [3.8, 7.2, 6, 9.4, 10.2, 4.8], stroke: 1.5, color: 0xffffff };
   return (
     <Stack>
@@ -75,10 +69,13 @@ export const Caret = ({ open }: { open: boolean }) => (
   <Canvas plain label="" width={10} height={10} shapes={[{ points: open ? [2, 3.4, 8, 3.4, 5, 7.4] : [3.4, 2, 3.4, 8, 7.4, 5], stroke: 0, fill: "muted", color: "muted" }]} />
 );
 
-export function FileName({ file, folder = true }: { file: FilePatch; folder?: boolean }) {
+/** An icon that starts further to the right in a tree. */
+export const Inset = ({ by, icon }: { by: number; icon: string }) => <Canvas plain label="" width={by + 16} height={16} shapes={iconDrawing(icon, by, 0, 16, "muted")} />;
+
+export function FileName({ file, folder = true, inset = 0 }: { file: FilePatch; folder?: boolean; inset?: number }) {
   return (
     <Stack direction="row" gap="sm" align="center">
-      <Icon name={iconOf(file.path)} color="muted" />
+      <Inset by={inset} icon={iconOf(file.path)} />
       <Text size="sm" color={file.isNew ? ink.newFile : file.isGone ? "danger" : undefined} truncate>{nameOf(file.path)}</Text>
       <Stack width="fill">{folder && <Text size="sm" color="muted" truncate>{folderOf(file.path)}</Text>}</Stack>
     </Stack>
@@ -89,8 +86,7 @@ export function FileRow({ file, on, counts = true, folder, inset = 0, onPress }:
   return (
     <Press label={file.path} variant="ghost" compact width="fill" selected={on} onPress={onPress}>
       <Stack direction="row" gap="none" align="center" end={counts && <Count added={file.added} removed={file.removed} />}>
-        {inset > 0 && <Room width={inset} />}
-        <FileName file={file} folder={folder} />
+        <FileName file={file} folder={folder} inset={inset} />
       </Stack>
     </Press>
   );
@@ -104,6 +100,6 @@ export const Priority = ({ level }: { level: string }) => (
 /** A panel over the page, next to the element that it's about. */
 export const Over = ({ anchor, label, placement, maxWidth, onDismiss, children }: { anchor: string; label: string; placement: Placement; maxWidth?: number; onDismiss: () => void; children?: Node }) => (
   <Overlay kind="popover" open label={label} anchor={anchor} placement={placement} maxWidth={maxWidth} onDismiss={onDismiss}>
-    <Surface label={label} color="surfaceHigh" border="strong" radius="lg" padding="sm" shadow="lg">{children}</Surface>
+    <Surface label={label} color="surfaceHigh" border="strong" radius="lg" padding="sm" shadow="lg" width="fill">{children}</Surface>
   </Overlay>
 );

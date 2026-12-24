@@ -1,5 +1,5 @@
 // Draws lines of code. Each color is one text with spaces where the others are, so they line up in any monospaced font.
-import { Canvas, Scroll, Stack, Surface, type CanvasColor, type Drawing } from "doomed";
+import { Canvas, Scroll, Stack, Surface, type CanvasColor, type Drawing, type Node } from "doomed";
 import { pairs, ROW, rowsOf, WRAP_AT } from "./bands";
 import { colorsOf, type Token } from "./highlight";
 import { blended, type Edit } from "./edits";
@@ -153,7 +153,7 @@ function Side({ rows, side, props }: { key?: string; rows: readonly RowOf[]; sid
     at = end;
   }
   /** Pieces far away are only as tall as they would be. */
-  const each = (draw: (piece: RowOf[], at: number) => unknown) => pieces.map(({ rows: some, at, shows }) => (shows ? draw(some, at) : <Stack key={`far${at}`} minHeight={some.length * ROW} />)) as any;
+  const each = (draw: (piece: RowOf[], at: number) => Node) => pieces.map(({ rows: some, at, shows }) => <Stack key={at} gap="none" minHeight={some.length * ROW}>{shows && draw(some, at)}</Stack>) as any;
   const press = (some: RowOf[], act: (row: RowOf | undefined, x: number) => void) => (event: { dx: number; dy: number; ratioX: number; ratioY: number; width: number; height: number; cancelled: boolean }) => {
     if (event.cancelled || Math.hypot(event.dx, event.dy) > 4) return;
     act(some[Math.floor((event.ratioY * event.height) / ROW)], event.ratioX * event.width);

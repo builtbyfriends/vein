@@ -15,7 +15,7 @@ test("an edited line is one line, which knows what is new and what is gone", () 
   expect(linesOf(file).map(({ now, text }) => `${now} ${text}`)).toEqual(["1 a", "2 import { useEffect, useState } from 'react';", "3 import { Column, Row } from './layout';", "4 b"]);
   const [, first, second] = linesOf(file);
   const [one, two] = [blended(file).edits.get(first!)!, blended(file).edits.get(second!)!];
-  expect(one.added.map(([from, to]) => first!.text.slice(from, to)).join("")).toBe(",useState");
+  expect(one.added.map(([from, to]) => first!.text.slice(from, to))).toEqual([", useState"]);
   expect(one.gone).toEqual([]);
   expect(two.added).toEqual([]);
   expect(two.gone).toEqual(["import { ".length]);

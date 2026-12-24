@@ -1,7 +1,7 @@
 // The first page of a change: what its agent wrote, how it stands, and which files it touches.
 import { Icon, Menu, Press, Scroll, Stack, Surface, Text, feature, type Node } from "doomed";
 import { Clock } from "./clock";
-import { ChangeIcon, Caret, Count, Face, FileRow, Room } from "./components/bits";
+import { ChangeIcon, Caret, Count, Face, FileRow } from "./components/bits";
 import { Title } from "./components/head";
 import { Mark } from "./components/marks";
 import { GROUPS, groupOf, sumOf } from "./components/patch";
@@ -57,7 +57,7 @@ export const Overview = feature("overview", {
     return (
       <Scroll label="Overview" height="fill" width="fill">
         <Stack align="center">
-          <Surface color="surface" border="none" radius="none" padding={{ x: 24, y: 18 }} maxWidth={1222}>
+          <Surface color="surface" border="none" radius="none" padding={{ x: "lg", y: 18 }} maxWidth={1222}>
             <Stack direction="row" gap={50}>
               <Stack width="fill" gap="md" label="Description">
                 <Title title={change.title} agent={change.agent} trunk={db.repos.get(change.repo)?.trunk ?? "main"} from={change.commitSha.slice(0, 7)} />
@@ -83,12 +83,12 @@ export const Overview = feature("overview", {
                   <Heading>Reviewers</Heading>
                   <Fact look={facts.person} label="You" end={facts.person.label} />
                   <Fact look={facts.findings} label="Agents" end={facts.findings.label} />
-                  {facts.reviewers.map((name) => <Fact key={name} label={name} inset={<Stack direction="row" gap="none"><Room width={24} /><Face name={name} person={false} /></Stack>} />)}
+                  {facts.reviewers.map((name) => <Fact key={name} label={name} inset={<Stack width="fill" maxWidth={42} align="end"><Face name={name} person={false} /></Stack>} />)}
                 </Stack>
                 <Stack gap={10}>
                   <Heading>Changes</Heading>
                   <Fact look={facts.checked} label="Checks" end={facts.checked.label} />
-                  {facts.checks.map((check) => <Fact key={check.id} label={check.name} end={took(check.durationMs)} inset={<Stack direction="row" gap="none"><Room width={24} /><Mark look={check.exitCode === 0 ? { label: "Passed", tone: "success", shape: "done" } : { label: "Failed", tone: "danger", shape: "off" }} /></Stack>} />)}
+                  {facts.checks.map((check) => <Fact key={check.id} label={check.name} end={took(check.durationMs)} inset={<Stack width="fill" maxWidth={42} align="end"><Mark look={check.exitCode === 0 ? { label: "Passed", tone: "success", shape: "done" } : { label: "Failed", tone: "danger", shape: "off" }} /></Stack>} />)}
                   <Fact look={facts.branch} label="Branch" end={facts.branch.label} />
                 </Stack>
                 <Stack gap={6} label="Files changed">

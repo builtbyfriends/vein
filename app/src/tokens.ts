@@ -32,6 +32,9 @@ export const ink = defineColors({
   codeCall: color(0x0b6b60, 0x83dcdc),
   codeRegex: color(0xb8172d, 0xf08a85),
 
+  /** What is off, or not the one that shows: a switch, a check, a mark. */
+  off: color(0x626366, 0x626366),
+
   /** Names of new files, which are quieter than the counts next to them. */
   newFile: color(0x18732b, 0x38b24f),
 });

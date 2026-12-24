@@ -1,7 +1,7 @@
 // One changed file: its name, its code, and what people and agents said between the lines.
 import { Divider, Icon, Input, Press, Stack, Surface, Text, type Drawing, type MenuItem } from "doomed";
 import { CUT, heightOf, TOP, type Band, type Thread } from "./bands";
-import { Check, Count, Face, FileName, MenuTool, Priority, Rest, Room } from "./bits";
+import { Check, Count, Face, FileName, MenuTool, Priority } from "./bits";
 import { Code, type Style } from "./code";
 import { removedLabel } from "./edits";
 import type { FilePatch, Line, Place } from "./patch";
@@ -86,8 +86,7 @@ export function FileCard(props: CardProps) {
           </Stack>
         </Stack>
         {!folded && <Divider />}
-        {!folded && (tests ? <Tests {...props} tests={tests} /> : <Bands {...props} />)}
-        {!folded && <Stack minHeight={6} />}
+        {!folded && <Surface color="surfaceLow" border="none" radius="none" padding={{ x: "none", y: 3 }}>{tests ? <Tests {...props} tests={tests} /> : <Bands {...props} />}</Surface>}
       </Stack>
     </Surface>
   );
@@ -126,11 +125,7 @@ export function Bands(props: Omit<CardProps, "folded" | "isRead" | "id" | "actio
           return (
             <Stack key={band.id} gap="none">
               <Press label={`${open ? "Hide" : "Show"}: ${says}`} variant="ghost" flush width="fill" a11y={{ role: "button", expanded: open }} onPress={() => hands.toggle(band.id, !open)}>
-                <Stack direction="row" gap="none" align="center" minHeight={CUT} backdrop={hairline}>
-                  <Rest />
-                  <Surface color="surfaceLow" border="none" radius="none" padding={{ x: 10, y: 0 }}><Text size="xs" color="danger" truncate>{says}</Text></Surface>
-                  <Room width={12} />
-                </Stack>
+                <Stack direction="row" align="center" minHeight={CUT} padding={{ x: "sm", y: "none" }} backdrop={hairline} end={<Surface color="surfaceLow" border="none" radius="none" padding={{ x: 10, y: "none" }}><Text size="xs" color="danger" truncate>{says}</Text></Surface>} />
               </Press>
               {open && code(band.lines, "regular", top + CUT)}
             </Stack>
@@ -142,8 +137,7 @@ export function Bands(props: Omit<CardProps, "folded" | "isRead" | "id" | "actio
             <Stack key="back">
               <Press id={props.lineId} label={back?.path ? `Back to ${back.path}, line ${back.line}` : `Line ${target}`} variant="ghost" compact width="fill" onPress={() => (back?.path ? hands.goTo(back) : hands.goTo({ path: file.path, line: 0 }))}>
                 <Stack direction="row" gap="sm" align="center">
-                  <Room width={42} />
-                  <Icon name={back?.path ? "back" : "down"} size={12} color="info" />
+                  <Stack width="fill" maxWidth={62} align="end"><Icon name={back?.path ? "back" : "down"} size={12} color="info" /></Stack>
                   <Text size="xs" color="info" truncate>{back?.path ? `Back to ${back.path}, line ${back.line}` : `Line ${target}`}</Text>
                 </Stack>
               </Press>
@@ -154,10 +148,8 @@ export function Bands(props: Omit<CardProps, "folded" | "isRead" | "id" | "actio
         return (
           <Stack key={band.id || `gap${index}`} gap="none" backdrop={hidden}>
             <Press label={says} variant="ghost" compact width="fill" disabled={!band.id} onPress={() => hands.toggle(band.id, true)}>
-              <Stack direction="row" gap="none" align="center" minHeight={18}>
-                <Room width={12} />
-                {band.id && <Icon name={index === 0 ? "up" : "down"} size={12} color="muted" />}
-                <Room width={36} />
+              <Stack direction="row" gap={36} align="center" minHeight={18}>
+                <Stack width="fill" maxWidth={24} align="end">{band.id && <Icon name={index === 0 ? "up" : "down"} size={12} color="muted" />}</Stack>
                 <Text size="sm" color="muted" truncate>{says}</Text>
               </Stack>
             </Press>

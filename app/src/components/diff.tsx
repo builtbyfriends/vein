@@ -63,8 +63,7 @@ export const Diff = defineInteraction("diff-to-read", {
                   </Stack>
                 </Press>
                 {open && <Divider />}
-                {open && <FileCode id={`${id}:${path}`} file={file} />}
-                {open && <Stack minHeight={6} />}
+                {open && <Surface color="surfaceLow" border="none" radius="none" padding={{ x: "none", y: 3 }}><FileCode id={`${id}:${path}`} file={file} /></Surface>}
               </Stack>
             </Surface>
           );
