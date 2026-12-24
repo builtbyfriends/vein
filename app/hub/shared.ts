@@ -3,6 +3,8 @@ import { Engine, type EngineBundle, type EngineStatus } from "./engine";
 
 /** A bundle that isn't there now is unlikely to turn up. */
 const MISSING_FOR_MS = 600_000;
+/** Long enough that a server in trouble isn't asked over and over. */
+const FAILED_FOR_MS = 5_000;
 const MAX_KEPT = 1000;
 
 interface SharedRepo {
@@ -18,6 +20,8 @@ export class ReadOnly extends Error {
     super("The hub only reads this repo. Use its own vein-server to change it");
   }
 }
+
+class NoSuchRepo extends Error {}
 
 /** Asks for everything at most once in a while, for all repos together. */
 export class SharedServer {
@@ -41,7 +45,9 @@ export class SharedServer {
       (body) => {
         if (body === undefined) entry.until = now + MISSING_FOR_MS;
       },
-      () => {},
+      () => {
+        entry.until = Math.min(entry.until, Date.now() + FAILED_FOR_MS);
+      },
     );
     return entry.answer;
   }
@@ -68,7 +74,7 @@ export class SharedEngine extends Engine {
 
   override status = async (): Promise<EngineStatus> => {
     const found = (await this.server.get<SharedRepo[]>("/repos"))?.find(({ repo }) => repo === this.repo);
-    if (!found) throw new Error(`The shared vein-server doesn't have ${this.repo}`);
+    if (!found) throw new NoSuchRepo(`The shared vein-server doesn't have ${this.repo}`);
     return { domains: found.domains, // Git repeats the address that it used, which can have a token in it.
       problem: found.last_sync_error?.replace(/\/\/[^/@\s]+@/g, "//") || undefined };
   };
@@ -89,7 +95,15 @@ export class SharedEngine extends Engine {
   override async forward(method: string, path: string): Promise<Response> {
     if (method !== "GET") throw new ReadOnly();
     if (path === "/health") return Response.json({ status: "ok" });
-    if (path === "/train/status") return Response.json(await this.status());
+    if (path === "/train/status") {
+      return this.status().then(
+        (status) => Response.json(status),
+        (error: unknown) => {
+          if (error instanceof NoSuchRepo) return Response.json({ error: error.message }, { status: 404 });
+          throw error;
+        },
+      );
+    }
     if (path === "/quarantine") return Response.json(await this.quarantine());
     const [, kind, id = "", rest] = path.split("/");
     const missing = () => Response.json({ error: `Not found: GET ${path}` }, { status: 404 });

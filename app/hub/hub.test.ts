@@ -8,7 +8,7 @@ import { landHead } from "../demo/land";
 import { edit, seed } from "../demo/seed";
 import { sync } from "../src/sync";
 import { matches } from "./gate";
-import { textOf } from "./git";
+import { clip, pathsAt, textOf } from "./git";
 import { startHub, type RunningHub } from "./server";
 
 let dir: string;
@@ -75,6 +75,18 @@ test("the patterns match what vein-server matches", () => {
 test("a long file never ends in half a character", () => {
   expect(textOf(Buffer.from("aé"), 2)).toBe("a");
   expect(textOf(Buffer.from("aé"), 3)).toBe("aé");
+});
+
+test("a long diff is cut, also when it is all one line", () => {
+  expect(clip("x".repeat(200_000)).length).toBeLessThan(61_000);
+  expect(clip(`${"x".repeat(50_000)}\n${"y".repeat(50_000)}`)).toBe(`${"x".repeat(50_000)}\n… the rest is too long to show here`);
+});
+
+test("a file with a line break in its name counts as left out of the list", async () => {
+  const work = await edit(join(dir, "odd"), shop.git, { "odd\nname.txt": "Hello\n" });
+  const { paths, more } = await pathsAt(work, "HEAD");
+  expect(paths).not.toContain("odd");
+  expect(more).toBe(1);
 });
 
 test("the person's key is private, and an agent's key is only kept as a hash", async () => {

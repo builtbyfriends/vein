@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { landHead } from "../demo/land";
 import { edit, seed } from "../demo/seed";
+import { SharedEngine, SharedServer } from "./shared";
 import { startHub, type RunningHub } from "./server";
 
 const TOKEN = "shared-token";
@@ -88,6 +89,30 @@ test("nobody can change it through the hub", async () => {
   expect((await send("/bundles/other", "GET")).status).toBe(404);
   expect(await (await send("/quarantine", "GET")).json()).toEqual([]);
   expect(asked.filter((one) => !one.startsWith("GET "))).toEqual([]);
+});
+
+test("a repo that the server doesn't have is not found, and a server in trouble is an error", async () => {
+  const url = `http://127.0.0.1:${server.port}`;
+  expect((await new SharedEngine(new SharedServer(url, TOKEN, 60_000), "acme/gone").forward("GET", "/train/status")).status).toBe(404);
+  await expect(new SharedEngine(new SharedServer(url, "wrong", 60_000), "acme/shop").forward("GET", "/train/status")).rejects.toThrow("401");
+});
+
+test("after a failure it asks again in seconds", async () => {
+  let up = false;
+  let count = 0;
+  const flaky = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => (count++, up ? Response.json([]) : new Response("", { status: 503 })) });
+  try {
+    const shared = new SharedServer(`http://127.0.0.1:${flaky.port}`, TOKEN, 600_000);
+    await expect(shared.get("/repos")).rejects.toThrow("503");
+    up = true;
+    await expect(shared.get("/repos")).rejects.toThrow("503");
+    expect(count).toBe(1);
+    setSystemTime(Date.now() + 6_000);
+    expect(await shared.get<unknown[]>("/repos")).toEqual([]);
+  } finally {
+    setSystemTime();
+    await flaky.stop(true);
+  }
 });
 
 test("the code shows without a token", async () => {

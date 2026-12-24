@@ -20,9 +20,11 @@ export async function git(cwd: string, args: string[], as: Record<string, string
 
 export const headOf = async (repo: string, trunk: string) => (await git(repo, ["rev-parse", "--verify", `refs/heads/${trunk}`])).trim();
 
+/** `more` counts the files that aren't in the list: those over the limit, and those with a line break in their name. */
 export async function pathsAt(repo: string, sha: string): Promise<{ paths: string; more: number }> {
-  const all = (await git(repo, ["ls-tree", "-r", "-z", "--name-only", sha])).split("\0").filter((path) => path && !path.includes("\n"));
-  return { paths: all.slice(0, MAX_PATHS).join("\n"), more: Math.max(0, all.length - MAX_PATHS) };
+  const all = (await git(repo, ["ls-tree", "-r", "-z", "--name-only", sha])).split("\0").filter(Boolean);
+  const listed = all.filter((path) => !path.includes("\n")).slice(0, MAX_PATHS);
+  return { paths: listed.join("\n"), more: all.length - listed.length };
 }
 
 /** Leaves out a character that the limit cuts in half. */
@@ -61,7 +63,12 @@ export interface Patch {
   files: number;
 }
 
-const clip = (diff: string) => (diff.length > MAX_DIFF_BYTES ? `${diff.slice(0, diff.lastIndexOf("\n", MAX_DIFF_BYTES))}\n… the rest is too long to show here` : diff);
+/** Ends at a whole line, unless the first line alone is too long. */
+export function clip(diff: string): string {
+  if (diff.length <= MAX_DIFF_BYTES) return diff;
+  const end = diff.lastIndexOf("\n", MAX_DIFF_BYTES);
+  return `${diff.slice(0, end > 0 ? end : MAX_DIFF_BYTES)}\n… the rest is too long to show here`;
+}
 
 export async function patchOf(repo: string, sha: string): Promise<Patch> {
   if (!/^[0-9a-f]{7,64}$/.test(sha)) return { diff: "", added: 0, removed: 0, files: 0 };
