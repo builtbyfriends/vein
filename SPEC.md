@@ -125,8 +125,12 @@ PendingAdmission
 | `GET /bundles/{id}` | Fetch complete `ChangeBundle` (commits + conversation + all receipts) |
 | `POST /receipts` | Upload a signed `CheckReceipt` (edge, harness, or central) |
 | `POST /verify/batch` | Record a `CentralTrusted` Tier-2 batch result (advances domain `lkgr` or isolates culprit) |
+| `POST /train/tick` | Run a Tier-2 tick now instead of waiting for the background scheduler |
 | `GET /quarantine` | List active quarantined / fix-forward / `needs_hil` bundles |
-| `POST /quarantine/{id}/transition` | Drive recovery transitions (`claim_fix`, `submit_fix`, `escalate_hil`, `park`, `abandon`) |
+| `GET /quarantine/{id}/handoff` | What a fixing agent needs: the bundle, its receipts, and how to replay the failure |
+| `POST /quarantine/{id}/transition` | Drive recovery transitions (`ClaimFix`, `FixPassed`, `FixFailed`, `EscalateHil`, `ParkWaiting`, `ResumeFromWait`, `Abandon`) |
+| `POST /incidents/doomed` | Report a crash of a Doomed release, so that the change behind it is quarantined, or fixed forward if it can't be taken out |
+| `POST /releases/link` | Link a Doomed release to the bundle that it was built from |
 
 ---
 
@@ -135,13 +139,18 @@ PendingAdmission
 * `vein status` — Print current trunk, per-domain `lkgr`, and quarantine queue from the server.
 * `vein check --config train.json` — Detect touched domain(s) from `git diff`, run required Tier-1 checks on local compute, compute `tree_sha` + `test_suite_sha` + `env_fingerprint`, and output/upload signed `CheckReceipt` JSON.
 * `vein land --intent "..." [--transcript FILE]` — Gather current commit + context bundle + local receipts and submit to `POST /bundles/land`. If checks are missing, prints exact commands to execute (or runs them automatically with `--auto-check`).
-* `vein quarantine list | show <id> | claim <id> | park <id> | abandon <id>` — Inspect and work quarantined bundles with full context.
-* `vein serve [--port 7420] [--db vein.sqlite]` — Start the `bsqlite`-backed HTTP control plane.
+* `vein tick` — Run a Tier-2 tick now.
+* `vein quarantine list | show | handoff | claim | pass | fail | hil | park | resume | abandon [<id>]` — Inspect and work quarantined bundles with full context.
+* `vein hil show | approve | park | resume | abandon <id>` — Decide on a bundle that waits for a person.
+* `vein incident ingest` / `vein release link` — Connect Doomed crashes and releases to bundles.
+* `vein guide [topic]` — Manuals for all of these, also as `--json`.
+
+The control plane is a binary of its own: `vein-server [--port 7420] [--db vein.sqlite]`.
 
 ---
 
 ## 6. BWF Rollout Plan (`examples/bwf.train.json`)
 
-* **Stage 1 (Shadow Mode):** Run `vein serve` + capture BWF commits/threads/receipts on `dev`; advance shadow `refs/lkgr/services` and `refs/lkgr/desktop` every 5–8 minutes; log dry-run culprit bisect & revertability without mutating `dev`.
+* **Stage 1 (Shadow Mode):** Run `vein-server` + capture BWF commits/threads/receipts on `dev`; advance shadow `refs/lkgr/services` and `refs/lkgr/desktop` every 5–8 minutes; log dry-run culprit bisect & revertability without mutating `dev`.
 * **Stage 2 (Quarantine Repair Loop):** On real Tier-2 failures (`typecheck:tsc`, `packages/desktop` guardrails/wasm), dispatch a sandboxed repair agent via `vein quarantine claim` with the full `ChangeBundle` and open a verified recovery branch + HIL card.
 * **Stage 3 (Live Auto-Revert & `lkgr` Deploys):** Switch `deploy-services.yml` to `refs/lkgr/services` and `release-desktop.yml` (`bwf-macos`) to `refs/lkgr/desktop`, and enable live auto-revert-to-quarantine on `dev`.
