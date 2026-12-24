@@ -1,4 +1,6 @@
-// Reads the text of a Git diff into files, blocks of lines, and the names that they define.
+// The files of a Git diff, their lines, and the names that they define. Pierre reads the diff.
+import { type FileDiffMetadata, parsePatchFiles } from "@pierre/diffs";
+
 export type Kind = "same" | "add" | "drop";
 export interface Line {
   kind: Kind;
@@ -38,42 +40,26 @@ export function filesOf(diff: string): FilePatch[] {
 }
 
 function read(diff: string): FilePatch[] {
-  const files: FilePatch[] = [];
-  let file: FilePatch | undefined;
-  let lines: Line[] | undefined;
-  let old = 0;
-  let now = 0;
-  for (const row of diff.split("\n")) {
-    if (row.startsWith("diff --git ")) {
-      file = { path: row.slice(row.lastIndexOf(" b/") + 3), isNew: false, isGone: false, added: 0, removed: 0, widest: 0, hunks: [] };
-      files.push(file);
-      lines = undefined;
-      now = 0;
-      continue;
-    }
-    if (!file) continue;
-    const start = row.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)/);
-    if (start) {
-      const skipped = Math.max(0, Number(start[2]) - Math.max(now, 1));
-      [old, now] = [Number(start[1]), Number(start[2])];
-      lines = [];
-      file.hunks.push({ skipped, lines });
-      continue;
-    }
-    if (!lines) {
-      if (row.startsWith("new file")) file.isNew = true;
-      if (row.startsWith("deleted file")) file.isGone = true;
-      continue;
-    }
-    const kind: Kind | undefined = row[0] === "+" ? "add" : row[0] === "-" ? "drop" : row[0] === " " ? "same" : undefined;
-    if (!kind) continue;
-    const text = row.slice(1).replaceAll("\t", "  ");
-    lines.push({ kind, old: kind === "add" ? 0 : old++, now: kind === "drop" ? 0 : now++, text });
-    file.widest = Math.max(file.widest, text.length);
-    if (kind === "add") file.added++;
-    if (kind === "drop") file.removed++;
-  }
-  return files;
+  return parsePatchFiles(diff).flatMap(({ files }) => files).map((file) => {
+    const { name: path, type } = file;
+    const hunks = file.hunks.map((hunk) => ({ skipped: hunk.collapsedBefore, lines: linesOf(file, hunk) }));
+    const lines = hunks.flatMap(({ lines }) => lines);
+    const count = (kind: Kind) => lines.filter((line) => line.kind === kind).length;
+    return { path, isNew: type === "new", isGone: type === "deleted", added: count("add"), removed: count("drop"), widest: lines.reduce((most, { text }) => Math.max(most, text.length), 0), hunks };
+  });
+}
+
+function linesOf(file: FileDiffMetadata, hunk: FileDiffMetadata["hunks"][number]): Line[] {
+  let [old, now] = [hunk.deletionStart, hunk.additionStart];
+  const text = (line: string) => line.replace(/\r?\n$/, "").replaceAll("\t", "  ");
+  return hunk.hunkContent.flatMap((part): Line[] => {
+    const { additionLineIndex: next, deletionLineIndex: before } = part;
+    if (part.type === "context") return file.additionLines.slice(next, next + part.lines).map((line) => ({ kind: "same", old: old++, now: now++, text: text(line) }));
+    return [
+      ...file.deletionLines.slice(before, before + part.deletions).map((line): Line => ({ kind: "drop", old: old++, now: 0, text: text(line) })),
+      ...file.additionLines.slice(next, next + part.additions).map((line): Line => ({ kind: "add", old: 0, now: now++, text: text(line) })),
+    ];
+  });
 }
 
 let last: { diffs: readonly string[]; files: FilePatch[] } | undefined;

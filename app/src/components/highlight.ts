@@ -1,121 +1,72 @@
-// The colors of code. It goes by how a word looks and not by what it means, which is right nearly always.
+// The colors of code. Shiki reads the code, as it does for Pierre's diffs, and the colors are Linear's.
+import { getFiletypeFromFileName } from "@pierre/diffs";
+import { createHighlighterCoreSync, type HighlighterCore } from "@shikijs/core";
+import { createJavaScriptRawEngine } from "@shikijs/engine-javascript/raw";
+import css from "@shikijs/langs-precompiled/css";
+import go from "@shikijs/langs-precompiled/go";
+import html from "@shikijs/langs-precompiled/html";
+import jsonc from "@shikijs/langs-precompiled/jsonc";
+import markdown from "@shikijs/langs-precompiled/markdown";
+import python from "@shikijs/langs-precompiled/python";
+import rust from "@shikijs/langs-precompiled/rust";
+import shell from "@shikijs/langs-precompiled/shellscript";
+import sql from "@shikijs/langs-precompiled/sql";
+import toml from "@shikijs/langs-precompiled/toml";
+import tsx from "@shikijs/langs-precompiled/tsx";
+import typescript from "@shikijs/langs-precompiled/typescript";
+import yaml from "@shikijs/langs-precompiled/yaml";
 import type { CanvasColor } from "doomed";
 import type { FilePatch, Line } from "./patch";
 
+const LANGUAGES = [css, go, html, jsonc, markdown, python, rust, shell, sql, toml, tsx, typescript, yaml];
+/** Files that are read as another language. */
+const READ_AS: Record<string, string> = { javascript: "tsx", jsx: "tsx", json: "jsonc", mdx: "markdown", lock: "jsonc", gitignore: "toml" };
+
 /** Names in the `code` palette of `tokens.ts`, which has other colors for them than the rest of the app. */
-export const INK = {
+const INK = {
   text: "text", comment: "muted", string: "warning", keyword: "accent", module: "contrast", property: "borderStrong", type: "border", constant: "info", call: "success", regex: "danger",
 } as const satisfies Record<string, CanvasColor>;
-type Ink = (typeof INK)[keyof typeof INK];
+type Ink = keyof typeof INK;
+/** Words in these aren't names. */
+const PROSE = new Set<string>([INK.comment, INK.string, INK.regex]);
 /** Where it starts in the line, what it says, and its color. */
-export type Token = readonly [at: number, text: string, color: Ink];
+export type Token = readonly [at: number, text: string, color: (typeof INK)[Ink]];
 
-const KEYWORDS = new Set("as async await break case catch class const continue default delete do else enum extends finally for function if implements in instanceof interface is keyof let new of private protected public readonly return satisfies static super switch throw try type typeof var void while yield".split(" "));
-const MODULE = new Set(["import", "export", "from"]);
-const TYPES = new Set(["string", "number", "boolean", "unknown", "any", "never", "object", "undefined", "null", "true", "false", "this"]);
-const CODE = /\/\/.*|\/\*.*?(?:\*\/|$)|"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|`|[A-Za-z_$][\w$]*|\d[\w.]*|\/(?![*/ ])(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\[])+\/[a-z]*|[{}]|\s+|./g;
+/** What the languages call the parts of code. The longest name that fits a part decides. */
+const SCOPES: Record<Ink, string[]> = {
+  text: ["source", "keyword.operator", "storage.type.function.arrow", "punctuation", "meta.template.expression"],
+  comment: ["comment", "punctuation.definition.comment"],
+  string: ["string", "constant.numeric", "constant.character", "punctuation.definition.string", "markup.inline.raw", "markup.fenced_code"],
+  keyword: ["keyword", "storage", "keyword.operator.new", "keyword.operator.expression", "punctuation.definition.template-expression", "entity.name.tag", "markup.bold"],
+  module: ["keyword.control.import", "keyword.control.export", "keyword.control.from"],
+  property: ["variable.other.property", "variable.other.object.property", "variable.other.readwrite.alias", "variable.parameter", "meta.object-literal.key", "variable.object.property", "support.type.property-name", "entity.other.attribute-name", "entity.name.tag.yaml", "support.variable.property"],
+  type: ["entity.name.type", "entity.other.inherited-class", "support.type", "support.class", "constant.language", "variable.language.this", "markup.underline.link"],
+  constant: ["variable.other.constant", "support.constant", "variable.other.normal.shell", "markup.heading", "entity.name.section", "punctuation.definition.heading"],
+  call: ["entity.name.function", "support.function"],
+  regex: ["string.regexp"],
+};
+/** Shiki only gives back colors, so each of these stands for a name in `INK`. */
+const INKS = Object.keys(SCOPES) as Ink[];
+const markerOf = (ink: Ink) => `#0000${String(INKS.indexOf(ink) + 10)}`;
+const inkOf = new Map(INKS.map((ink) => [markerOf(ink), INK[ink]]));
+const THEME = {
+  name: "vein",
+  type: "dark" as const,
+  fg: markerOf("text"),
+  bg: "#000000",
+  settings: [{ settings: { foreground: markerOf("text") } }, ...INKS.map((ink) => ({ scope: SCOPES[ink], settings: { foreground: markerOf(ink) } }))],
+};
+/** Finding the colors of longer lines stops the app for too long. */
+const LONGEST = 1000;
 
-type Mode = "code" | "comment" | "template";
-interface State {
-  mode: Mode;
-  /** For each `${` that is open, how many braces are open in it. */
-  depths: number[];
-  /** Whether these are the names between `import` and `from`. */
-  imports?: boolean;
-}
+let shiki: HighlighterCore | undefined;
+/** Not made before some code shows, because that takes a while. */
+const reader = () => (shiki ??= createHighlighterCoreSync({ themes: [THEME], langs: LANGUAGES, engine: createJavaScriptRawEngine() }));
 
-/** Reads one line, and leaves `state` as the next one needs it. */
-function script(text: string, state: State, params: ReadonlySet<string>, out: Token[]): void {
-  let at = 0;
-  let before = "";
-  const put = (length: number, color: Ink) => {
-    out.push([at, text.slice(at, at + length), color]);
-    at += length;
-  };
-  while (at < text.length) {
-    if (state.mode === "comment") {
-      const end = text.indexOf("*/", at);
-      if (end >= 0) state.mode = "code";
-      put((end < 0 ? text.length : end + 2) - at, INK.comment);
-      continue;
-    }
-    if (state.mode === "template") {
-      const rest = text.slice(at).match(/^(?:\\.|\$(?!\{)|[^`\\$])*/)![0].length;
-      if (rest) put(rest, INK.string);
-      if (at >= text.length) return;
-      if (text[at] === "`") {
-        state.mode = "code";
-        put(1, INK.string);
-      } else if (text.startsWith("${", at)) {
-        state.mode = "code";
-        state.depths.push(0);
-        put(2, INK.keyword);
-      } else put(1, INK.string);
-      before = "`";
-      continue;
-    }
-    CODE.lastIndex = at;
-    let word = CODE.exec(text)![0];
-    // After a name or a number, a slash divides.
-    if (word.length > 1 && word[0] === "/" && !/^\/[/*]/.test(word) && /[\w)\]]$/.test(before)) word = "/";
-    if (word === "`") state.mode = "template";
-    if (word.startsWith("/*") && !word.endsWith("*/")) state.mode = "comment";
-    if (word === "{" && state.depths.length) state.depths[state.depths.length - 1]!++;
-    if (word === "}" && state.depths.length && state.depths[state.depths.length - 1]!-- === 0) {
-      state.depths.pop();
-      state.mode = "template";
-      put(1, INK.keyword);
-      continue;
-    }
-    const after = text.slice(at + word.length);
-    if (word === "import" && before !== "." && !/^\s*[(.]/.test(after)) state.imports = true;
-    else if (word === "from" || /^["';]/.test(word)) state.imports = false;
-    const color = colorOf(word, before, after, params);
-    put(word.length, state.imports && color === INK.text && /^[\w$]/.test(word) ? INK.property : color);
-    if (word.trim()) before = word;
-  }
-}
-
-function colorOf(word: string, before: string, after: string, params: ReadonlySet<string>): Ink {
-  const first = word[0]!;
-  if (first === "/" && word.length > 1) return word[1] === "/" || word[1] === "*" ? INK.comment : INK.regex;
-  if (first === '"' || first === "'" || first === "`" || /\d/.test(first)) return INK.string;
-  if (!/[A-Za-z_$]/.test(first)) return INK.text;
-  if (before !== "." && !/^\??:/.test(after)) {
-    if (MODULE.has(word)) return INK.module;
-    if (KEYWORDS.has(word)) return INK.keyword;
-    if (TYPES.has(word)) return INK.type;
-  }
-  if (/^[A-Z][A-Z\d_]+$/.test(word)) return INK.constant;
-  if (/^[A-Z]/.test(word)) return INK.type;
-  if (/^\s*\(/.test(after) || before === "function") return INK.call;
-  if (/^(const|let|var)$/.test(before)) return INK.constant;
-  if (before === "." || /^\??:/.test(after) || params.has(word)) return INK.property;
-  return INK.text;
-}
-
-function other(path: string, text: string, out: Token[]): void {
-  const rules: [RegExp, Ink][] = /\.mdx?$/.test(path)
-    ? [[/^#+ .*/g, INK.constant], [/`[^`]*`/g, INK.string], [/\*\*[^*]+\*\*/g, INK.property], [/\[[^\]]*\]\([^)]*\)/g, INK.type]]
-    : /\.(sh|ya?ml|toml|gitignore|py|rb)$/.test(path)
-      ? [[/(^|\s)#.*/g, INK.comment], [/"[^"]*"|'[^']*'/g, INK.string], [/^\s*[\w.-]+(?=:)/g, INK.property], [/\$\{?\w+\}?/g, INK.constant], [/\b(if|then|fi|else|for|do|done|exit|export|set|def|return|import)\b/g, INK.keyword]]
-      : /\.sql$/.test(path)
-        ? [[/--.*/g, INK.comment], [/'[^']*'/g, INK.string], [/\b[A-Z]{2,}\b/g, INK.keyword]]
-        : [];
-  let left: [number, string][] = [[0, text]];
-  for (const [rule, color] of rules) {
-    left = left.flatMap(([at, part]) => {
-      const rest: [number, string][] = [];
-      let from = 0;
-      for (const found of part.matchAll(rule)) {
-        rest.push([at + from, part.slice(from, found.index)]);
-        out.push([at + found.index, found[0], color]);
-        from = found.index + found[0].length;
-      }
-      return [...rest, [at + from, part.slice(from)]];
-    });
-  }
-  for (const [at, part] of left) if (part) out.push([at, part, INK.text]);
+function languageOf(path: string): string | undefined {
+  const extension = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
+  const names = [getFiletypeFromFileName(path), extension].map((name) => READ_AS[name] ?? name);
+  return names.find((name) => reader().getLoadedLanguages().includes(name));
 }
 
 const known = new WeakMap<FilePatch, Map<Line, Token[]>>();
@@ -125,19 +76,27 @@ export function colorsOf(file: FilePatch): Map<Line, Token[]> {
   const before = known.get(file);
   if (before) return before;
   const colors = new Map<Line, Token[]>();
-  const isScript = /\.([cm]?[jt]sx?|jsonc?|css|lock)$/.test(file.path);
-  const params = new Set<string>();
-  if (isScript) for (const { lines } of file.hunks) for (const { text } of lines) for (const [, name] of text.matchAll(/[(,{]\s*([a-z]\w*)\??:/g)) params.add(name!);
+  const lang = languageOf(file.path);
+  const isScript = /\.[cm]?[jt]sx?$/.test(file.path);
+  const read = (lines: readonly Line[]) => {
+    if (!lang) return lines.forEach((line) => colors.set(line, [[0, line.text, INK.text]]));
+    const tokens = reader().codeToTokensBase(lines.map(({ text }) => text).join("\n"), { lang, theme: THEME.name, tokenizeMaxLineLength: LONGEST });
+    lines.forEach((line, index) => {
+      let at = 0;
+      colors.set(line, tokens[index]!.flatMap(({ content, color: marker }) => {
+        const color = inkOf.get(marker ?? "") ?? INK.text;
+        // Shiki joins words of one color, but each name has to be on its own to lead to its definition.
+        const words = isScript && !PROSE.has(color) ? content.match(/[\w$]+|[^\w$]+/g)! : [content];
+        return words.map((text): Token => {
+          at += text.length;
+          return [at - text.length, text, color];
+        });
+      }));
+    });
+  };
   for (const { lines } of file.hunks) {
-    const sides: Record<"old" | "now", State> = { old: { mode: "code", depths: [] }, now: { mode: "code", depths: [] } };
-    for (const line of lines) {
-      const out: Token[] = [];
-      if (isScript) {
-        script(line.text, line.kind === "drop" ? sides.old : sides.now, params, out);
-        if (line.kind === "same") sides.old = { ...sides.now, depths: [...sides.now.depths] };
-      } else other(file.path, line.text, out);
-      colors.set(line, out);
-    }
+    if (lines.some(({ kind }) => kind === "drop")) read(lines.filter(({ kind }) => kind !== "add"));
+    read(lines.filter(({ kind }) => kind !== "drop"));
   }
   known.set(file, colors);
   return colors;

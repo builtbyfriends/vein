@@ -1,38 +1,15 @@
-// The files of a change, in their folders or as a list.
+// The files of a change, in their folders or as a list. Pierre's tree says which rows there are.
+import { FileTree, type FileTreeVisibleRow } from "@pierre/trees";
 import { Icon, Press, Stack, Surface, Text } from "doomed";
 import { Caret, Count, FileRow, Room } from "./bits";
 import { GROUPS, groupOf, sumOf, type FilePatch } from "./patch";
 
-interface Folder {
-  name: string;
-  /** Up to and including its last slash. */
-  path: string;
-  folders: Folder[];
-  files: FilePatch[];
+/** Folders that only hold another folder are one row with it. */
+function rowsOf(files: readonly FilePatch[], isOpen: (path: string) => boolean): readonly FileTreeVisibleRow[] {
+  const tree = new FileTree({ paths: files.map(({ path }) => path), flattenEmptyDirectories: true, initialExpansion: "open", sort: (one, other) => (one.path < other.path ? -1 : 1) });
+  tree.setExpandedPaths(tree.getExpandedPaths().filter(isOpen));
+  return tree.getVisibleRows(0, tree.getVisibleCount() - 1);
 }
-
-/** Folders that only hold another folder become one row with it. */
-export function treeOf(files: readonly FilePatch[]): Folder {
-  const root: Folder = { name: "", path: "", folders: [], files: [] };
-  for (const file of files) {
-    let at = root;
-    for (const name of file.path.split("/").slice(0, -1)) {
-      let next = at.folders.find((one) => one.name === name);
-      if (!next) at.folders.push((next = { name, path: `${at.path}${name}/`, folders: [], files: [] }));
-      at = next;
-    }
-    at.files.push(file);
-  }
-  const flat = (folder: Folder): Folder => {
-    const [only] = folder.folders;
-    if (folder !== root && folder.files.length === 0 && folder.folders.length === 1 && only) return flat({ ...only, name: `${folder.name}/${only.name}` });
-    return { ...folder, folders: folder.folders.map(flat) };
-  };
-  return flat(root);
-}
-/** Files and folders of a folder, by name. */
-const inside = ({ folders, files }: Folder) =>
-  [...folders.map((folder) => ({ at: folder.path, folder, file: undefined })), ...files.map((file) => ({ at: file.path, folder: undefined, file }))].sort((one, other) => (one.at < other.at ? -1 : 1));
 
 /** The files in the order that they have in the tree. */
 export const inOrder = (files: readonly FilePatch[]): FilePatch[] => GROUPS.flatMap((group) => files.filter(({ path }) => groupOf(path) === group).toSorted((one, other) => (one.path < other.path ? -1 : 1)));
@@ -68,7 +45,7 @@ export function Files(props: Props) {
                 </Press>
               </Surface>
               <Room height={4} />
-              {isOpen(id) && (props.flat ? some.map((file) => <Row key={file.path} file={file} props={props} folder />) : <Level folder={treeOf(some)} depth={0} props={props} />)}
+              {isOpen(id) && (props.flat ? some.map((file) => <Row key={file.path} file={file} props={props} folder />) : <Tree files={some} props={props} />)}
             </Stack>
           )
         );
@@ -82,26 +59,24 @@ const Row = ({ file, props, inset, folder = false }: { key?: string; file: FileP
   <FileRow file={file} on={file.path === props.current} counts={props.counts} folder={folder} inset={inset} onPress={() => props.onPick(file.path)} />
 );
 
-function Level({ folder, depth, props }: { folder: Folder; depth: number; props: Props }) {
+function Tree({ files, props }: { files: readonly FilePatch[]; props: Props }) {
+  const at = new Map(files.map((file) => [file.path, file]));
   return (
     <Stack gap="none">
-      {inside(folder).map(({ at, folder: child, file }) => {
-        if (file) return <Row key={at} file={file} props={props} inset={depth * 18} />;
-        const id = `folder:${at}`;
+      {rowsOf(files, (path) => props.isOpen(`folder:${path}`)).map(({ path, name, depth, flattenedSegments, isExpanded }) => {
+        const file = at.get(path);
+        if (file) return <Row key={path} file={file} props={props} inset={depth * 18} />;
         return (
-          <Stack key={at} gap="none">
-            <Press label={at} variant="ghost" compact width="fill" a11y={{ role: "button", expanded: props.isOpen(id) }} onPress={() => props.onToggle(id, !props.isOpen(id))}>
-              <Stack direction="row" gap="none" align="center">
-                {depth > 0 && <Room width={depth * 18} />}
-                <Icon name={props.isOpen(id) ? "folderOpen" : "folder"} color="muted" />
-                <Room width={8} />
-                <Text size="sm" color="muted" truncate>{child!.name}</Text>
-                <Room width={8} />
-                <Caret open={props.isOpen(id)} />
-              </Stack>
-            </Press>
-            {props.isOpen(id) && <Level folder={child!} depth={depth + 1} props={props} />}
-          </Stack>
+          <Press key={path} label={path} variant="ghost" compact width="fill" a11y={{ role: "button", expanded: isExpanded }} onPress={() => props.onToggle(`folder:${path}`, !isExpanded)}>
+            <Stack direction="row" gap="none" align="center">
+              {depth > 0 && <Room width={depth * 18} />}
+              <Icon name={isExpanded ? "folderOpen" : "folder"} color="muted" />
+              <Room width={8} />
+              <Text size="sm" color="muted" truncate>{flattenedSegments?.map((segment) => segment.name).join("/") ?? name}</Text>
+              <Room width={8} />
+              <Caret open={isExpanded} />
+            </Stack>
+          </Press>
         );
       })}
     </Stack>

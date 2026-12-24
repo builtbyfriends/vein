@@ -1,62 +1,53 @@
 import { Divider, Stack, Surface, Text } from "doomed";
 import { Count } from "./bits";
+import { filesOf, type FilePatch, type Kind } from "./patch";
 
-export const MAX_LINES = 400;
+const MAX_LINES = 400;
 
-type Kind = "success" | "danger" | undefined;
+const COLORS = { add: "success", drop: "danger", same: undefined } as const;
+const SIGNS = { add: "+", drop: "-", same: " " } as const;
+
 interface Part {
   kind: Kind;
   lines: string[];
 }
-interface FileDiff {
-  path: string;
-  added: number;
-  removed: number;
-  parts: Part[];
-}
-
 /** Lines that changed in the same way are one part, which keeps long diffs fast. */
-export function filesOf(lines: readonly string[]): FileDiff[] {
-  const files: FileDiff[] = [];
-  let header = true;
-  for (const line of lines) {
-    if (line.startsWith("diff --git ")) {
-      files.push({ path: line.slice(line.lastIndexOf(" b/") + 3), added: 0, removed: 0, parts: [] });
-      header = true;
-      continue;
+function partsOf(file: FilePatch, most: number): Part[] {
+  const parts: Part[] = [];
+  let left = most;
+  for (const [index, { lines }] of file.hunks.entries()) {
+    if (index > 0 && left > 0) parts.push({ kind: "same", lines: ["⋯"] });
+    for (const { kind, text } of lines.slice(0, left)) {
+      const last = parts.at(-1);
+      if (last?.kind === kind) last.lines.push(SIGNS[kind] + text);
+      else parts.push({ kind, lines: [SIGNS[kind] + text] });
     }
-    const file = files.at(-1);
-    if (!file) continue;
-    if (line.startsWith("@@")) {
-      if (!header) file.parts.push({ kind: undefined, lines: ["⋯"] });
-      header = false;
-      continue;
-    }
-    if (header || line.startsWith("\\")) continue;
-    const kind: Kind = line.startsWith("+") ? "success" : line.startsWith("-") ? "danger" : undefined;
-    if (kind === "success") file.added++;
-    if (kind === "danger") file.removed++;
-    const last = file.parts.at(-1);
-    if (last && last.kind === kind) last.lines.push(line);
-    else file.parts.push({ kind, lines: [line] });
+    left = Math.max(0, left - lines.length);
   }
-  return files;
+  return parts;
 }
+const lengthOf = (file: FilePatch) => file.hunks.reduce((sum, { lines }) => sum + lines.length, 0);
 
 export function Diff({ text }: { text: string }) {
-  const lines = text.split("\n");
+  const files = filesOf(text);
+  let before = 0;
+  const shown = files.flatMap((file) => {
+    const left = MAX_LINES - before;
+    before += lengthOf(file);
+    return left > 0 ? [{ file, parts: partsOf(file, left) }] : [];
+  });
   return (
     <Stack gap="md" label="Diff">
-      {filesOf(lines.slice(0, MAX_LINES)).map((file) => (
+      {shown.map(({ file, parts }) => (
         <Surface key={file.path} label={file.path} padding="none" radius="md">
           <Stack gap="none">
             <Surface color="surface" padding="sm" radius="md" border="none">
               <Stack direction="row" start={<Text size="xs" mono weight="medium">{file.path}</Text>} end={<Count added={file.added} removed={file.removed} />} />
             </Surface>
             <Divider />
-            {file.parts.map((part, index) => (
-              <Surface key={index} color={part.kind ?? "surface"} padding="xs" radius="none" border="none">
-                <Text size="xs" mono color={part.kind ? "text" : "muted"}>{part.lines.join("\n")}</Text>
+            {parts.map((part, index) => (
+              <Surface key={index} color={COLORS[part.kind] ?? "surface"} padding="xs" radius="none" border="none">
+                <Text size="xs" mono color={part.kind === "same" ? "muted" : "text"}>{part.lines.join("\n")}</Text>
               </Surface>
             ))}
             {/* Keeps the last block clear of the round corners. */}
@@ -64,7 +55,7 @@ export function Diff({ text }: { text: string }) {
           </Stack>
         </Surface>
       ))}
-      {lines.length > MAX_LINES && <Text size="sm" color="muted">{`${lines.length - MAX_LINES} more lines. Clone the repo to read them.`}</Text>}
+      {before > MAX_LINES && <Text size="sm" color="muted">{`${before - MAX_LINES} more lines. Clone the repo to read them.`}</Text>}
     </Stack>
   );
 }
