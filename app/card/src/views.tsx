@@ -7,7 +7,7 @@ import { Bands } from "../../src/components/file";
 import { Mark, Tag } from "../../src/components/marks";
 import { filesOf } from "../../src/components/patch";
 import { Plain, Prose } from "../../src/components/prose";
-import { count } from "../../src/components/words";
+import { count, line } from "../../src/components/words";
 import type { Act, Block, Row } from "./blocks";
 
 type Said = Record<string, "sending" | "sent" | "copied" | "lost">;
@@ -53,10 +53,12 @@ function RowView({ id, row: { title, detail, look, log, acts }, open, said, onAc
           </Stack>
         }
       >
-        <Mark look={look} />
-        <Stack gap="none" width="fill">
-          <Text size="sm" truncate>{title}</Text>
-          <Text size="xs" color="muted" truncate>{detail ? `${look.label} · ${detail}` : look.label}</Text>
+        <Stack direction="row" gap="sm" width="fill" align="start">
+          <Mark look={look} />
+          <Stack gap="none" width="fill">
+            <Text size="sm" truncate>{title}</Text>
+            <Text size="xs" color="muted" truncate>{line(look.label, detail)}</Text>
+          </Stack>
         </Stack>
       </Stack>
       {log && isOpen && <Plain label={`Log of ${title}`}>{log}</Plain>}
@@ -169,15 +171,15 @@ function Facts({ block: { items } }: { block: Of<"facts"> }) {
 }
 
 function Table({ block: { columns, rows } }: { block: Of<"table"> }) {
-  const line = (cells: readonly string[], isHead: boolean) => (
+  const row = (cells: readonly string[], isHead: boolean) => (
     <Stack direction="row" gap="md">
       {cells.map((cell, index) => <Stack key={index} width="fill"><Text size={isHead ? "xs" : "sm"} color={isHead ? "muted" : undefined}>{cell || " "}</Text></Stack>)}
     </Stack>
   );
   return (
     <Stack gap="sm" label="Table">
-      {line(columns, true)}
-      {rows.map((row, index) => <Stack key={index} gap="sm"><Divider />{line(row, false)}</Stack>)}
+      {row(columns, true)}
+      {rows.map((cells, index) => <Stack key={index} gap="sm"><Divider />{row(cells, false)}</Stack>)}
     </Stack>
   );
 }

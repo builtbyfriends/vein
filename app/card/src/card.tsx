@@ -1,6 +1,6 @@
 // What Vein shows inside of a coding tool. It only knows what the tool gives it, and `bridge.ts` does the talking.
 import { Icon, Stack, Surface, Text, type Node, choice, feature, list, map, number, record, text } from "doomed";
-import { Tool } from "../../src/components/bits";
+import { Room, Tool } from "../../src/components/bits";
 import { Mark } from "../../src/components/marks";
 import { line } from "../../src/components/words";
 import type { Card as Shown } from "./blocks";
@@ -88,11 +88,15 @@ export const Card = feature("card", {
     const { title, detail, look, link, blocks } = JSON.parse(s.json) as Shown;
     return (
       <Sheet label={title}>
-        <Stack direction="row" gap="sm" align="center" end={<Tool label="Open in Vein" icon="link" onPress={() => a.visit({ url: link })} />}>
-          {look && <Mark look={look} />}
-          <Stack gap="none" width="fill">
-            <Text role="heading" weight="medium" truncate>{title}</Text>
-            <Text size="sm" color="muted" truncate>{line(look?.label, detail)}</Text>
+        <Stack gap="none">
+          {/* The icons are level with the title, and not with both lines. */}
+          <Stack direction="row" gap="sm" align="center" end={<Tool label="Open in Vein" icon="link" onPress={() => a.visit({ url: link })} />}>
+            {look && <Mark look={look} />}
+            <Stack width="fill"><Text role="heading" weight="medium" truncate>{title}</Text></Stack>
+          </Stack>
+          <Stack direction="row" gap="sm">
+            {look && <Room width={18} />}
+            <Stack width="fill"><Text size="sm" color="muted" truncate>{line(look?.label, detail)}</Text></Stack>
           </Stack>
         </Stack>
         {s.problem && (
