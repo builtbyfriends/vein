@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export PATH="/Users/zacknovosad/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-BWF_DIR="/Users/zacknovosad/Projects/bwf/buildwithfriends"
-DOOMED_CLI="/Users/zacknovosad/Projects/doomed/packages/doomed/cli/index.ts"
-RUNTIME_DIR="/Users/zacknovosad/Projects/vein/deploy/runtime"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+VEIN_DIR="${VEIN_DIR:-$(cd "$SCRIPT_DIR/../.." && pwd -P)}"
+RUNTIME_DIR="${VEIN_RUNTIME_DIR:-$VEIN_DIR/deploy/runtime}"
+BWF_DIR="${BWF_DIR:-$HOME/Projects/bwf/buildwithfriends}"
+DOOMED_CLI="${DOOMED_CLI:-$HOME/Projects/doomed/packages/doomed/cli/index.ts}"
+
+export PATH="$HOME/.local/share/vite-plus/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 
 cd "$BWF_DIR"
 exec bun "$DOOMED_CLI" server \
-  --host 127.0.0.1 \
-  --port 4000 \
+  --host "${DOOMED_HOST:-127.0.0.1}" \
+  --port "${DOOMED_PORT:-4000}" \
   --directory "$RUNTIME_DIR/updates" \
   --require-receipt

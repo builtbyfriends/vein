@@ -13,7 +13,7 @@ Optimistic branchless trunk, trustless cryptographic receipt verification, and c
 ## Dev Loop (Do-Confirm Before Shipping)
 Ensure `export PATH="$HOME/.blood/bin:$PATH"`:
 1. `blood check` — fast `k2`-cached typecheck (`ok: check`).
-2. `blood test` — run unit, formal `pkg/verify`, loopback HTTP+SQLite, and `S1`–`S17` specs (note: `SIM2` replays live `bwf/opencode` commits).
+2. `blood test` — run unit, formal `pkg/verify`, loopback HTTP+SQLite, and `S1`–`S26` specs (`SIM2` uses a portable fixture or `$VEIN_SIM2_REPO`).
 3. Rebuild standalone binaries when `cli/` or `server/` changes:
    - `blood build vein_cli.main -o bin/vein`
    - `blood build vein_server.main -o bin/vein-server`

@@ -40,7 +40,7 @@ blood build vein_harness.main -o bin/vein-sim
 ./bin/vein-sim chaos --commits 24 --agents 4 --batch-size 5 --fault-pct 30 --seed 42
 
 # 2. Replay real commit cadence, domain mix, and file-overlap collisions from a Git repo
-./bin/vein-sim replay --repo /Users/zacknovosad/Projects/bwf/opencode --ref origin/dev --last 25 --batch-size 5 --fault-pct 20 --seed 7
+./bin/vein-sim replay --repo "$HOME/Projects/bwf/opencode" --ref origin/dev --last 25 --batch-size 5 --fault-pct 20 --seed 7
 
 # Optional flags:
 #   --keep ./sim-out   Preserve origin.git, vein.sqlite, and agent checkouts for inspection
@@ -53,7 +53,7 @@ blood build vein_harness.main -o bin/vein-sim
 ```sh
 # 1. Create a local bare mirror & Ed25519 signing key (keeps your real repo untouched)
 mkdir -p .vein-local
-git clone --bare --single-branch --branch dev /Users/zacknovosad/Projects/bwf/opencode .vein-local/origin.git
+git clone --bare --single-branch --branch dev "$HOME/Projects/bwf/opencode" .vein-local/origin.git
 ssh-keygen -q -t ed25519 -N "" -f .vein-local/dev_key
 echo "dev@vein.local $(cat .vein-local/dev_key.pub)" > .vein-local/allowed_signers
 

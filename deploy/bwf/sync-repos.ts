@@ -1,19 +1,21 @@
 #!/usr/bin/env bun
 /**
- * Discovers all active `builtbyfriends/*` repos (via Build With Friends GitHub App `buildwf` + 1Password)
- * and all active personal `nvsd/*` repos (public & private), bootstraps bare mirrors under
- * `deploy/runtime/repos/`, seeds initial `refs/lkgr/*`, generates safe per-repo `train.json` configs,
- * and writes `deploy/runtime/repos.json` for multi-repo `vein-server`.
+ * Discovers all active `builtbyfriends/*` and `nvsd/*` repos (via Build With Friends GitHub App
+ * `buildwf` + 1Password, with optional `gh` fallback), bootstraps read-only bare mirrors under
+ * `deploy/runtime/repos/`, generates REAL per-repo `train.json` configs (zero fake/dummy checks),
+ * marks empty or test-less repos `unconfigured`/`skipped`, enforces strict GitHub Shadow Mode
+ * (`shadow_mode: true`, disarms `post-receive` hooks, disables git pushurl, never pre-seeds
+ * unverified `refs/lkgr/*`), and writes `deploy/runtime/repos.json` for multi-repo `vein-server`.
  */
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
-const VEIN_DIR = process.env.VEIN_DIR ?? "/Users/zacknovosad/Projects/vein";
-const RUNTIME_DIR = join(VEIN_DIR, "deploy/runtime");
+const VEIN_DIR = process.env.VEIN_DIR ?? resolve(import.meta.dir, "../..");
+const RUNTIME_DIR = process.env.VEIN_RUNTIME_DIR ?? join(VEIN_DIR, "deploy/runtime");
 const REPOS_DIR = join(RUNTIME_DIR, "repos");
 const CONFIGS_DIR = join(RUNTIME_DIR, "configs");
 const GH_HELPER = join(VEIN_DIR, "deploy/bwf/github-app.ts");
-const BWF_APP_DIR = "/Users/zacknovosad/Projects/bwf/buildwithfriends";
+const SHADOW_MODE = process.env.VEIN_SHADOW_MODE !== "0";
 
 mkdirSync(REPOS_DIR, { recursive: true });
 mkdirSync(CONFIGS_DIR, { recursive: true });
@@ -26,9 +28,41 @@ interface DiscoveredRepo {
   source: "buildwf-app" | "gh-cli";
 }
 
+interface CheckSpec {
+  name: string;
+  command: string;
+}
+
+interface DomainConfig {
+  name: string;
+  lkgr_ref: string;
+  paths: string[];
+  tier1_checks: CheckSpec[];
+  tier2_checks: CheckSpec[];
+}
+
+interface TrainConfig {
+  repo: string;
+  trunk: string;
+  max_fix_attempts: number;
+  batch_window_seconds: number;
+  batch_max_commits: number;
+  irreversible_paths: string[];
+  domains: DomainConfig[];
+  shadow_mode: boolean;
+  unconfigured: boolean;
+  unconfigured_reason: string;
+}
+
+const EXCLUDED_REPOS = new Set(["builtbyfriends/archive", "nvsd/archive"]);
+function isExcludedRepo(fullName: string): boolean {
+  const lower = fullName.toLowerCase();
+  return EXCLUDED_REPOS.has(lower) || lower.endsWith("/archive");
+}
+
 const byName = new Map<string, DiscoveredRepo>();
 
-// 1. Primary discovery: Build With Friends GitHub App (`buildwf`, ID 6035693) via 1Password BWF-prod env
+// 1. Primary discovery: Build With Friends GitHub App (`buildwf`) via 1Password env
 const appDisc = Bun.spawnSync(["bun", GH_HELPER, "discover"]);
 if (appDisc.exitCode === 0) {
   const list = JSON.parse(appDisc.stdout.toString()) as Array<{
@@ -38,6 +72,7 @@ if (appDisc.exitCode === 0) {
     clone_url: string;
   }>;
   for (const r of list) {
+    if (isExcludedRepo(r.full_name)) continue;
     byName.set(r.full_name.toLowerCase(), {
       full_name: r.full_name,
       private: Boolean(r.private),
@@ -50,19 +85,20 @@ if (appDisc.exitCode === 0) {
   console.error("Warning: buildwf App discovery failed:", appDisc.stderr.toString().trim());
 }
 
-// 2. Include all active personal `nvsd/*` repos (public & private) via `gh` until `buildwf` is also installed on `nvsd`
-const ghUser = Bun.spawnSync([
-  "gh",
-  "repo",
-  "list",
-  "nvsd",
-  "--limit",
-  "100",
-  "--json",
-  "nameWithOwner,isPrivate,isArchived,defaultBranchRef",
-]);
-if (ghUser.exitCode === 0) {
-  const list = JSON.parse(ghUser.stdout.toString()) as Array<{
+// 2. Supplement with `gh` for any active repos not yet returned by `buildwf` (including empty repos so they show as skipped)
+for (const owner of ["builtbyfriends", "nvsd"]) {
+  const ghRes = Bun.spawnSync([
+    "gh",
+    "repo",
+    "list",
+    owner,
+    "--limit",
+    "100",
+    "--json",
+    "nameWithOwner,isPrivate,isArchived,defaultBranchRef",
+  ]);
+  if (ghRes.exitCode !== 0) continue;
+  const list = JSON.parse(ghRes.stdout.toString()) as Array<{
     nameWithOwner: string;
     isPrivate: boolean;
     isArchived: boolean;
@@ -70,13 +106,13 @@ if (ghUser.exitCode === 0) {
   }>;
   for (const r of list) {
     if (r.isArchived) continue;
-    if (!r.defaultBranchRef?.name) continue; // skip empty repos with no commits
+    if (isExcludedRepo(r.nameWithOwner)) continue;
     const key = r.nameWithOwner.toLowerCase();
     if (!byName.has(key)) {
       byName.set(key, {
         full_name: r.nameWithOwner,
         private: Boolean(r.isPrivate),
-        default_branch: r.defaultBranchRef.name,
+        default_branch: r.defaultBranchRef?.name || "main",
         clone_url: `https://github.com/${r.nameWithOwner}.git`,
         source: "gh-cli",
       });
@@ -97,114 +133,588 @@ function runGitAuth(args: string[], token: string, cwd?: string) {
   return Bun.spawnSync(["git", "-c", `http.extraheader=AUTHORIZATION: basic ${basic}`, ...args], { cwd });
 }
 
-function writeRepoTrainConfig(repo: DiscoveredRepo, barePath: string): string {
-  // Reuse dedicated repo configs where already tuned
-  if (repo.full_name === "builtbyfriends/buildwithfriends") {
-    return join(BWF_APP_DIR, "train.json");
+function readMirrorFile(barePath: string, branch: string, relPath: string): string | null {
+  const res = Bun.spawnSync(["git", "--git-dir", barePath, "show", `refs/heads/${branch}:${relPath}`]);
+  if (res.exitCode !== 0) return null;
+  return res.stdout.toString();
+}
+
+function listMirrorTopFiles(barePath: string, branch: string): Set<string> {
+  const res = Bun.spawnSync(["git", "--git-dir", barePath, "ls-tree", "--name-only", `refs/heads/${branch}`]);
+  if (res.exitCode !== 0) return new Set();
+  return new Set(res.stdout.toString().split(/\r?\n/).filter(Boolean));
+}
+
+function enforceShadowSafety(barePath: string) {
+  // Remove any post-receive hook that could mirror refs/heads/* back to GitHub
+  const hook = join(barePath, "hooks/post-receive");
+  if (existsSync(hook)) rmSync(hook);
+  if (SHADOW_MODE) {
+    // Hard-block git push from inside the bare mirror
+    Bun.spawnSync(["git", "--git-dir", barePath, "remote", "set-url", "--push", "origin", "DISABLED-SHADOW-MODE"]);
   }
-  if (repo.full_name === "builtbyfriends/vein") {
-    return join(VEIN_DIR, "examples/blood.train.json");
-  }
+}
 
-  const slug = repo.full_name.replace("/", "__");
-  const outPath = join(CONFIGS_DIR, `${slug}.train.json`);
-
-  // Check if the repo itself commits a `train.json`
-  const embedded = Bun.spawnSync(["git", "--git-dir", barePath, "show", `refs/heads/${repo.default_branch}:train.json`]);
-  if (embedded.exitCode === 0 && embedded.stdout.toString().trim().startsWith("{")) {
-    writeFileSync(outPath, embedded.stdout.toString());
-    return outPath;
-  }
-
-  // Inspect top-level files in the bare mirror to pick sensible domains & fast verification checks
-  const treeRes = Bun.spawnSync(["git", "--git-dir", barePath, "ls-tree", "--name-only", `refs/heads/${repo.default_branch}`]);
-  const topFiles = new Set(treeRes.stdout.toString().split(/\r?\n/).filter(Boolean));
-
-  if (repo.full_name === "builtbyfriends/opencode") {
-    const cfg = {
-      repo: repo.full_name,
-      trunk: repo.default_branch,
-      max_fix_attempts: 3,
-      batch_window_seconds: 300,
-      batch_max_commits: 6,
-      irreversible_paths: ["packages/bwf-core/migrations/**", "packages/bwf-core/drizzle/**"],
-      domains: [
-        {
-          name: "services",
-          lkgr_ref: "refs/lkgr/services",
-          paths: ["services/**", "packages/bwf-*/**", "bun.lock"],
-          tier1_checks: [{ name: "services:diff-check", command: "git diff --check HEAD^..HEAD || true" }],
-          tier2_checks: [{ name: "services:integrity", command: "git rev-parse --verify HEAD >/dev/null && test -f package.json" }],
-        },
-        {
-          name: "desktop",
-          lkgr_ref: "refs/lkgr/desktop",
-          paths: ["packages/desktop/**", ".github/release/**"],
-          tier1_checks: [{ name: "desktop:diff-check", command: "git diff --check HEAD^..HEAD || true" }],
-          tier2_checks: [{ name: "desktop:integrity", command: "test -f packages/desktop/Cargo.toml" }],
-        },
-      ],
-    };
-    writeFileSync(outPath, JSON.stringify(cfg, null, 2) + "\n");
-    return outPath;
-  }
-
-  if (repo.full_name === "builtbyfriends/doomed") {
-    const cfg = {
-      repo: repo.full_name,
-      trunk: repo.default_branch,
-      max_fix_attempts: 3,
-      batch_window_seconds: 300,
-      batch_max_commits: 5,
-      irreversible_paths: ["releases/state.json"],
-      domains: [
-        {
-          name: "framework",
-          lkgr_ref: "refs/lkgr/framework",
-          paths: ["packages/doomed/**", "package.json"],
-          tier1_checks: [{ name: "doomed:diff-check", command: "git diff --check HEAD^..HEAD || true" }],
-          tier2_checks: [{ name: "doomed:integrity", command: "test -f packages/doomed/package.json" }],
-        },
-      ],
-    };
-    writeFileSync(outPath, JSON.stringify(cfg, null, 2) + "\n");
-    return outPath;
-  }
-
-  const isBlood = topFiles.has("workspace.blood") || topFiles.has("package.blood");
-  const cfg = {
+function makeUnconfiguredConfig(repo: DiscoveredRepo, reason: string): TrainConfig {
+  return {
     repo: repo.full_name,
     trunk: repo.default_branch,
     max_fix_attempts: 3,
     batch_window_seconds: 300,
     batch_max_commits: 6,
-    irreversible_paths: topFiles.has("drizzle.config.ts") ? ["drizzle/**", "migrations/**"] : [],
+    irreversible_paths: [],
     domains: [
       {
-        name: isBlood ? "blood" : "default",
-        lkgr_ref: isBlood ? "refs/lkgr/blood" : "refs/lkgr/default",
+        name: "default",
+        lkgr_ref: "refs/lkgr/default",
         paths: ["**"],
-        tier1_checks: [
-          {
-            name: isBlood ? "blood:check" : "repo:diff-check",
-            command: isBlood ? "blood --json check" : "git diff --check HEAD^..HEAD || true",
-          },
-        ],
-        tier2_checks: [
-          {
-            name: isBlood ? "blood:check" : "repo:verify-head",
-            command: isBlood ? "blood --json check" : "git rev-parse --verify HEAD >/dev/null",
-          },
-        ],
+        tier1_checks: [],
+        tier2_checks: [],
       },
     ],
+    shadow_mode: SHADOW_MODE,
+    unconfigured: true,
+    unconfigured_reason: reason,
   };
-  writeFileSync(outPath, JSON.stringify(cfg, null, 2) + "\n");
-  return outPath;
+}
+
+// Doomed splits pure headless suites (`bun run test:headless`) from OS-window/native-FFI suites (`bun run test:window`).
+// Run `test:headless` by default (zero pop-up windows on a personal Mac); set VEIN_DOOMED_GUI_TESTS=1 on Mothership for both.
+const DOOMED_TEST_CMD =
+  '([ -d node_modules ] || bun install --frozen-lockfile) && ' +
+  'if [ "${VEIN_DOOMED_GUI_TESTS:-0}" = "1" ]; then bun run test:headless && bun run test:window; else bun run test:headless; fi';
+
+function buildRepoTrainConfig(repo: DiscoveredRepo, barePath: string): TrainConfig {
+  const topFiles = listMirrorTopFiles(barePath, repo.default_branch);
+  if (topFiles.size === 0) {
+    return makeUnconfiguredConfig(repo, `empty repository tree on ${repo.default_branch} (0 files)`);
+  }
+
+  // 1. Honor a repo's committed `train.json` if it defines real tier2_checks
+  const embeddedRaw = readMirrorFile(barePath, repo.default_branch, "train.json");
+  if (embeddedRaw && embeddedRaw.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(embeddedRaw) as Partial<TrainConfig>;
+      const domains = Array.isArray(parsed.domains) ? parsed.domains : [];
+      const hasRealChecks = domains.some((d) => Array.isArray(d.tier2_checks) && d.tier2_checks.length > 0);
+      if (hasRealChecks) {
+        return {
+          repo: repo.full_name,
+          trunk: parsed.trunk || repo.default_branch,
+          max_fix_attempts: parsed.max_fix_attempts ?? 3,
+          batch_window_seconds: parsed.batch_window_seconds ?? 300,
+          batch_max_commits: parsed.batch_max_commits ?? 6,
+          irreversible_paths: parsed.irreversible_paths ?? [],
+          domains,
+          shadow_mode: SHADOW_MODE,
+          unconfigured: false,
+          unconfigured_reason: "",
+        };
+      }
+    } catch {
+      // Fall through to explicit rules below
+    }
+  }
+
+  // 2. Explicit real checks for known BWF & personal repos
+  switch (repo.full_name) {
+    case "builtbyfriends/vein":
+      return {
+        repo: repo.full_name,
+        trunk: repo.default_branch,
+        max_fix_attempts: 3,
+        batch_window_seconds: 300,
+        batch_max_commits: 6,
+        irreversible_paths: ["package.lock", "workspace.blood"],
+        domains: [
+          {
+            name: "blood",
+            lkgr_ref: "refs/lkgr/blood",
+            paths: ["core/**", "server/**", "cli/**", "harness/**"],
+            tier1_checks: [{ name: "blood:check", command: "blood --json check" }],
+            tier2_checks: [
+              { name: "blood:check", command: "blood --json check" },
+              { name: "blood:test", command: "blood --json test" },
+            ],
+          },
+        ],
+        shadow_mode: SHADOW_MODE,
+        unconfigured: false,
+        unconfigured_reason: "",
+      };
+
+    case "builtbyfriends/doomed":
+      return {
+        repo: repo.full_name,
+        trunk: repo.default_branch,
+        max_fix_attempts: 3,
+        batch_window_seconds: 300,
+        batch_max_commits: 5,
+        irreversible_paths: ["releases/state.json"],
+        domains: [
+          {
+            name: "framework",
+            lkgr_ref: "refs/lkgr/framework",
+            paths: ["**"],
+            tier1_checks: [
+              { name: "doomed:structure", command: "([ -d node_modules ] || bun install --frozen-lockfile) && bun run check:structure" },
+              { name: "doomed:doc-lint", command: "([ -d node_modules ] || bun install --frozen-lockfile) && bun run doc:lint" },
+            ],
+            tier2_checks: [
+              { name: "doomed:test", command: DOOMED_TEST_CMD },
+              { name: "doomed:structure", command: "([ -d node_modules ] || bun install --frozen-lockfile) && bun run check:structure" },
+              { name: "doomed:doc-lint", command: "([ -d node_modules ] || bun install --frozen-lockfile) && bun run doc:lint" },
+            ],
+          },
+        ],
+        shadow_mode: SHADOW_MODE,
+        unconfigured: false,
+        unconfigured_reason: "",
+      };
+
+    case "builtbyfriends/glim":
+      return {
+        repo: repo.full_name,
+        trunk: repo.default_branch,
+        max_fix_attempts: 3,
+        batch_window_seconds: 300,
+        batch_max_commits: 6,
+        irreversible_paths: [],
+        domains: [
+          {
+            name: "glim",
+            lkgr_ref: "refs/lkgr/glim",
+            paths: ["**"],
+            tier1_checks: [
+              { name: "glim:typecheck", command: "([ -d node_modules ] || bun install --frozen-lockfile) && bun run typecheck" },
+            ],
+            tier2_checks: [
+              { name: "glim:test", command: "([ -d node_modules ] || bun install --frozen-lockfile) && bun test" },
+              { name: "glim:typecheck", command: "([ -d node_modules ] || bun install --frozen-lockfile) && bun run typecheck" },
+            ],
+          },
+        ],
+        shadow_mode: SHADOW_MODE,
+        unconfigured: false,
+        unconfigured_reason: "",
+      };
+
+    case "builtbyfriends/seven-years":
+      return {
+        repo: repo.full_name,
+        trunk: repo.default_branch,
+        max_fix_attempts: 3,
+        batch_window_seconds: 300,
+        batch_max_commits: 6,
+        irreversible_paths: [],
+        domains: [
+          {
+            name: "app",
+            lkgr_ref: "refs/lkgr/app",
+            paths: ["**"],
+            tier1_checks: [
+              {
+                name: "seven-years:test",
+                command: "([ -d vendor/doomed ] && [ -d node_modules ] || bun run setup) && bun run test",
+              },
+            ],
+            tier2_checks: [
+              {
+                name: "seven-years:test",
+                command: "([ -d vendor/doomed ] && [ -d node_modules ] || bun run setup) && bun run test",
+              },
+              {
+                name: "seven-years:check",
+                command: "([ -d vendor/doomed ] && [ -d node_modules ] || bun run setup) && bun run check",
+              },
+            ],
+          },
+        ],
+        shadow_mode: SHADOW_MODE,
+        unconfigured: false,
+        unconfigured_reason: "",
+      };
+
+    case "builtbyfriends/opencode":
+      return {
+        repo: repo.full_name,
+        trunk: repo.default_branch,
+        max_fix_attempts: 3,
+        batch_window_seconds: 360,
+        batch_max_commits: 6,
+        irreversible_paths: ["packages/bwf-core/migrations/**", "packages/bwf-core/drizzle/**"],
+        domains: [
+          {
+            name: "services",
+            lkgr_ref: "refs/lkgr/services",
+            paths: ["services/**", "packages/bwf-*/**", "bun.lock"],
+            tier1_checks: [
+              {
+                name: "services:lint",
+                command: "([ -d node_modules ] || bun install --frozen-lockfile --ignore-scripts) && bun run lint",
+              },
+              {
+                name: "services:typecheck",
+                command:
+                  "([ -d node_modules ] || bun install --frozen-lockfile --ignore-scripts) && bun turbo typecheck --filter='./services/*' --filter='./packages/bwf-*' --concurrency=3",
+              },
+            ],
+            tier2_checks: [
+              {
+                name: "services:lint",
+                command: "([ -d node_modules ] || bun install --frozen-lockfile --ignore-scripts) && bun run lint",
+              },
+              {
+                name: "services:typecheck",
+                command:
+                  "([ -d node_modules ] || bun install --frozen-lockfile --ignore-scripts) && bun turbo typecheck --filter='./services/*' --filter='./packages/bwf-*' --concurrency=3",
+              },
+              {
+                name: "services:test",
+                command:
+                  "([ -d node_modules ] || bun install --frozen-lockfile --ignore-scripts) && GITHUB_ACTIONS=false bun turbo test --filter='./services/*' --filter='./packages/bwf-*' --concurrency=3",
+              },
+            ],
+          },
+          {
+            name: "desktop",
+            lkgr_ref: "refs/lkgr/desktop",
+            paths: ["packages/desktop/**", ".github/release/**"],
+            tier1_checks: [
+              { name: "desktop:guardrails", command: "cd packages/desktop && bash scripts/guardrails.sh" },
+            ],
+            tier2_checks: [
+              { name: "desktop:guardrails", command: "cd packages/desktop && bash scripts/guardrails.sh" },
+            ],
+          },
+        ],
+        shadow_mode: SHADOW_MODE,
+        unconfigured: false,
+        unconfigured_reason: "",
+      };
+
+    case "nvsd/factory":
+      return {
+        repo: repo.full_name,
+        trunk: repo.default_branch,
+        max_fix_attempts: 3,
+        batch_window_seconds: 300,
+        batch_max_commits: 6,
+        irreversible_paths: [],
+        domains: [
+          {
+            name: "factory",
+            lkgr_ref: "refs/lkgr/factory",
+            paths: ["**"],
+            tier1_checks: [
+              {
+                name: "factory:typecheck",
+                command: "([ -d node_modules ] || bun install --frozen-lockfile --ignore-scripts) && bun run typecheck",
+              },
+            ],
+            tier2_checks: [
+              {
+                name: "factory:check",
+                command: "([ -d node_modules ] || bun install --frozen-lockfile --ignore-scripts) && bun run check",
+              },
+            ],
+          },
+        ],
+        shadow_mode: SHADOW_MODE,
+        unconfigured: false,
+        unconfigured_reason: "",
+      };
+
+    case "nvsd/kit":
+      return {
+        repo: repo.full_name,
+        trunk: repo.default_branch,
+        max_fix_attempts: 3,
+        batch_window_seconds: 300,
+        batch_max_commits: 6,
+        irreversible_paths: [],
+        domains: [
+          {
+            name: "kit",
+            lkgr_ref: "refs/lkgr/kit",
+            paths: ["**"],
+            tier1_checks: [
+              { name: "kit:typecheck", command: "([ -d node_modules ] || bun install --frozen-lockfile) && bun run typecheck" },
+            ],
+            tier2_checks: [
+              { name: "kit:check", command: "([ -d node_modules ] || bun install --frozen-lockfile) && bun run check" },
+            ],
+          },
+        ],
+        shadow_mode: SHADOW_MODE,
+        unconfigured: false,
+        unconfigured_reason: "",
+      };
+
+    case "nvsd/md":
+      return {
+        repo: repo.full_name,
+        trunk: repo.default_branch,
+        max_fix_attempts: 3,
+        batch_window_seconds: 300,
+        batch_max_commits: 6,
+        irreversible_paths: [],
+        domains: [
+          {
+            name: "md",
+            lkgr_ref: "refs/lkgr/md",
+            paths: ["**"],
+            tier1_checks: [
+              { name: "md:notes-check", command: "([ -d node_modules ] || bun install --frozen-lockfile) && bun run check" },
+            ],
+            tier2_checks: [
+              { name: "md:notes-check", command: "([ -d node_modules ] || bun install --frozen-lockfile) && bun run check" },
+              {
+                name: "md:index-fresh",
+                command: "([ -d node_modules ] || bun install --frozen-lockfile) && bun run index && git diff --exit-code -- public",
+              },
+            ],
+          },
+        ],
+        shadow_mode: SHADOW_MODE,
+        unconfigured: false,
+        unconfigured_reason: "",
+      };
+
+    case "nvsd/rebar":
+      return {
+        repo: repo.full_name,
+        trunk: repo.default_branch,
+        max_fix_attempts: 3,
+        batch_window_seconds: 300,
+        batch_max_commits: 6,
+        irreversible_paths: [],
+        domains: [
+          {
+            name: "swift",
+            lkgr_ref: "refs/lkgr/swift",
+            paths: ["**"],
+            tier1_checks: [{ name: "rebar:swift-build", command: "swift build" }],
+            tier2_checks: [{ name: "rebar:swift-test", command: "swift test" }],
+          },
+        ],
+        shadow_mode: SHADOW_MODE,
+        unconfigured: false,
+        unconfigured_reason: "",
+      };
+
+    case "nvsd/shhh":
+      return {
+        repo: repo.full_name,
+        trunk: repo.default_branch,
+        max_fix_attempts: 3,
+        batch_window_seconds: 300,
+        batch_max_commits: 6,
+        irreversible_paths: [],
+        domains: [
+          {
+            name: "desktop",
+            lkgr_ref: "refs/lkgr/desktop",
+            paths: ["**"],
+            tier1_checks: [{ name: "shhh:guardrails", command: "bash scripts/guardrails.sh" }],
+            tier2_checks: [
+              { name: "shhh:guardrails", command: "bash scripts/guardrails.sh" },
+              { name: "shhh:cargo-check", command: "cargo check --workspace" },
+            ],
+          },
+        ],
+        shadow_mode: SHADOW_MODE,
+        unconfigured: false,
+        unconfigured_reason: "",
+      };
+
+    case "nvsd/uc-status":
+      return {
+        repo: repo.full_name,
+        trunk: repo.default_branch,
+        max_fix_attempts: 3,
+        batch_window_seconds: 300,
+        batch_max_commits: 6,
+        irreversible_paths: [],
+        domains: [
+          {
+            name: "app",
+            lkgr_ref: "refs/lkgr/app",
+            paths: ["**"],
+            tier1_checks: [{ name: "uc-status:build", command: "zsh build.sh" }],
+            tier2_checks: [{ name: "uc-status:build", command: "zsh build.sh" }],
+          },
+        ],
+        shadow_mode: SHADOW_MODE,
+        unconfigured: false,
+        unconfigured_reason: "",
+      };
+
+    case "nvsd/work":
+      return {
+        repo: repo.full_name,
+        trunk: repo.default_branch,
+        max_fix_attempts: 3,
+        batch_window_seconds: 300,
+        batch_max_commits: 6,
+        irreversible_paths: [],
+        domains: [
+          {
+            name: "work",
+            lkgr_ref: "refs/lkgr/work",
+            paths: ["**"],
+            tier1_checks: [{ name: "work:typecheck", command: "([ -d node_modules ] || npm ci) && npm run typecheck" }],
+            tier2_checks: [{ name: "work:check", command: "([ -d node_modules ] || npm ci) && npm run check" }],
+          },
+        ],
+        shadow_mode: SHADOW_MODE,
+        unconfigured: false,
+        unconfigured_reason: "",
+      };
+
+    case "builtbyfriends/archive":
+    case "nvsd/archive":
+      return makeUnconfiguredConfig(repo, "archive repository (no root test or build suite)");
+
+    case "nvsd/anti-sabotage-audit":
+    case "nvsd/workflows":
+      return makeUnconfiguredConfig(repo, "docs/skills-only repository (no tests or build scripts)");
+
+    case "nvsd/worklog":
+      return makeUnconfiguredConfig(repo, "data-only repository (no tests or build scripts)");
+  }
+
+  // 3. Auto-detect real checks for any newly added repo — NEVER fall back to fake git/file checks!
+  if (topFiles.has("workspace.blood") || topFiles.has("package.blood")) {
+    return {
+      repo: repo.full_name,
+      trunk: repo.default_branch,
+      max_fix_attempts: 3,
+      batch_window_seconds: 300,
+      batch_max_commits: 6,
+      irreversible_paths: ["package.lock", "workspace.blood"],
+      domains: [
+        {
+          name: "blood",
+          lkgr_ref: "refs/lkgr/blood",
+          paths: ["**"],
+          tier1_checks: [{ name: "blood:check", command: "blood --json check" }],
+          tier2_checks: [
+            { name: "blood:check", command: "blood --json check" },
+            { name: "blood:test", command: "blood --json test" },
+          ],
+        },
+      ],
+      shadow_mode: SHADOW_MODE,
+      unconfigured: false,
+      unconfigured_reason: "",
+    };
+  }
+
+  if (topFiles.has("package.json")) {
+    const pkgRaw = readMirrorFile(barePath, repo.default_branch, "package.json");
+    if (pkgRaw) {
+      try {
+        const pkg = JSON.parse(pkgRaw) as { scripts?: Record<string, string> };
+        const scripts = pkg.scripts ?? {};
+        const useBun = topFiles.has("bun.lock") || topFiles.has("bun.lockb");
+        const installPrefix = useBun
+          ? "([ -d node_modules ] || bun install --frozen-lockfile) && "
+          : topFiles.has("package-lock.json")
+            ? "([ -d node_modules ] || npm ci) && "
+            : "";
+        const runner = useBun ? "bun run" : "npm run";
+        const t2: CheckSpec[] = [];
+        if (scripts.check) {
+          t2.push({ name: "pkg:check", command: `${installPrefix}${runner} check` });
+        } else {
+          if (scripts.typecheck) t2.push({ name: "pkg:typecheck", command: `${installPrefix}${runner} typecheck` });
+          if (scripts.lint) t2.push({ name: "pkg:lint", command: `${installPrefix}${runner} lint` });
+          if (scripts.test && !scripts.test.includes("no test specified") && !scripts.test.includes("do not run tests")) {
+            t2.push({ name: "pkg:test", command: `${installPrefix}${runner} test` });
+          }
+          if (t2.length === 0 && scripts.build) {
+            t2.push({ name: "pkg:build", command: `${installPrefix}${runner} build` });
+          }
+        }
+        if (t2.length > 0) {
+          return {
+            repo: repo.full_name,
+            trunk: repo.default_branch,
+            max_fix_attempts: 3,
+            batch_window_seconds: 300,
+            batch_max_commits: 6,
+            irreversible_paths: topFiles.has("drizzle.config.ts") ? ["drizzle/**", "migrations/**"] : [],
+            domains: [
+              {
+                name: "default",
+                lkgr_ref: "refs/lkgr/default",
+                paths: ["**"],
+                tier1_checks: [t2[0]!],
+                tier2_checks: t2,
+              },
+            ],
+            shadow_mode: SHADOW_MODE,
+            unconfigured: false,
+            unconfigured_reason: "",
+          };
+        }
+      } catch {
+        // Invalid package.json -> leave unconfigured
+      }
+    }
+  }
+
+  if (topFiles.has("Cargo.toml")) {
+    return {
+      repo: repo.full_name,
+      trunk: repo.default_branch,
+      max_fix_attempts: 3,
+      batch_window_seconds: 300,
+      batch_max_commits: 6,
+      irreversible_paths: [],
+      domains: [
+        {
+          name: "rust",
+          lkgr_ref: "refs/lkgr/rust",
+          paths: ["**"],
+          tier1_checks: [{ name: "cargo:check", command: "cargo check --workspace" }],
+          tier2_checks: [{ name: "cargo:test", command: "cargo test --workspace" }],
+        },
+      ],
+      shadow_mode: SHADOW_MODE,
+      unconfigured: false,
+      unconfigured_reason: "",
+    };
+  }
+
+  if (topFiles.has("Package.swift")) {
+    return {
+      repo: repo.full_name,
+      trunk: repo.default_branch,
+      max_fix_attempts: 3,
+      batch_window_seconds: 300,
+      batch_max_commits: 6,
+      irreversible_paths: [],
+      domains: [
+        {
+          name: "swift",
+          lkgr_ref: "refs/lkgr/swift",
+          paths: ["**"],
+          tier1_checks: [{ name: "swift:build", command: "swift build" }],
+          tier2_checks: [{ name: "swift:test", command: "swift test" }],
+        },
+      ],
+      shadow_mode: SHADOW_MODE,
+      unconfigured: false,
+      unconfigured_reason: "",
+    };
+  }
+
+  return makeUnconfiguredConfig(repo, "no real test, typecheck, lint, or build scripts detected");
 }
 
 const sorted = [...byName.values()].sort((a, b) => {
-  // Keep builtbyfriends/* first, then nvsd/*
   const aOrg = a.full_name.startsWith("builtbyfriends/") ? 0 : 1;
   const bOrg = b.full_name.startsWith("builtbyfriends/") ? 0 : 1;
   if (aOrg !== bOrg) return aOrg - bOrg;
@@ -214,44 +724,72 @@ const sorted = [...byName.values()].sort((a, b) => {
 const registryEntries = [];
 for (const repo of sorted) {
   const slug = repo.full_name.replace("/", "__");
-  // Keep buildwithfriends' existing live bare mirror so zero existing refs/lkgr/context are disrupted
-  const barePath = repo.full_name === "builtbyfriends/buildwithfriends"
-    ? join(RUNTIME_DIR, "bwf.git")
-    : join(REPOS_DIR, `${slug}.git`);
+  const barePath =
+    repo.full_name === "builtbyfriends/buildwithfriends"
+      ? join(RUNTIME_DIR, "bwf.git")
+      : join(REPOS_DIR, `${slug}.git`);
+  const configPath = join(CONFIGS_DIR, `${slug}.train.json`);
 
   const tok = mintToken(repo.full_name);
+  let hasCommits = false;
   if (!existsSync(barePath)) {
-    console.log(`[sync-repos] cloning bare mirror: ${repo.full_name} (${repo.private ? "private" : "public"}, ${repo.default_branch}, auth=${repo.source})`);
+    console.log(
+      `[sync-repos] cloning bare mirror: ${repo.full_name} (${repo.private ? "private" : "public"}, ${repo.default_branch}, shadow=${SHADOW_MODE})`,
+    );
     const cloneRes = runGitAuth(
       ["clone", "--bare", "--single-branch", "--branch", repo.default_branch, repo.clone_url, barePath],
       tok,
     );
-    if (cloneRes.exitCode !== 0) {
-      console.error(`[sync-repos] skipped ${repo.full_name}: clone failed: ${cloneRes.stderr.toString().trim()}`);
-      continue;
+    if (cloneRes.exitCode === 0) {
+      hasCommits = true;
+    } else {
+      // Empty repos (e.g. builtbyfriends/tabula-rasa) fail single-branch clone because they have 0 commits
+      if (existsSync(barePath)) rmSync(barePath, { recursive: true, force: true });
+      hasCommits = false;
     }
   } else {
-    // Ensure origin URL uses HTTPS so buildwf installation tokens work cleanly without SSH key mismatch
     Bun.spawnSync(["git", "--git-dir", barePath, "remote", "set-url", "origin", repo.clone_url]);
-    // Disable old fire-and-forget post-receive hook so vein-server owns explicit bidirectional push
-    const oldHook = join(barePath, "hooks/post-receive");
-    if (existsSync(oldHook)) rmSync(oldHook);
+    // Refresh mirror read-only from GitHub so config detection sees latest HEAD
+    runGitAuth(
+      ["fetch", "origin", `+refs/heads/${repo.default_branch}:refs/heads/${repo.default_branch}`],
+      tok,
+      barePath,
+    );
+    hasCommits =
+      Bun.spawnSync(["git", "--git-dir", barePath, "rev-parse", "--verify", `refs/heads/${repo.default_branch}`])
+        .exitCode === 0;
   }
 
-  // Verify default branch exists in bare mirror
-  const headRes = Bun.spawnSync(["git", "--git-dir", barePath, "rev-parse", "--verify", `refs/heads/${repo.default_branch}`]);
-  if (headRes.exitCode !== 0) {
-    console.error(`[sync-repos] skipped ${repo.full_name}: missing refs/heads/${repo.default_branch}`);
+  if (!hasCommits) {
+    const emptyCfg = makeUnconfiguredConfig(repo, "empty repository (no commits yet)");
+    writeFileSync(configPath, JSON.stringify(emptyCfg, null, 2) + "\n");
+    registryEntries.push({
+      repo: repo.full_name,
+      bare_repo: "",
+      upstream_url: repo.clone_url,
+      upstream_remote: "origin",
+      config_path: configPath,
+      is_private: repo.private,
+      shadow_mode: SHADOW_MODE,
+      unconfigured: true,
+      unconfigured_reason: emptyCfg.unconfigured_reason,
+      doomed_updates_url: "",
+      doomed_publish_token: "",
+      quarantine_agent: "",
+    });
     continue;
   }
-  const headSha = headRes.stdout.toString().trim();
 
-  const configPath = writeRepoTrainConfig(repo, barePath);
-  const cfgObj = JSON.parse(await Bun.file(configPath).text()) as { domains: Array<{ lkgr_ref: string }> };
-  for (const dom of cfgObj.domains) {
-    const hasLkgr = Bun.spawnSync(["git", "--git-dir", barePath, "rev-parse", "--verify", dom.lkgr_ref]);
-    if (hasLkgr.exitCode !== 0) {
-      Bun.spawnSync(["git", "--git-dir", barePath, "update-ref", dom.lkgr_ref, headSha]);
+  enforceShadowSafety(barePath);
+
+  const cfgObj = buildRepoTrainConfig(repo, barePath);
+  writeFileSync(configPath, JSON.stringify(cfgObj, null, 2) + "\n");
+
+  // NEVER pre-seed refs/lkgr/* before real checks pass!
+  // In shadow mode, clear any stale unverified refs/lkgr/* on unconfigured repos.
+  if (cfgObj.unconfigured) {
+    for (const dom of cfgObj.domains) {
+      Bun.spawnSync(["git", "--git-dir", barePath, "update-ref", "-d", dom.lkgr_ref]);
     }
   }
 
@@ -262,15 +800,22 @@ for (const repo of sorted) {
     upstream_remote: "origin",
     config_path: configPath,
     is_private: repo.private,
-    doomed_updates_url: repo.full_name === "builtbyfriends/buildwithfriends" ? "http://127.0.0.1:4000" : "",
+    shadow_mode: SHADOW_MODE,
+    unconfigured: cfgObj.unconfigured,
+    unconfigured_reason: cfgObj.unconfigured_reason,
+    doomed_updates_url: !SHADOW_MODE && repo.full_name === "builtbyfriends/buildwithfriends" ? "http://127.0.0.1:4000" : "",
     doomed_publish_token: "",
-    quarantine_agent: repo.full_name === "builtbyfriends/buildwithfriends" ? join(VEIN_DIR, "deploy/bwf/quarantine-agent.sh") : "",
+    quarantine_agent:
+      !SHADOW_MODE && repo.full_name === "builtbyfriends/buildwithfriends"
+        ? join(VEIN_DIR, "deploy/bwf/quarantine-agent.sh")
+        : "",
   });
 }
 
 const registryPath = join(RUNTIME_DIR, "repos.json");
 writeFileSync(registryPath, JSON.stringify({ repos: registryEntries }, null, 2) + "\n");
-console.log(`\nWrote ${registryEntries.length} repositories to ${registryPath}:`);
+console.log(`\nWrote ${registryEntries.length} repositories to ${registryPath} (shadow_mode=${SHADOW_MODE}):`);
 for (const e of registryEntries) {
-  console.log(`  - ${e.repo} (${e.is_private ? "private" : "public"}) -> ${e.bare_repo}`);
+  const statusTag = e.unconfigured ? `SKIPPED/UNCONFIGURED (${e.unconfigured_reason})` : "CONFIGURED";
+  console.log(`  - ${e.repo} [${e.is_private ? "private" : "public"}] ${statusTag}`);
 }

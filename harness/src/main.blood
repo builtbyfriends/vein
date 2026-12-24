@@ -57,7 +57,8 @@ priv fn run_with_dir(work_dir: str, is_replay: bool, args: Vec<str>) -> u8 needs
         provide { sql.sqlite.Open(db_path, .{}) } {
             vein_server.init_schema()?
             let report = if is_replay {
-                let repo = sim_flag(args, "--repo", "/Users/zacknovosad/Projects/bwf/opencode")
+                let default_repo = std.sys.Env.var("VEIN_REPLAY_REPO") ?? "."
+                let repo = sim_flag(args, "--repo", default_repo)
                 let source_ref = sim_flag(args, "--ref", "origin/dev")
                 let last_n = sim_flag_u64(args, "--last", 25u64)
                 let batch_size = sim_flag_u64(args, "--batch-size", 6u64)
