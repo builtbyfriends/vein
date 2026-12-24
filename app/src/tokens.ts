@@ -31,7 +31,7 @@ export const design: Design = {
     text: color(0x2f2f31, 0xe2e3e5),
     muted: color(0x5b5c5e, 0x949597),
     contrast: color(0x1b1b1b, 0xffffff),
-    // Linear's light accent is a little paler. White isn't readable on that one.
+    // Linear's own light accent is 0x6d78d5. White isn't readable on it, so this one is darker.
     accent: color(0x5e69c1, 0x5e69d1),
     // These are close to Linear's, and a little stronger where they have to be to stay readable on a selected row.
     info: color(0x3a59cf, 0x7a88ff),
