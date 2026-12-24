@@ -32,10 +32,14 @@ export class Keys {
     this.db.run("CREATE TABLE IF NOT EXISTS landings (repo TEXT NOT NULL, bundle_id TEXT NOT NULL, agent TEXT NOT NULL, PRIMARY KEY (repo, bundle_id))");
   }
 
-  /** Returns the key. It can't be shown again, because the hub only keeps its hash. */
-  addAgent(name: string): string {
+  checkName(name: string): void {
     if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(name)) throw new Error("An agent's name has up to 40 lowercase letters, numbers, and dashes");
     if (name === this.person.toLowerCase()) throw new Error("That is the person's name");
+  }
+
+  /** Returns the key. It can't be shown again, because the hub only keeps its hash. */
+  addAgent(name: string): string {
+    this.checkName(name);
     const key = `vein_agent_${secret()}`;
     this.db.run("INSERT INTO agents (name, key_hash) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET key_hash = excluded.key_hash, revoked = 0", [name, hash(key).toHex()]);
     return key;

@@ -15,6 +15,7 @@ test("paths are seen from the file that names them, also with odd characters", (
   expect(beside("/srv/vein/hub.json", "repos/a b%20#1.git")).toBe("/srv/vein/repos/a b%20#1.git");
   expect(beside("/srv/vein/hub.json", "../shop.git")).toBe("/srv/shop.git");
   expect(beside("/srv/vein/hub.json", "/data/shop.git")).toBe("/data/shop.git");
+  expect(join("", "data")).toBe("data");
 });
 
 test("folders with odd names can be made and removed", async () => {

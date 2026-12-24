@@ -1,5 +1,5 @@
 // Folders, paths and arguments, with nothing but Bun.
-export const join = (...parts: string[]) => normal(parts.join("/"));
+export const join = (...parts: string[]) => normal(parts.filter(Boolean).join("/"));
 const normal = (path: string) => (path.startsWith("/") ? resolve(path) : path);
 
 /** The whole path, seen from the current folder. */

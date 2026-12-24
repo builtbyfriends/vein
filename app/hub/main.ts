@@ -34,8 +34,14 @@ try {
       const signer = values.signer && (await Bun.file(values.signer).text()).trim();
       if (signer && !/^(ssh|ecdsa|sk)-\S+ \S+/.test(signer)) throw new Error(`${values.signer} isn't an SSH public key`);
       if (signer && !config.veinServer) throw new Error('Set "veinServer" in hub.json first. A vein-server that you run yourself has its own list of keys');
+      keys.checkName(name);
+      // Before the key, so that a file that can't be written leaves the agent as it was.
+      if (signer) {
+        const file = config.veinServer!.allowedSigners;
+        const { exitCode } = await Bun.$`echo ${`${name}@vein ${signer.split(/\s+/).slice(0, 2).join(" ")}`} >> ${file}`.nothrow().quiet();
+        if (exitCode !== 0) throw new Error(`Can't write to ${file}, so ${name} has no new key`);
+      }
       console.log(keys.addAgent(name));
-      if (signer) await Bun.$`echo ${`${name}@vein ${signer.split(/\s+/).slice(0, 2).join(" ")}`} >> ${config.veinServer!.allowedSigners}`;
       console.error(`This is ${name}'s key. It won't show again. An older key for ${name} no longer works.`);
     } else if (command === "agent" && verb === "revoke" && name) {
       if (!keys.revokeAgent(name)) throw new Error(`There is no agent ${name}`);
