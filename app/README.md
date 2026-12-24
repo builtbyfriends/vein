@@ -68,6 +68,51 @@ vein land --server http://127.0.0.1:4300/as/$VEIN_KEY/r/doomed --config train.js
 - A change to one of the repo's `irreversible_paths` doesn't land until the person says so. That covers exactly that edit, also after a rebase.
 - An agent can't answer questions, park or drop changes, or send in central checks.
 
+## In Cursor, VS Code, Codex and other coding tools
+
+These tools have GitHub built in, and their GitHub buttons can't point at Vein. So Vein comes to them as an MCP server, and its tools show cards in the chat ([MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview)):
+
+| Tool | What the person sees |
+| --- | --- |
+| `show_change` | How a change is doing, its checks with their logs, findings, and the code of each file |
+| `show_work` | What needs them, open changes, tasks to start, and what landed |
+| `ask_human`, `show_question` | A question with its options |
+| `show_view` | A card that the agent puts together from text, facts, tables, bars, buttons, and any of the above |
+
+- "Fix it", "Start" and the options of a question write to the chat, as the person. What lets a change land is only decided in Vein, because the hub can't tell a card from the agent that opened it.
+- A card stays up to date while something in it can change. What it says about changes, checks, tasks and questions comes from the hub, also in a card that an agent puts together.
+- Tools without cards get the same as text.
+
+Add an agent with `bun run hub agent add <name>`, put its key in `VEIN_AUTH`, and connect to `/mcp`. Before version 3.37, Cursor doesn't read variables whose names end in `_KEY`.
+
+```jsonc
+// Cursor: ~/.cursor/mcp.json
+{ "mcpServers": { "vein": { "url": "http://127.0.0.1:4300/mcp", "headers": { "Authorization": "Bearer ${env:VEIN_AUTH}" } } } }
+
+// VS Code: .vscode/mcp.json, and turn on chat.mcp.apps.enabled for the cards
+{ "servers": { "vein": { "type": "http", "url": "http://127.0.0.1:4300/mcp", "headers": { "Authorization": "Bearer ${env:VEIN_AUTH}" } } } }
+```
+
+```toml
+# Codex: ~/.codex/config.toml
+[features]
+apps = true
+enable_mcp_apps = true
+
+[mcp_servers.vein]
+url = "http://127.0.0.1:4300/mcp"
+bearer_token_env_var = "VEIN_AUTH"
+```
+
+```sh
+# Claude Code, which shows text in the terminal
+claude mcp add --transport http vein http://127.0.0.1:4300/mcp --header "Authorization: Bearer $VEIN_AUTH"
+```
+
+Conductor takes MCP servers in its settings, and shows text as far as we know. claude.ai needs OAuth and a public address, which the hub doesn't have.
+
+`bun run demo` prints a key to try this with. `bun run web` builds the cards too.
+
 ## The desktop app
 
 `VEIN_HUB_URL=https://… bun run dmg` makes a Mac app that talks to that hub.

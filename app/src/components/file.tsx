@@ -92,7 +92,8 @@ export function FileCard(props: CardProps) {
   );
 }
 
-function Bands(props: CardProps) {
+/** The code of a file, without its name. */
+export function Bands(props: Omit<CardProps, "folded" | "isRead" | "id">) {
   const { file, files, bands, look, isOpen, hands, target, back, near } = props;
   let y = props.top + TOP;
   return (
@@ -169,7 +170,7 @@ function Bands(props: CardProps) {
   );
 }
 
-function ThreadCard({ thread, props }: { key?: string; thread: Thread; props: CardProps }) {
+function ThreadCard({ thread, props }: { key?: string; thread: Thread; props: Omit<CardProps, "folded" | "isRead" | "id"> }) {
   const { finding, said } = thread;
   const { file, isOpen, hands, drafts, look } = props;
   const open = isOpen(thread.id);

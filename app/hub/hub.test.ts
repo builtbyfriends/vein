@@ -153,6 +153,112 @@ test("MCP clients get the same operations", async () => {
   expect((await post("/mcp", ada, { jsonrpc: "2.0", method: "notifications/initialized" })).status).toBe(202);
 });
 
+/** What a tool shows to the person. */
+const shown = async (key: string, name: string, input: unknown = {}) => {
+  const response = await post("/mcp", key, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: input } });
+  return ((await response.json()) as any).result;
+};
+const blockOf = (result: any, kind: string, title?: string) => result.structuredContent.blocks.find((one: any) => one.kind === kind && (title === undefined || one.title === title));
+
+test("tools for coding find the card, and which tools have one", async () => {
+  const ask = async (method: string, params = {}) => ((await (await post("/mcp", ada, { jsonrpc: "2.0", id: 1, method, params })).json()) as any).result;
+  expect((await ask("initialize")).capabilities.extensions["io.modelcontextprotocol/ui"].mimeTypes).toEqual(["text/html;profile=mcp-app"]);
+  const { tools } = await ask("tools/list");
+  const uiOf = (name: string) => tools.find((tool: any) => tool.name === name)._meta?.ui;
+  for (const name of ["ask_human", "show_change", "show_work", "show_question", "show_view"]) expect(uiOf(name)).toEqual({ resourceUri: "ui://vein/card.html" });
+  expect(uiOf("get_change")).toBeUndefined();
+  expect(uiOf("read_patch")).toEqual({ visibility: ["app"] });
+  const { contents: [page] } = await ask("resources/read", { uri: (await ask("resources/list")).resources[0].uri });
+  expect(page).toMatchObject({ uri: "ui://vein/card.html", mimeType: "text/html;profile=mcp-app" });
+  expect(page.text).toStartWith("<!doctype html>");
+});
+
+test("the version of MCP without a handshake works, and its headers have to match", async () => {
+  const send = (method: string, params: object, headers: Record<string, string>, version = "2026-07-28") =>
+    fetch(`${running.url}/mcp`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ada}`, "MCP-Protocol-Version": version, ...headers },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { ...params, _meta: { "io.modelcontextprotocol/protocolVersion": version } } }),
+    });
+  const read = async (response: Response) => (await response.json()) as any;
+  const found = await read(await send("server/discover", {}, { "Mcp-Method": "server/discover" }));
+  expect(found.result).toMatchObject({ resultType: "complete", supportedVersions: ["2026-07-28"] });
+  const who = await read(await send("tools/call", { name: "whoami" }, { "Mcp-Method": "tools/call", "Mcp-Name": `=?base64?${btoa("whoami")}?=` }));
+  expect(who.result).toMatchObject({ resultType: "complete", content: [{ type: "text" }] });
+
+  const wrong = await send("tools/call", { name: "whoami" }, { "Mcp-Method": "tools/call", "Mcp-Name": "list_tasks" });
+  expect([wrong.status, (await read(wrong)).error.code]).toEqual([400, -32020]);
+  const newer = await send("tools/list", {}, { "Mcp-Method": "tools/list" }, "2030-01-01");
+  expect([newer.status, (await read(newer)).error]).toMatchObject([400, { code: -32022, data: { supported: ["2026-07-28"] } }]);
+  expect((await send("ping", {}, { "Mcp-Method": "ping" })).status).toBe(404);
+});
+
+test("a card shows how a change does, and the code of a file when someone opens it", async () => {
+  const { bundle_id: id } = await land(ada, { "api/shipping.ts": "export const free = 5000;\n" }, "Ship for free over 50", { domain: "api" });
+  await settled(() => Boolean(change(id)));
+  const first = await shown(ada, "show_change", { change: id });
+  expect(first.structuredContent).toMatchObject({ title: "Ship for free over 50", look: { label: "Checking" }, live: true, link: `http://hub.example/changes/${id}`, again: { name: "show_change", arguments: { change: id } } });
+  expect(blockOf(first, "files").items).toEqual([{ path: "api/shipping.ts", added: 1, removed: 0, isNew: true, isGone: false }]);
+  expect(JSON.stringify(first)).not.toContain("free = 5000");
+  expect((await shown(ada, "read_patch", { change: id, path: "api/shipping.ts" })).structuredContent.diff).toContain("+export const free = 5000;");
+  expect((await shown(ada, "read_patch", { change: id, path: "api/cart.ts" })).isError).toBe(true);
+
+  await shop.engine.tick();
+  await running.mirror.readAll();
+  const after = await shown(ada, "show_change", { change: id });
+  expect(after.structuredContent).toMatchObject({ look: { label: "Passed" }, live: false });
+  expect(blockOf(after, "rows", "Checks").items.map((row: any) => [row.title, row.look.label])).toEqual([["types", "Passed"], ["end-to-end", "Passed"]]);
+  // Tools without cards only get the text.
+  expect(JSON.parse(after.content[0].text)).toMatchObject({ status: "Passed", link: `http://hub.example/changes/${id}` });
+});
+
+test("a card can answer a plain question in the chat, but never let a change land", async () => {
+  const asked = await shown(ada, "ask_human", { question: "Which currency?", options: [{ label: "Dollars" }, { label: "Euros" }] });
+  const id = JSON.parse(asked.content[0].text).id;
+  expect(blockOf(asked, "question").options[1].act).toMatchObject({ does: "say", what: `My answer to “Which currency?” (${id}): Euros` });
+  await call(ada, "withdraw_question", { question: id });
+  expect((await shown(ada, "show_question", { question: id })).structuredContent).toMatchObject({ look: { label: "Closed" }, live: false });
+
+  await landHead(await edit(join(dir, "migration"), clone(ada), { "infra/migrations/002.sql": "DROP TABLE orders;\n" }), at(ada), { intent: "Drop orders", domain: "infra" });
+  const [approval] = decisions().filter(({ kind }) => kind === "approval");
+  const card = await shown(ada, "show_question", { question: approval!.id });
+  expect(blockOf(card, "question").options.map(({ act }: any) => act)).toEqual([undefined, undefined]);
+  expect(blockOf(card, "acts").items).toMatchObject([{ label: "Decide in Vein", does: "open" }]);
+});
+
+test("an agent puts a card together, and what it says about Vein's things comes from the hub", async () => {
+  const { body: task } = await call(ada, "create_task", { repo: "shop", title: "Free shipping" });
+  const view = await shown(ada, "show_view", {
+    title: "This week",
+    blocks: [
+      { type: "text", text: "Going **well**." },
+      { type: "bars", title: "Build time", unit: "s", items: [{ label: "Before", value: 90 }] },
+      { type: "tasks", repo: "shop", items: [{ title: "Made up" }] },
+      { type: "choices", items: ["Plan next week"] },
+    ],
+  });
+  expect(view.structuredContent).toMatchObject({ detail: "Put together by ada", live: true });
+  expect(blockOf(view, "bars").items).toEqual([{ label: "Before", value: 90, says: "90 s" }]);
+  const { items } = blockOf(view, "rows", "Tasks");
+  expect(items[0]).toMatchObject({ title: "Free shipping", acts: [{ label: "Start", does: "say" }] });
+  expect(items[0].acts[0].what).toContain(task.id);
+  expect(JSON.stringify(items)).not.toContain("Made up");
+
+  const refused = async (blocks: unknown) => (await shown(ada, "show_view", { title: "This week", blocks })).content[0].text;
+  expect(await refused([{ type: "html" }])).toStartWith('The "type" of each block must be one of text, facts');
+  expect(await refused([{ type: "constructor" }])).toStartWith('The "type" of each block');
+  expect(await refused([{ type: "table", columns: ["A", "B"], rows: [["1"]] }])).toBe("Each row of a table block must have as many cells as there are columns");
+  expect(await refused([{ type: "change", id: "no" }])).toBe("There is no change no");
+});
+
+test("the overview has what needs the person first", async () => {
+  await call(ada, "create_task", { repo: "shop", title: "Free shipping" });
+  await call(ada, "ask_human", { repo: "shop", question: "Which currency?" });
+  const { structuredContent: card } = await shown(bob, "show_work", { repo: "shop" });
+  expect(card.blocks.map(({ title }: any) => title).slice(0, 2)).toEqual(["Needs you", "Tasks"]);
+  expect((await shown(bob, "show_work", { repo: "no" })).isError).toBe(true);
+});
+
 test("Git can clone with a key, but can't push", async () => {
   expect((await sh(dir, ["git", "clone", "-q", `${running.url}/r/shop.git`, "no"], { GIT_TERMINAL_PROMPT: "0" })).code).not.toBe(0);
   const work = await edit(join(dir, "clone"), running.url.replace("//", `//ada:${ada}@`) + "/r/shop.git", { "api/new.ts": "export {};\n" });
