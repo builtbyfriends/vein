@@ -1,6 +1,6 @@
 // What the hub shares with every open window. People only write through these mutators.
 import { defineSync, flag, number, text } from "doomed";
-import { Agent, Change, Chapter, Check, Commit, Decision, Domain, Event, File, Finding, Note, Read, Repo, Task, Tree } from "./collections";
+import { Agent, Change, Chapter, Check, Commit, Decision, Domain, Event, File, Finding, Note, Place, Read, Repo, Task, Tree } from "./collections";
 
 export { CHANGE_STATES, DECISION_KINDS, PRIORITIES, TASK_STATUSES } from "./collections";
 export type { ChangeState, DecisionKind, TaskStatus } from "./collections";
@@ -22,6 +22,7 @@ export const sync = defineSync({
     decisions: Decision,
     agents: Agent,
     events: Event,
+    places: Place,
   },
   mutators: {
     /** `choice` is -1 for an answer in someone's own words, which is then in `note`. */

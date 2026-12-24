@@ -1,6 +1,7 @@
 // The shared state of the hub: the data that windows see, what people decide, and who is waiting for an answer.
 import { createSyncServer, reject, sqliteSyncBackend } from "doomed/server";
 import { sync } from "../src/sync";
+import { Access } from "./access";
 import type { HubConfig, RepoConfig } from "./config";
 import { Engine } from "./engine";
 import { fileAt } from "./git";
@@ -51,6 +52,7 @@ export interface NewEvent {
 export class Hub {
   readonly engines = new Map<string, Engine>();
   readonly server;
+  readonly access: Access | undefined;
   /** Changes whose vein-server is being told what a person decided. Its older state must not win meanwhile. */
   readonly settling = new Set<string>();
   /** Reads a repo again. The mirror sets this. */
@@ -69,14 +71,16 @@ export class Hub {
     const { sharedServer } = config;
     const shared = sharedServer && new SharedServer(sharedServer.url, Bun.env[sharedServer.tokenEnv] ?? "", sharedServer.every * 1000);
     for (const repo of config.repos) this.engines.set(repo.name, repo.shared ? new SharedEngine(shared!, repo.shared) : new Engine(repo.engine));
+    this.access = config.access && new Access(config.access, new URL(config.url).origin);
     const run = sync.mutators;
 
     this.server = createSyncServer(sync, {
       backend: sqliteSyncBackend(join(config.data, "sync.sqlite")),
       // Windows are for people. Agents use the API, so that they can't answer for a person.
-      authenticate: (_request, key) => {
+      authenticate: async (request, key) => {
         const caller = this.keys.caller(key);
-        return caller?.kind === "person" ? { actor: caller.name } : null;
+        if (caller) return caller.kind === "person" ? { actor: caller.name } : null;
+        return (await this.access?.person(request)) ? { actor: config.person } : null;
       },
       mutators: {
         refresh: (tx, _input, { actor }) => {

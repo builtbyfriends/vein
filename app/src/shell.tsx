@@ -49,7 +49,13 @@ export const Shell = feature("shell", {
         s.key = "";
       },
     },
-    signOut: { run: (_s, _, { sync }) => sync.signOut() },
+    signOut: {
+      run: (_s, _, { sync, db, ui }) => {
+        const url = db.places.get("hub")?.signOutUrl;
+        sync.signOut();
+        if (url) ui.openUrl(url);
+      },
+    },
   },
   view: (s, a, db, { Router, Review }) => {
     if (db.sync.status === "auth_required") {

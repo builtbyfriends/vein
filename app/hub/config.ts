@@ -21,6 +21,18 @@ export interface RepoConfig {
   askBeforeIrreversible?: boolean;
 }
 
+/** Cloudflare Access in front of the hub. */
+export interface AccessConfig {
+  /** Such as "https://example.cloudflareaccess.com". */
+  team: string;
+  /** The audience tag of the Access application for the app. */
+  audience: string;
+  /** The one of the application for /mcp. Without it, tools can only use an agent's key. */
+  toolsAudience?: string;
+  /** Who is `person`. Cloudflare checks this too, but a rule there is easily made too wide. */
+  emails: string[];
+}
+
 export interface HubConfig {
   /** What agents see as the name of whoever answers them. */
   person: string;
@@ -33,6 +45,8 @@ export interface HubConfig {
   /** How often to read each repo. */
   pollMs: number;
   repos: RepoConfig[];
+  /** Lets the person sign in with Cloudflare, as well as with the key. */
+  access?: AccessConfig;
   /** A vein-server that has many repos, and that something else runs. */
   sharedServer?: {
     url: string;
@@ -79,6 +93,19 @@ export async function loadConfig(file: string): Promise<HubConfig> {
   if (alone && !server?.command) throw new Error(`Set "veinServer" with a "command", so that the hub can run one for ${alone.name}`);
   if (new Set(repos.map((repo) => repo.name)).size !== repos.length) throw new Error("Two repos have the same name");
   const shared = raw.sharedServer && { url: raw.sharedServer.url.replace(/\/+$/, ""), tokenEnv: raw.sharedServer.tokenEnv ?? "VEIN_API_TOKEN", every: raw.sharedServer.every ?? 60 };
+  const access = raw.access && {
+    team: String(raw.access.team ?? "").replace(/\/+$/, ""),
+    audience: raw.access.audience,
+    toolsAudience: raw.access.toolsAudience,
+    emails: (raw.access.emails ?? []).map((email) => email.toLowerCase()),
+  };
+  if (access) {
+    if (!/^https:\/\/[^/]+$/.test(access.team)) throw new Error('"team" in "access" must be an address such as https://example.cloudflareaccess.com');
+    if (!access.audience || access.emails.length === 0) throw new Error('"access" needs an "audience" and "emails"');
+    // Otherwise a tool could sign in as the person, and answer its own questions.
+    if (access.toolsAudience === access.audience) throw new Error('"toolsAudience" must be a different Access application than "audience"');
+    if (!raw.url) throw new Error('Set "url" to the address that Cloudflare Access protects');
+  }
   const data = from(raw.data ?? ".vein-hub");
   return {
     person: raw.person ?? "Owner",
@@ -88,6 +115,7 @@ export async function loadConfig(file: string): Promise<HubConfig> {
     data,
     pollMs: raw.pollMs ?? 4000,
     repos: repos.map((repo) => ({ ...repo, git: from(repo.git), train: from(repo.train), engine: repo.shared ? shared!.url : (repo.engine ?? "").replace(/\/+$/, "") })),
+    access,
     sharedServer: shared,
     veinServer: server && {
       command: from(server.command),

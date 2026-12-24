@@ -45,6 +45,16 @@ export class Keys {
     return key;
   }
 
+  /** For tools that sign in without a key. Stays revoked if a person revoked it. */
+  addKeyless(name: string): void {
+    this.checkName(name);
+    this.db.run("INSERT OR IGNORE INTO agents (name, key_hash) VALUES (?, ?)", [name, hash(secret()).toHex()]);
+  }
+
+  isActive(name: string): boolean {
+    return this.agents().some((agent) => agent.name === name && !agent.revoked);
+  }
+
   revokeAgent(name: string): boolean {
     return this.db.run("UPDATE agents SET revoked = 1 WHERE name = ?", [name]).changes > 0;
   }
