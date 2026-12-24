@@ -146,7 +146,7 @@ export const operations: Record<string, Operation> = {
       const decision = hub.write((tx) =>
         hub.ask(
           tx,
-          { id: hub.id("ask"), kind: "question", repo: task?.repo ?? repo ?? "", taskId: task?.id ?? "", changeId: "", agent, question, context, options, recommended: options[recommended] ? recommended : -1 },
+          { id: hub.id("ask"), kind: "question", repo: task?.repo ?? repo ?? "", taskId: task?.id ?? "", changeId: "", agent, question, context, diff: "", options, recommended: options[recommended] ? recommended : -1 },
           "asked a question",
         ),
       );

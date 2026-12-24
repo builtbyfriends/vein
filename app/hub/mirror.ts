@@ -12,14 +12,14 @@ const DONE: readonly ChangeState[] = ["verified", "abandoned", "rejected"];
 const FOLLOW_EVERY_MS = 30_000;
 
 const NEWS: Partial<Record<ChangeState, string>> = {
-  verified: "passed the central checks",
-  quarantined: "failed the central checks, so Vein took it out",
-  fix_forward: "failed the central checks and can't be taken out, so releases wait for a fix",
-  fixing: "is being fixed",
-  re_queued: "was fixed and landed again",
-  needs_hil: "needs a person",
-  waiting: "is parked",
-  abandoned: "was dropped",
+  verified: "ran the central checks, and they passed",
+  quarantined: "took it off trunk, because the central checks failed",
+  fix_forward: "holds releases until this is fixed, because the central checks failed and it can't be taken out",
+  fixing: "sent it to an agent to fix",
+  re_queued: "put the fix on trunk",
+  needs_hil: "ran out of automatic fixes",
+  waiting: "parked it",
+  abandoned: "closed it for good",
 };
 
 interface Fresh {
@@ -204,7 +204,7 @@ export class Mirror {
     if (!old) this.hub.log(tx, { ...about, actor: change.agent, text: "landed a change" });
     if (old?.state === change.state) return;
     const news = NEWS[change.state];
-    if (news) this.hub.log(tx, { ...about, actor: "This change", text: news });
+    if (news) this.hub.log(tx, { ...about, actor: "Vein", text: news });
   }
 
   /** Keeps exactly one open question for a change that needs a person, and none for one that doesn't. */
@@ -222,7 +222,7 @@ export class Mirror {
         ? `It is still on trunk, because it can't be taken out cleanly. Releases of ${change.domain} wait until this is settled.`
         : "It is already off trunk, so nothing else is blocked.",
       `${change.attempts} of ${change.maxAttempts} automatic fixes were tried.`,
-      failure && `${failure.name} still fails:\n${failure.log.trim().split("\n").slice(-6).join("\n")}`,
+      failure && `${failure.name} still fails:\n\`\`\`\n${failure.log.trim().split("\n").slice(-6).join("\n")}\n\`\`\``,
     ];
     this.hub.ask(
       tx,
@@ -235,6 +235,7 @@ export class Mirror {
         agent: "",
         question: `What should happen with “${change.title}”?`,
         context: context.filter(Boolean).join("\n\n"),
+        diff: "",
         options: ESCALATION_OPTIONS,
         recommended: -1,
       },

@@ -206,7 +206,7 @@ export class Hub {
       const parts = [
         decision.note,
         `An earlier attempt at this was closed: change ${change.id}. Read it with get_change before you start.`,
-        failure && `${failure.name} failed with exit code ${failure.exitCode}:\n${failure.log}`,
+        failure && `${failure.name} failed with exit code ${failure.exitCode}:\n\`\`\`\n${failure.log.trim()}\n\`\`\``,
       ];
       const now = Date.now();
       tx.tasks.put({ id, repo: change.repo, title: change.title, body: parts.filter(Boolean).join("\n\n"), status: "open", agent: "", createdBy: this.config.person, createdAt: now, updatedAt: now });

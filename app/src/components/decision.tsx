@@ -1,7 +1,10 @@
-import { Input, Press, Stack, Surface, Text } from "doomed";
+import { Icon, Input, Press, Stack, Surface, Text } from "doomed";
 import type { DecisionKind } from "../sync";
-import { Tag } from "./tag";
-import { ago, kindLabel, line } from "./words";
+import { Diff } from "./diff";
+import { Fact } from "./frame";
+import { Tag, Who } from "./marks";
+import { Prose } from "./prose";
+import { ago, kindLook, line } from "./words";
 
 export interface Question {
   id: string;
@@ -12,61 +15,83 @@ export interface Question {
   context: string;
   options: readonly { label: string; consequence: string }[];
   recommended: number;
+  status: string;
+  answer: string;
+  note: string;
   askedAt: number;
+  answeredAt: number;
 }
 
-export function DecisionCard({ decision, now, note, about, onNote, onAnswer }: { decision: Question; now: number; note: string; about?: { label: string; onPress: () => void }; onNote: (note: string) => void; onAnswer: (choice: number) => void }) {
-  const { kind, options, question } = decision;
+interface Props {
+  decision: Question;
+  now: number;
+  note: string;
+  /** The change that this is about. */
+  diff: string;
+  about?: { label: string; onPress: () => void };
+  onNote: (note: string) => void;
+  onAnswer: (choice: number) => void;
+}
+
+export function DecisionDetail({ decision, now, note, diff, about, onNote, onAnswer }: Props) {
+  const { kind, options } = decision;
+  const own = kind === "question";
   return (
-    <Surface label={question} color="surface" border="strong">
+    <Stack gap="lg" label={decision.question}>
       <Stack gap="md">
-        <Stack
-          direction="row"
-          align="center"
-          start={<Text size="sm" color="muted">{line(decision.agent || "Vein", decision.repo, ago(now, decision.askedAt))}</Text>}
-          end={<Tag label={kindLabel[kind]} color={kind === "question" ? "info" : "warning"} />}
-        />
-        <Stack gap="sm">
-          <Text size="lg" role="heading">{question}</Text>
-          {decision.context && <Text>{decision.context}</Text>}
+        <Stack direction="row" gap="md" align="center">
+          <Tag label={kindLook[kind].label} tone={kindLook[kind].tone} />
+          <Who name={decision.agent || "Vein"} />
+          <Text color="muted">{line(decision.repo, ago(now, decision.askedAt))}</Text>
         </Stack>
-        {options.length > 0 && (
-          <Stack gap="sm" label="Options">
-            {options.map((option, index) => (
-              <Press key={index} label={option.label} variant="outline" width="fill" onPress={() => onAnswer(index)}>
-                <Stack
-                  direction="row"
-                  align="center"
-                  gap="md"
-                  start={
-                    <Stack gap="xs">
-                      <Text weight="bold">{option.label}</Text>
-                      {option.consequence && <Text size="sm" color="muted">{option.consequence}</Text>}
-                    </Stack>
-                  }
-                  end={index === decision.recommended && <Tag label="Recommended" color="info" />}
-                />
-              </Press>
-            ))}
-          </Stack>
-        )}
-        <Stack direction="row" gap="sm" align="center">
-          <Input
-            label={kind === "question" ? "Your own answer" : "Note for the agent"}
-            placeholder={kind === "question" ? (options.length > 0 ? "Answer in your own words, or add a note" : "Your answer") : "Add a note, if you like"}
-            width="fill"
-            value={note}
-            onChange={onNote}
-            onSubmit={kind === "question" ? () => onAnswer(-1) : undefined}
-          />
-          {kind === "question" && <Press label="Send" variant="outline" disabled={!note.trim()} onPress={() => onAnswer(-1)} />}
-        </Stack>
-        {about && (
-          <Stack direction="row">
-            <Press label={about.label} variant="ghost" compact onPress={about.onPress} />
-          </Stack>
-        )}
+        <Text size="xl" role="heading">{decision.question}</Text>
+        {decision.context && <Prose>{decision.context}</Prose>}
       </Stack>
-    </Surface>
+      {decision.status === "answered" ? (
+        <Surface color="surfaceHigh" border="none" label="Your answer">
+          <Stack gap="xs">
+            <Text size="sm" color="muted">{line("You answered", ago(now, decision.answeredAt))}</Text>
+            <Text weight="medium">{decision.answer}</Text>
+            {decision.note && decision.note !== decision.answer && <Text>{decision.note}</Text>}
+          </Stack>
+        </Surface>
+      ) : (
+        <Stack gap="sm">
+          {options.map((option, index) => (
+            <Press key={index} label={option.label} variant="outline" radius="md" width="fill" onPress={() => onAnswer(index)}>
+              <Stack direction="row" gap="sm">
+                <Stack gap="xs" width="fill">
+                  <Text weight="medium">{option.label}</Text>
+                  {option.consequence && <Text color="muted">{option.consequence}</Text>}
+                </Stack>
+                {index === decision.recommended && <Tag label="Recommended" tone="muted" />}
+                <Icon name="chevronRight" color="muted" />
+              </Stack>
+            </Press>
+          ))}
+          <Stack direction="row" gap="sm">
+            <Input
+              label={own ? "Your own answer" : "Note for the agent"}
+              placeholder={own ? (options.length > 0 ? "Or answer in your own words" : "Your answer") : "Add a note first, if you like"}
+              width="fill"
+              value={note}
+              onChange={onNote}
+              onSubmit={own ? () => onAnswer(-1) : undefined}
+            />
+            {own && <Press label="Send" color="accent" disabled={!note.trim()} onPress={() => onAnswer(-1)} />}
+          </Stack>
+        </Stack>
+      )}
+      {diff && (
+        <Fact label="What it changes">
+          <Diff text={diff} />
+        </Fact>
+      )}
+      {about && (
+        <Stack direction="row">
+          <Press label={about.label} variant="outline" compact onPress={about.onPress} />
+        </Stack>
+      )}
+    </Stack>
   );
 }

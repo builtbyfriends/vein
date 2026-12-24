@@ -1,4 +1,6 @@
 import { Stack, Text } from "doomed";
+import { Face } from "./marks";
+import { Prose } from "./prose";
 import { ago, line } from "./words";
 
 export interface Entry {
@@ -10,13 +12,19 @@ export interface Entry {
 }
 
 /** What happened, in the order that it is given. */
-export function Timeline({ entries, now, label, short = false }: { entries: readonly Entry[]; now: number; label: string; short?: boolean }) {
+export function Timeline({ entries, now, label }: { entries: readonly Entry[]; now: number; label: string }) {
   return (
     <Stack gap="md" label={label}>
       {entries.map((entry) => (
-        <Stack key={entry.id} gap="xs">
-          <Text size="sm" color="muted">{line(`${entry.actor} ${entry.text}`, ago(now, entry.at))}</Text>
-          {entry.body && <Text maxLines={short ? 2 : undefined}>{entry.body}</Text>}
+        <Stack key={entry.id} direction="row" gap="sm">
+          <Face name={entry.actor} />
+          <Stack gap="xs" width="fill">
+            <Stack direction="row" gap="xs">
+              <Text weight="medium">{entry.actor}</Text>
+              <Text color="muted">{line(entry.text, ago(now, entry.at))}</Text>
+            </Stack>
+            {entry.body && <Prose>{entry.body}</Prose>}
+          </Stack>
         </Stack>
       ))}
     </Stack>

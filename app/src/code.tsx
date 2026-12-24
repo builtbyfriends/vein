@@ -1,8 +1,8 @@
 // A repository's files on trunk, and how to get them.
-import { Banner, Input, Press, Section, Stack, Text, feature, map, matchPath, text } from "doomed";
-import { Plain } from "./components/log";
-import { Nothing, Page } from "./components/page";
-import { Tag } from "./components/tag";
+import { Banner, Icon, Input, Press, Scroll, Stack, Surface, Text, feature, map, matchPath, text } from "doomed";
+import { Column, Fact, Nothing, Page } from "./components/frame";
+import { Tag } from "./components/marks";
+import { Plain, Prose } from "./components/prose";
 import { count, line } from "./components/words";
 import { Router } from "./router";
 import { sync } from "./sync";
@@ -58,7 +58,7 @@ export const Code = feature("code", {
   view: (s, a, db, { Router }) => {
     const id = matchPath("/code/:repo", Router.state.path)?.params.repo ?? "";
     const repo = db.repos.get(id);
-    if (!repo) return <Page title="No such repository" detail="The hub serves the repositories in its hub.json." />;
+    if (!repo) return <Page title="No such repository"><Column label="File"><Nothing title="This repository isn't here" detail="The hub serves the repositories in its hub.json." /></Column></Page>;
 
     const paths = (db.trees.get(id)?.paths ?? "").split("\n").filter(Boolean);
     const more = db.trees.get(id)?.more ?? 0;
@@ -72,57 +72,83 @@ export const Code = feature("code", {
     const parent = folder.split("/").slice(0, -2).map((part) => `${part}/`).join("");
     const domains = db.domains.by("byRepo", id);
     return (
-      <Page wide title={id} detail={line(repo.description, repo.trunk, repo.headSha.slice(0, 10))}>
-        {repo.problem && <Banner title="The hub can't read this repository" message={repo.problem} color="danger" />}
-        {!repo.problem && !repo.engineOnline && <Banner title="Nothing can land here now" message="Its vein-server doesn't answer. You can still read and clone the code." color="warning" />}
-        {repo.upstream && <Banner title="Not the same as upstream" message={repo.upstream} color="warning" />}
-        <Stack direction="row" gap="sm" align="center">
-          <Text size="sm" mono>{repo.cloneUrl}</Text>
-          <Press label="Copy address" variant="outline" compact onPress={() => a.copy({ value: repo.cloneUrl })} />
-        </Stack>
-        {domains.length > 0 && (
-          <Stack direction="row" gap="md" label="Areas">
+      <Page
+        title={id}
+        action={
+          <Stack direction="row" gap="sm" align="center" label="Domains">
             {domains.map((domain) => (
               <Tag
                 key={domain.id}
                 label={`${domain.name}: ${domain.broken > 0 ? `${domain.broken} in trouble` : domain.pending > 0 ? `checking ${domain.pending}` : "good"}`}
-                color={domain.broken > 0 ? "danger" : domain.pending > 0 ? "info" : "success"}
+                tone={domain.broken > 0 ? "danger" : domain.pending > 0 ? "info" : "success"}
               />
             ))}
+            <Press label="Copy clone address" variant="outline" compact onPress={() => a.copy({ value: repo.cloneUrl })} />
           </Stack>
-        )}
-        <Stack gap="sm">
-          <Input label="Find a file" placeholder="Find a file" width="fill" value={s.query} onChange={(query) => a.search({ query })} />
-          {folder && !query && (
-            <Stack direction="row" gap="sm" align="center">
-              <Press label="Up" variant="outline" compact onPress={() => a.enter({ repo: id, folder: parent })} />
-              <Text mono size="sm">{folder}</Text>
+        }
+      >
+        <Stack direction="row" gap="none" height="fill">
+          <Surface label="Browse" color="surface" width="sidebar" maxWidth={280} height="fill" padding="sm" radius="none" border="none">
+            <Stack gap="sm" height="fill">
+              <Input label="Find a file" placeholder="Find a file" width="fill" value={s.query} onChange={(query) => a.search({ query })} />
+              {folder && !query && (
+                <Press label="Up" variant="ghost" compact width="fill" onPress={() => a.enter({ repo: id, folder: parent })}>
+                  <Stack direction="row" gap="sm" align="center">
+                    <Icon name="back" color="muted" />
+                    <Text color="muted">{folder}</Text>
+                  </Stack>
+                </Press>
+              )}
+              <Scroll label="Files" height="fill">
+                <Stack gap="none">
+                {names.slice(0, MOST).map((path) => (
+                  <Press
+                    key={path}
+                    label={path}
+                    variant="ghost"
+                    compact
+                    width="fill"
+                    selected={path === shown}
+                    onPress={() => (path.endsWith("/") ? a.enter({ repo: id, folder: path }) : a.read({ repo: id, path }))}
+                  >
+                    <Stack direction="row" gap="sm">
+                      <Icon name={path.endsWith("/") ? "chevronRight" : "file"} color="muted" />
+                      <Stack width="fill"><Text truncate>{(query ? path : path.slice(folder.length)).replace(/\/$/, "")}</Text></Stack>
+                    </Stack>
+                  </Press>
+                ))}
+                </Stack>
+                {names.length === 0 && <Text color="muted">{query ? "No file has that name." : "There are no files here."}</Text>}
+                {names.length > MOST && <Text color="muted">{`${count(names.length - MOST, "more file")}. Search to find one.`}</Text>}
+                {more > 0 && <Text color="muted">{`This list leaves out ${count(more, "file")}. Clone the repository to see them.`}</Text>}
+              </Scroll>
             </Stack>
-          )}
-          <Stack divided gap="none" label="Files">
-            {names.slice(0, MOST).map((path) => (
-              <Press
-                key={path}
-                label={path}
-                variant="ghost"
-                compact
-                width="fill"
-                selected={path === openPath}
-                onPress={() => (path.endsWith("/") ? a.enter({ repo: id, folder: path }) : a.read({ repo: id, path }))}
-              >
-                <Text mono size="sm">{query ? path : path.slice(folder.length)}</Text>
-              </Press>
-            ))}
-          </Stack>
-          {names.length === 0 && <Nothing>{query ? "No file has that name." : "There are no files here."}</Nothing>}
-          {names.length > MOST && <Nothing>{`${count(names.length - MOST, "more file")}. Search to find one.`}</Nothing>}
-          {more > 0 && <Nothing>{`This list leaves out ${count(more, "file")}. Clone the repository to see them.`}</Nothing>}
+          </Surface>
+          <Column label="File" width={860}>
+            {repo.problem && <Banner title="The hub can't read this repository" message={repo.problem} color="danger" />}
+            {!repo.problem && !repo.engineOnline && <Banner title="Nothing can land here now" message="Its vein-server doesn't answer. You can still read and clone the code." color="warning" />}
+            {repo.upstream && <Banner title="Not the same as upstream" message={repo.upstream} color="warning" />}
+            {!openPath && (
+              <Stack gap="xs">
+                <Text size="xl" role="heading">{id}</Text>
+                <Text color="muted">{line(repo.description, repo.trunk, repo.headSha.slice(0, 10))}</Text>
+              </Stack>
+            )}
+            {shown ? (
+              <Fact label={shown}>
+                {!file?.content ? (
+                  <Text color="muted">{file?.note || (file ? "This file is empty." : "Opening…")}</Text>
+                ) : /\.(md|markdown)$/i.test(shown) ? (
+                  <Stack label="File contents"><Prose>{file.content}</Prose></Stack>
+                ) : (
+                  <Plain label="File contents">{file.content}</Plain>
+                )}
+              </Fact>
+            ) : (
+              <Text color="muted">Pick a file to read it.</Text>
+            )}
+          </Column>
         </Stack>
-        {shown && (
-          <Section title={shown}>
-            {file?.content ? <Plain label="File contents">{file.content}</Plain> : <Nothing>{file?.note || (file ? "This file is empty." : "Opening…")}</Nothing>}
-          </Section>
-        )}
       </Page>
     );
   },

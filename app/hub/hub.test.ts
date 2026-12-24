@@ -164,6 +164,7 @@ test("a change that can't be undone waits for a person, and a different edit ask
   const [approval] = decisions();
   expect(approval).toMatchObject({ kind: "approval", agent: "ada" });
   expect(approval!.context).toContain("infra/migrations/002.sql");
+  expect(approval!.diff).toContain("+DROP TABLE orders;");
 
   await landHead(work, at(ada), { intent: "Drop orders", domain: "infra" });
   expect(decisions()).toHaveLength(1);

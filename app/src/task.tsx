@@ -1,10 +1,11 @@
 // One task: what it asks for, what came of it, and the conversation with whoever works on it.
-import { Banner, Press, Section, Stack, Text, TextArea, feature, map, matchPath, text } from "doomed";
+import { Banner, Press, Stack, Surface, Text, TextArea, feature, map, matchPath, text } from "doomed";
 import { Clock } from "./clock";
-import { Nothing, Page, Row } from "./components/page";
-import { Tag } from "./components/tag";
+import { Column, Fact, Nothing, Page, Rail, Row } from "./components/frame";
+import { Mark, Who } from "./components/marks";
+import { Prose } from "./components/prose";
 import { Timeline } from "./components/timeline";
-import { ago, changeLook, line, taskLook } from "./components/words";
+import { changeLook, taskLook } from "./components/words";
 import { Router } from "./router";
 import { sync } from "./sync";
 
@@ -43,48 +44,59 @@ export const Task = feature("task", {
   view: (s, a, db, { Router, Clock }) => {
     const id = matchPath("/tasks/:id", Router.state.path)?.params.id ?? "";
     const go = (path: string) => () => Router.actions.push({ path });
-    const back = { label: "tasks", onPress: go("/tasks") };
+    const back = { label: "Tasks", onPress: go("/tasks") };
     const task = db.tasks.get(id);
-    if (!task) return <Page title="No such task" detail="It may belong to a repository that is no longer here." back={back} />;
+    if (!task) return <Page title="No such task" back={back}><Column label="Task"><Nothing title="This task isn't here" detail="It may belong to a repository that is no longer here." /></Column></Page>;
 
-    const { now } = Clock.state;
     const events = db.events.by("byTask", id).toSorted((one, other) => one.at - other.at);
     const changes = db.changes.by("byTask", id).toSorted((one, other) => other.landedAt - one.landedAt);
     const asking = db.decisions.by("byTask", id).some(({ status }) => status === "open");
     const look = taskLook[task.status];
     const over = task.status === "closed" || task.status === "done";
     return (
-      <Page
-        title={task.title}
-        detail={line(task.repo, task.agent && `with ${task.agent}`, `opened by ${task.createdBy}`, ago(now, task.createdAt))}
-        back={back}
-        action={<Tag label={look.label} color={look.color} />}
-      >
-        {s.error && <Banner title="That didn't go through" message={s.error} color="danger" />}
-        {asking && (
-          <Stack direction="row" align="center" gap="md">
-            <Text color="warning">This task waits for your answer.</Text>
-            <Press label="Answer in the inbox" color="accent" onPress={go("/")} />
-          </Stack>
-        )}
-        {task.body && <Text>{task.body}</Text>}
-        <Section title="Changes">
-          <Stack divided gap="none" label="Changes for this task">
-            {changes.map((change) => (
-              <Row key={change.id} label={change.title} title={change.title} detail={line(change.agent, ago(now, change.landedAt))} badge={changeLook[change.state]} onPress={go(`/changes/${change.id}`)} />
-            ))}
-          </Stack>
-          {changes.length === 0 && <Nothing>Nothing has landed for this task yet.</Nothing>}
-        </Section>
-        <Section title="History">
-          <Timeline label="Task history" entries={events} now={now} />
-        </Section>
-        <Stack gap="sm">
-          <TextArea label="Comment" placeholder="Tell the agent something. It reads this with the task." width="fill" rows={3} value={s.drafts[id] ?? ""} onChange={(body) => a.draft({ id, body })} />
-          <Stack direction="row" gap="sm">
-            <Press label="Add comment" variant="outline" disabled={!(s.drafts[id] ?? "").trim()} onPress={() => a.comment({ id })} />
-            <Press label={over ? "Reopen task" : "Close task"} variant="ghost" onPress={() => a.toggle({ id })} />
-          </Stack>
+      <Page title={task.title} back={back} action={<Press label={over ? "Reopen task" : "Close task"} variant="outline" compact onPress={() => a.toggle({ id })} />}>
+        <Stack direction="row" gap="none" height="fill">
+          <Column label="Task" width={680}>
+            {s.error && <Banner title="That didn't go through" message={s.error} color="danger" />}
+            <Stack gap="md">
+              <Text size="xl" role="heading">{task.title}</Text>
+              {task.body && <Prose>{task.body}</Prose>}
+            </Stack>
+            {asking && (
+              <Surface color="warning" border="none" label="Waiting for you">
+                <Stack direction="row" align="center" start={<Text>This task waits for your answer.</Text>} end={<Press label="Answer in the inbox" color="accent" compact onPress={go("/")} />} />
+              </Surface>
+            )}
+            {changes.length > 0 && (
+              <Fact label="Changes">
+                <Stack gap="none">
+                  {changes.map((change) => (
+                    <Row key={change.id} label={change.title} look={changeLook[change.state]} detail={changeLook[change.state].label} onPress={go(`/changes/${change.id}`)} />
+                  ))}
+                </Stack>
+              </Fact>
+            )}
+            <Fact label="History">
+              <Timeline label="Task history" entries={events} now={Clock.state.now} />
+            </Fact>
+            <Stack gap="sm">
+              <TextArea label="Comment" placeholder="Tell the agent something. It reads this with the task." width="fill" rows={3} value={s.drafts[id] ?? ""} onChange={(body) => a.draft({ id, body })} />
+              <Stack direction="row">
+                <Press label="Add comment" variant="outline" disabled={!(s.drafts[id] ?? "").trim()} onPress={() => a.comment({ id })} />
+              </Stack>
+            </Stack>
+          </Column>
+          <Rail>
+            <Fact label="Status">
+              <Stack direction="row" gap="sm" align="center">
+                <Mark look={look} />
+                <Text>{look.label}</Text>
+              </Stack>
+            </Fact>
+            <Fact label="Agent">{task.agent ? <Who name={task.agent} muted={false} /> : <Text color="muted">Nobody yet</Text>}</Fact>
+            <Fact label="Opened by"><Who name={task.createdBy} muted={false} /></Fact>
+            <Fact label="Repository"><Text>{task.repo}</Text></Fact>
+          </Rail>
         </Stack>
       </Page>
     );

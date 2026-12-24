@@ -115,6 +115,8 @@ const Decision = collection(
     agent: text(),
     question: text(),
     context: text(),
+    /** What an approval would let land. Other changes have theirs in `changes`. */
+    diff: text(),
     options: list(record({ label: text(), consequence: text() })),
     /** The index of the option that the agent would pick, or -1. */
     recommended: number(-1),

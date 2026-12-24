@@ -12,7 +12,7 @@ new file mode 100644
 +export const tax = (total: number) => total * rate;`;
 
 const change = { repo: "shop", domain: "api", author: "Zack", taskId: "", irreversible: false, entangled: false, diverged: false, attempts: 0, maxAttempts: 3, added: 2, removed: 0, files: 1, diff, transcript: "user: add tax" };
-const decision = { repo: "shop", taskId: "", changeId: "", status: "open", choice: -1, answer: "", note: "", answeredAt: 0, recommended: -1 };
+const decision = { repo: "shop", taskId: "", changeId: "", diff: "", status: "open", choice: -1, answer: "", note: "", answeredAt: 0, recommended: -1 };
 
 const seed = {
   repos: [{ id: "shop", description: "The online shop", trunk: "main", headSha: "4f1c2d3e4a5b", cloneUrl: "http://127.0.0.1:4300/r/shop.git", engineOnline: true, problem: "", upstream: "" }],

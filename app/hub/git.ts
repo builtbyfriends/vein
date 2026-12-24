@@ -58,14 +58,15 @@ export interface Patch {
   files: number;
 }
 
+const clip = (diff: string) => (diff.length > MAX_DIFF_BYTES ? `${diff.slice(0, diff.lastIndexOf("\n", MAX_DIFF_BYTES))}\n… the rest is too long to show here` : diff);
+
 export async function patchOf(repo: string, sha: string): Promise<Patch> {
   if (!/^[0-9a-f]{7,64}$/.test(sha)) return { diff: "", added: 0, removed: 0, files: 0 };
   const show = (format: string) => git(repo, ["show", "--format=", "--no-color", "--no-ext-diff", format, sha]);
   const [diff, stat] = await Promise.all([show("--patch"), show("--numstat")]);
   const rows = stat.split("\n").filter(Boolean).map((row) => row.split("\t"));
   const sum = (column: number) => rows.reduce((total, row) => total + (Number(row[column]) || 0), 0);
-  const cut = diff.length > MAX_DIFF_BYTES;
-  return { diff: cut ? `${diff.slice(0, diff.lastIndexOf("\n", MAX_DIFF_BYTES))}\n… the rest is too long to show here` : diff, added: sum(0), removed: sum(1), files: rows.length };
+  return { diff: clip(diff), added: sum(0), removed: sum(1), files: rows.length };
 }
 
 /** The conversation that a change came from. */
@@ -78,6 +79,8 @@ export interface Candidate {
   paths: string[];
   /** The same for the same edit, also after a rebase. */
   fingerprint: string;
+  /** For people to read, and cut when it is long. */
+  diff: string;
 }
 
 /** What a submitted Git bundle would change on trunk. This never writes to the repository. */
@@ -99,7 +102,8 @@ export async function inspectBundle(repo: string, trunk: string, bundleBase64: s
     // Line numbers and object names change when others land first. Every line that the change adds or removes counts,
     // and so does the mode of each file.
     const edit = patch.replace(/^@@ .*$/gm, "@@").replace(/^index [0-9a-f]+\.\.[0-9a-f]+/gm, "index");
-    return { paths, fingerprint: createHash("sha256").update(edit).digest("hex").slice(0, 32) };
+    const diff = clip(await git(dir, ["diff", "--no-color", ...range]));
+    return { paths, diff, fingerprint: createHash("sha256").update(edit).digest("hex").slice(0, 32) };
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

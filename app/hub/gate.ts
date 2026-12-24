@@ -94,7 +94,7 @@ async function land(hub: Hub, caller: Caller, repo: RepoConfig, body: any): Prom
 /** Returns nothing when the change may land. */
 async function approval(hub: Hub, caller: Caller, repo: RepoConfig, body: any): Promise<Response | undefined> {
   const { trunk, irreversiblePaths } = loadTrain(repo);
-  const { paths, fingerprint } = await inspectBundle(repo.git, trunk, body.git_bundle_b64);
+  const { paths, fingerprint, diff } = await inspectBundle(repo.git, trunk, body.git_bundle_b64);
   const touched = paths.filter((path) => irreversiblePaths.some((pattern) => matches(path, pattern)));
   if (touched.length === 0 && body.bundle.irreversible !== true) return;
 
@@ -108,8 +108,8 @@ async function approval(hub: Hub, caller: Caller, repo: RepoConfig, body: any): 
     const { context } = body.bundle;
     const intent = String(context.intent ?? "").slice(0, 2000);
     const task = hub.row("tasks", String(context.thread_id ?? ""));
-    const shown = touched.slice(0, 12).map((path) => `• ${path}`);
-    if (touched.length > shown.length) shown.push(`• and ${touched.length - shown.length} more`);
+    const shown = touched.slice(0, 12).map((path) => `- ${path}`);
+    if (touched.length > shown.length) shown.push(`- and ${touched.length - shown.length} more`);
     hub.write((tx) =>
       hub.ask(
         tx,
@@ -127,6 +127,7 @@ async function approval(hub: Hub, caller: Caller, repo: RepoConfig, body: any): 
           ]
             .filter(Boolean)
             .join("\n\n"),
+          diff,
           options: APPROVAL_OPTIONS,
           recommended: -1,
         },

@@ -4,25 +4,30 @@ test("answering a question with an option takes it out of the inbox", (t) => {
   t.sees("2 decisions for you");
   t.press("On top");
   t.sees("1 decision for you");
-  t.sees("answered “On top”", "Latest activity");
+  t.press("Where should the menu go?");
+  t.sees("On top", "Your answer");
 });
 
 test("a question takes an answer in your own words", (t) => {
   t.type("Your own answer", "At the bottom");
   t.press("Send");
   t.sees("1 decision for you");
-  t.sees("At the bottom", "Latest activity");
+  t.press("Where should the menu go?");
+  t.sees("At the bottom", "Your answer");
 });
 
 test("an answer that the hub refuses comes back, and says why", (t) => {
   t.rejectNext("answer", "conflict", "This was already answered or withdrawn.");
+  t.press("What should happen with “Add tax to the total”?");
   t.press("Drop it");
   t.sees("This was already answered or withdrawn.");
   t.sees("2 decisions for you");
 });
 
 test("a question leads to the change that it is about", (t) => {
-  t.press("See the change");
+  t.press("What should happen with “Add tax to the total”?");
+  t.sees("export const rate = 0.2;", "Diff");
+  t.press("Open the change");
   t.sees("expected 1998, got NaN");
   t.sees("export const rate = 0.2;", "Diff");
   t.press("Answer in the inbox");
@@ -49,8 +54,7 @@ test("a new task is there for agents to claim", (t) => {
 
 test("a parked change can go back to agents", (t) => {
   t.press("Changes");
-  t.choose("Show", "Parked");
-  t.seesNo("Add a menu", "Change list");
+  t.sees("Change the font", "Parked");
   t.press("Change the font");
   t.press("Send back to be fixed");
   t.sees("Taken out");
@@ -58,7 +62,7 @@ test("a parked change can go back to agents", (t) => {
 
 test("files open from folders and from search", (t) => {
   t.press("shop");
-  t.sees("# Shop", "File contents");
+  t.sees("Shop", "File contents");
   t.press("api/");
   t.press("api/cart.ts");
   t.sees("// api/cart.ts", "File contents");
