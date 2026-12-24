@@ -1,5 +1,5 @@
 // The small drawings: how something is doing, who did it, and Vein's own mark.
-import { Canvas, Stack, Surface, Text, type Drawing } from "doomed";
+import { Avatar, Canvas, Stack, Surface, Text, type Drawing } from "doomed";
 import { MARKS } from "./bits";
 import type { Look, Tone } from "./words";
 
@@ -36,18 +36,7 @@ const FACES = [0x7a5cc7, 0x2f7d8c, 0xb0562f, 0x4a7a3a, 0xa8476f, 0x4b67b5, 0x8a6
 export function Face({ name }: { name: string }) {
   let sum = 0;
   for (const letter of name) sum = (sum * 31 + letter.charCodeAt(0)) % 9973;
-  return (
-    <Canvas
-      plain
-      label={name}
-      width={SIZE}
-      height={SIZE}
-      shapes={[
-        { circle: true, x: MID, y: MID, radius: MID, color: FACES[sum % FACES.length]! },
-        { x: MID, y: 2.5, text: name.slice(0, 1).toUpperCase(), size: "xs", bold: true, align: "center", color: 0xffffff },
-      ]}
-    />
-  );
+  return <Avatar name={name} size={SIZE} color={FACES[sum % FACES.length]!} />;
 }
 
 export function Who({ name, muted = true }: { name: string; muted?: boolean }) {

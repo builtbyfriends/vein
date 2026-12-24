@@ -1,7 +1,7 @@
 // The files of a change, in their folders or as a list. Pierre's tree says which rows there are.
 import { FileTree, type FileTreeVisibleRow } from "@pierre/trees";
-import { Icon, Press, Stack, Surface, Text } from "doomed";
-import { Caret, Count, FileRow, Room } from "./bits";
+import { Press, Stack, Surface, Text } from "doomed";
+import { Caret, Count, FileRow, Inset } from "./bits";
 import { GROUPS, groupOf, sumOf, type FilePatch } from "./patch";
 
 /** Folders that only hold another folder are one row with it. */
@@ -34,7 +34,7 @@ export function Files(props: Props) {
         const id = `group:${name}`;
         return (
           some.length > 0 && (
-            <Stack key={name} gap="none">
+            <Stack key={name} gap="xs">
               <Surface color="surfaceLow" border="none" radius="sm" padding="none">
                 <Press label={name} variant="ghost" compact width="fill" a11y={{ role: "button", expanded: isOpen(id) }} onPress={() => onToggle(id, !isOpen(id))}>
                   <Stack direction="row" gap="sm" align="center" end={<Count {...sumOf(some)} />}>
@@ -44,8 +44,7 @@ export function Files(props: Props) {
                   </Stack>
                 </Press>
               </Surface>
-              <Room height={4} />
-              {isOpen(id) && (props.flat ? some.map((file) => <Row key={file.path} file={file} props={props} folder />) : <Tree files={some} props={props} />)}
+              {isOpen(id) && (props.flat ? <Stack gap="none">{some.map((file) => <Row key={file.path} file={file} props={props} folder />)}</Stack> : <Tree files={some} props={props} />)}
             </Stack>
           )
         );
@@ -68,12 +67,9 @@ function Tree({ files, props }: { files: readonly FilePatch[]; props: Props }) {
         if (file) return <Row key={path} file={file} props={props} inset={depth * 18} />;
         return (
           <Press key={path} label={path} variant="ghost" compact width="fill" a11y={{ role: "button", expanded: isExpanded }} onPress={() => props.onToggle(`folder:${path}`, !isExpanded)}>
-            <Stack direction="row" gap="none" align="center">
-              {depth > 0 && <Room width={depth * 18} />}
-              <Icon name={isExpanded ? "folderOpen" : "folder"} color="muted" />
-              <Room width={8} />
+            <Stack direction="row" gap="sm" align="center">
+              <Inset by={depth * 18} icon={isExpanded ? "folderOpen" : "folder"} />
               <Text size="sm" color="muted" truncate>{flattenedSegments?.map((segment) => segment.name).join("/") ?? name}</Text>
-              <Room width={8} />
               <Caret open={isExpanded} />
             </Stack>
           </Press>

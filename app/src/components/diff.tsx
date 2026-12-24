@@ -1,61 +1,74 @@
-import { Divider, Stack, Surface, Text } from "doomed";
-import { Count } from "./bits";
-import { filesOf, type FilePatch, type Kind } from "./patch";
+// Changed files to only read, outside of the review pages. They remember by themselves what someone opened.
+import { Divider, Press, Stack, Surface, defineInteraction, flag, list, map, text } from "doomed";
+import { bandsOf } from "./bands";
+import { Caret, Count, FileName } from "./bits";
+import { EditCard, editAt } from "./edit";
+import { Bands, type Hands, type Look } from "./file";
+import { filesOf, type FilePatch } from "./patch";
 
-const MAX_LINES = 400;
+const none = () => {};
+const READ_ONLY: Omit<Hands, "toggle" | "edit"> = { goTo: none, read: none, draft: none, closeDraft: none, send: none };
+const LOOK: Look = { now: 0, split: false, wrap: false, names: false, counts: false, edit: "" };
 
-const COLORS = { add: "success", drop: "danger", same: undefined } as const;
-const SIGNS = { add: "+", drop: "-", same: " " } as const;
+/** The code of one file. A press on a removed or an edited line shows what it was. */
+export const FileCode = defineInteraction("file-code", {
+  state: { open: list(text()), edit: text() },
+  transitions: {
+    toggle: (s, { id }: { id: string }) => {
+      s.open = s.open.includes(id) ? s.open.filter((one) => one !== id) : [...s.open, id];
+    },
+    edit: (s, { id }: { id: string }) => {
+      s.edit = s.edit === id ? "" : id;
+    },
+  },
+  view: (s, send, { file }: { id: string; file: FilePatch }) => {
+    const bands = bandsOf(file, { threads: [], opened: Object.fromEntries(s.open.map((id) => [id, true])), onlyThreads: false, target: 0, split: false });
+    const edit = s.edit && editAt([file], s.edit);
+    const hands: Hands = { ...READ_ONLY, toggle: (id) => send.toggle({ id }), edit: (id) => send.edit({ id }) };
+    return (
+      <Stack gap="none">
+        <Bands lineId="" file={file} files={[]} bands={bands} target={0} top={0} look={{ ...LOOK, edit: s.edit }} isOpen={(id) => s.open.includes(id)} drafts={{}} near={() => true} hands={hands} />
+        {edit && <EditCard {...edit} onDismiss={() => send.edit({ id: "" })} />}
+      </Stack>
+    );
+  },
+});
 
-interface Part {
-  kind: Kind;
-  lines: string[];
-}
-/** Lines that changed in the same way are one part, which keeps long diffs fast. */
-function partsOf(file: FilePatch, most: number): Part[] {
-  const parts: Part[] = [];
-  let left = most;
-  for (const [index, { lines }] of file.hunks.entries()) {
-    if (index > 0 && left > 0) parts.push({ kind: "same", lines: ["⋯"] });
-    for (const { kind, text } of lines.slice(0, left)) {
-      const last = parts.at(-1);
-      if (last?.kind === kind) last.lines.push(SIGNS[kind] + text);
-      else parts.push({ kind, lines: [SIGNS[kind] + text] });
-    }
-    left = Math.max(0, left - lines.length);
-  }
-  return parts;
-}
-const lengthOf = (file: FilePatch) => file.hunks.reduce((sum, { lines }) => sum + lines.length, 0);
+/** After this many lines, files are folded. */
+const MANY = 400;
 
-export function Diff({ text }: { text: string }) {
-  const files = filesOf(text);
-  let before = 0;
-  const shown = files.flatMap((file) => {
-    const left = MAX_LINES - before;
-    before += lengthOf(file);
-    return left > 0 ? [{ file, parts: partsOf(file, left) }] : [];
-  });
-  return (
-    <Stack gap="md" label="Diff">
-      {shown.map(({ file, parts }) => (
-        <Surface key={file.path} label={file.path} padding="none" radius="md">
-          <Stack gap="none">
-            <Surface color="surface" padding="sm" radius="md" border="none">
-              <Stack direction="row" start={<Text size="xs" mono weight="medium">{file.path}</Text>} end={<Count added={file.added} removed={file.removed} />} />
+export const Diff = defineInteraction("diff-to-read", {
+  /** What someone opened or folded, by path. */
+  state: { open: map(flag()) },
+  transitions: {
+    toggle: (s, { path, open }: { path: string; open: boolean }) => {
+      s.open[path] = open;
+    },
+  },
+  view: (s, send, { id, diff }: { id: string; diff: string }) => {
+    let lines = 0;
+    return (
+      <Stack gap="md" label="Diff">
+        {filesOf(diff).map((file) => {
+          const { path } = file;
+          lines += file.hunks.reduce((sum, hunk) => sum + hunk.lines.length, 0);
+          const open = s.open[path] ?? lines <= MANY;
+          return (
+            <Surface key={path} label={path} color="surfaceLow" padding="none" radius="md">
+              <Stack gap="none">
+                <Press label={`${open ? "Fold" : "Open"} ${path}`} variant="ghost" width="fill" a11y={{ role: "button", expanded: open }} onPress={() => send.toggle({ path, open: !open })}>
+                  <Stack direction="row" gap="sm" align="center" end={<Count added={file.added} removed={file.removed} />}>
+                    <FileName file={file} />
+                    <Caret open={open} />
+                  </Stack>
+                </Press>
+                {open && <Divider />}
+                {open && <Surface color="surfaceLow" border="none" radius="none" padding={{ x: "none", y: 3 }}><FileCode id={`${id}:${path}`} file={file} /></Surface>}
+              </Stack>
             </Surface>
-            <Divider />
-            {parts.map((part, index) => (
-              <Surface key={index} color={COLORS[part.kind] ?? "surface"} padding="xs" radius="none" border="none">
-                <Text size="xs" mono color={part.kind === "same" ? "muted" : "text"}>{part.lines.join("\n")}</Text>
-              </Surface>
-            ))}
-            {/* Keeps the last block clear of the round corners. */}
-            <Surface color="surface" padding="xs" radius="md" border="none" />
-          </Stack>
-        </Surface>
-      ))}
-      {before > MAX_LINES && <Text size="sm" color="muted">{`${before - MAX_LINES} more lines. Clone the repo to read them.`}</Text>}
-    </Stack>
-  );
-}
+          );
+        })}
+      </Stack>
+    );
+  },
+});

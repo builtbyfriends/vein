@@ -78,7 +78,7 @@ export const Tasks = feature("tasks", {
           {s.adding && (
             <Surface label="New task form" border="strong" radius="lg" shadow="sm">
               <Stack gap="sm">
-                <Input label="Title" placeholder="What should be true when it is done?" width="fill" value={s.title} onChange={(value) => a.edit({ field: "title", value })} onSubmit={() => a.add()} />
+                <Input label="Title" placeholder="What should be true when it is done?" width="fill" value={s.title} onChange={(value) => a.edit({ field: "title", value })} onSubmit={s.title.trim() && s.into ? () => a.add() : undefined} />
                 <TextArea label="Details" placeholder="What an agent needs to know to start" width="fill" rows={4} value={s.body} onChange={(value) => a.edit({ field: "body", value })} />
                 <Stack
                   direction="row"

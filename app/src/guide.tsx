@@ -1,7 +1,7 @@
 // A change in the order that its agent suggests to read it: what each part is for, beside its files.
 import { Press, Scroll, Stack, Surface, Text, feature } from "doomed";
 import { Clock } from "./clock";
-import { Check, FileRow, Room, Tool } from "./components/bits";
+import { Check, FileRow, MenuTool, Tool } from "./components/bits";
 import { FileCard } from "./components/file";
 import { Title } from "./components/head";
 import { Mark } from "./components/marks";
@@ -9,6 +9,7 @@ import { Prose } from "./components/prose";
 import { Ticks } from "./components/ticks";
 import type { Look } from "./components/words";
 import { factsOf } from "./facts";
+import { guideItems } from "./menus";
 import { APART, readingOf, START } from "./reading";
 import { cardId, openChange, Review } from "./review";
 import { Router } from "./router";
@@ -53,7 +54,7 @@ export const Guide = feature("guide", {
     const current = currentOf(tops);
     const chip = (label: string, look: Look, onPress?: () => void) => (
       <Stack gap="xs">
-        <Stack direction="row" gap="none"><Room width={6} /><Text size="sm" color="muted" truncate>{label}</Text></Stack>
+        <Stack padding={{ x: "sm", y: "none" }}><Text size="sm" color="muted" truncate>{label}</Text></Stack>
         <Stack>
           <Press label={`${label}: ${look.label}`} variant="outline" radius="full" compact onPress={onPress ?? (() => {})}>
             <Stack direction="row" gap="xs" align="center"><Mark look={look} /><Text size="sm" truncate>{look.label}</Text></Stack>
@@ -78,19 +79,14 @@ export const Guide = feature("guide", {
     return (
       <Stack gap="none" height="fill" width="fill">
         {atStart && (
-          <Stack key="title" gap="none">
-            <Room height={18} />
-            <Stack direction="row" gap="none">
-              <Room width={30} />
-              <Stack width="fill"><Title title={change.title} agent={change.agent} trunk={db.repos.get(change.repo)?.trunk ?? "main"} from={change.commitSha.slice(0, 7)} /></Stack>
-              <Tool id="menu-guide" label="Guide actions" icon="more" onPress={() => a.menu({ id: "guide" })} />
-              <Tool id="menu-settings" label="View settings" icon="display" onPress={() => a.menu({ id: "settings" })} />
-              <Room width={8} />
-            </Stack>
-            <Room height={18} />
-            <Stack direction="row" gap="none">
-              <Room width={24} />
-              <Stack direction="row" gap="sm" width="fill">
+          <Surface key="title" color="surface" border="none" radius="none" padding={{ x: "md", y: 18 }}>
+            <Stack gap={18}>
+              <Stack direction="row" gap="none">
+                <Stack width="fill" padding={{ x: "sm", y: "none" }}><Title title={change.title} agent={change.agent} trunk={db.repos.get(change.repo)?.trunk ?? "main"} from={change.commitSha.slice(0, 7)} /></Stack>
+                <MenuTool id="menu-guide" label="Guide actions" icon="more" items={guideItems(id, Review)} />
+                <Tool id="menu-settings" label="View settings" icon="display" onPress={() => a.show({ panel: "settings" })} />
+              </Stack>
+              <Stack direction="row" gap="sm">
                 {chip("Status", facts.status)}
                 {chip("Reviewer", facts.person)}
                 {chip("Agents", facts.findings, firstFinding && (() => hands.goTo({ path: firstFinding.path, line: firstFinding.line })))}
@@ -98,22 +94,18 @@ export const Guide = feature("guide", {
                 {chip("Branch", facts.branch)}
               </Stack>
             </Stack>
-            <Room height={18} />
-          </Stack>
+          </Surface>
         )}
-        <Stack key="files" direction="row" gap="none" height="fill">
+        <Stack key="files" direction="row" gap="sm" height="fill">
           <Ticks names={chapters.map(({ title }) => title)} now={now} onPick={(index) => parts[index]?.cards[0] && show(parts[index].cards[0].file.path)} />
-          <Room width={8} />
           <Stack width="fill" maxWidth={376} height="fill" gap="none" label={chapter.title}>
             <Scroll label="Chapter" height="fill" gap="md">
               <Surface color="surface" border="none" padding="sm" radius="none">
                 <Stack gap="md">
                   <Stack gap="xs">
                     <Text size="lg" role="heading">{chapter.title}</Text>
-                    <Stack direction="row" gap="none" align="center">
-                      <Text size="sm" truncate>{two(now + 1)}</Text>
-                      <Text size="sm" color="muted" truncate>{`\u00a0/ ${two(chapters.length)}`}</Text>
-                      <Room width={8} />
+                    <Stack direction="row" gap="sm" align="center">
+                      <Text size="sm">{two(now + 1)}<Text color="muted">{` / ${two(chapters.length)}`}</Text></Text>
                       <Check label="Reviewed" name={`Reviewed ${chapter.title}`} on={read.has(chapter.id)} onPress={() => hands.read(chapter.id, !read.has(chapter.id))} />
                     </Stack>
                   </Stack>
@@ -123,12 +115,9 @@ export const Guide = feature("guide", {
               <Stack gap="none">{part.cards.map(({ file }) => <FileRow key={file.path} file={file} counts={s.counts} on={file.path === current} onPress={() => show(file.path)} />)}</Stack>
             </Scroll>
           </Stack>
-          <Room width={8} />
           <Scroll label="Guide" height="fill" width="fill" gap="none" onScroll={onScroll(tops)}>
-            <Stack gap="md">{parts.map(({ cards }, index) => <Stack key={index} gap="md">{cards.map(({ file, props }) => <FileCard key={cardId(file.path)} {...props} />)}</Stack>)}</Stack>
-            <Room height={AFTER} />
+            <Stack gap="md" minHeight={y + AFTER}>{parts.map(({ cards }, index) => <Stack key={index} gap="md">{cards.map(({ file, props }) => <FileCard key={cardId(file.path)} {...props} />)}</Stack>)}</Stack>
           </Scroll>
-          <Room width={8} />
         </Stack>
       </Stack>
     );

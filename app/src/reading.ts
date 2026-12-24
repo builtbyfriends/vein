@@ -1,12 +1,13 @@
 // What the Guide and the Diff share: the files of a change, and a card for each of them.
+import type { Used } from "doomed";
 import { bandsOf, heightOf, TOP, type Cut, type Thread } from "./components/bands";
 import { testsIn, type CardProps, type Hands } from "./components/file";
 import { filesOf, groupOf, isGenerated, joined, type FilePatch, type Place } from "./components/patch";
+import { fileItems } from "./menus";
 import { cardId, lineId, pathOf, type Review } from "./review";
 import type { Router } from "./router";
-import type { Change, Db, Used } from "./rows";
+import type { Change, Db } from "./rows";
 
-type ReviewNow = Used<typeof Review>;
 /** Between two cards. */
 export const APART = 16;
 /** Code is drawn from this far above the top of the page to this far below it. */
@@ -45,7 +46,8 @@ export function threadsOf(change: Change, db: Db, drafts: Readonly<Record<string
 export const filesIn = (change: Change, commits: readonly { diff: string }[]): FilePatch[] => (commits.length > 0 ? joined(commits.map(({ diff }) => diff)) : filesOf(change.diff));
 
 /** `at` is the address of the page that this is on. */
-export function readingOf(at: string, change: Change, db: Db, now: number, { state: s, actions: a }: ReviewNow, router: Used<typeof Router>, picked: readonly string[] = []) {
+export function readingOf(at: string, change: Change, db: Db, now: number, review: Used<typeof Review>, router: Used<typeof Router>, picked: readonly string[] = []) {
+  const { state: s, actions: a } = review;
   const commits = db.commits.by("byChange", change.id).toSorted((one, other) => one.order - other.order);
   const some = commits.filter(({ id }) => picked.includes(id));
   const files = filesIn(change, some);
@@ -63,7 +65,7 @@ export function readingOf(at: string, change: Change, db: Db, now: number, { sta
     draft: (id, text) => a.draft({ id, text }),
     closeDraft: (id) => a.closeDraft({ id }),
     send: (draft, path, line, findingId) => a.note({ changeId: change.id, draft, path, line, findingId }),
-    menu: (id) => a.menu({ id }),
+    edit: (id) => a.show({ panel: id }),
   };
   const back: Place = { path: s.back, line: s.backLine };
 
@@ -74,12 +76,12 @@ export function readingOf(at: string, change: Change, db: Db, now: number, { sta
     const tests = s.preview && groupOf(path) === "Tests" && !s.commented && !s.open[`source:${path}`] ? testsIn(file) : [];
     const cut: Cut = { threads: threads.get(path) ?? [], opened: s.open, onlyThreads: s.commented, target: s.at === path ? s.line : 0, split: s.split };
     const bands = folded || tests.length > 0 ? [] : bandsOf(file, cut);
-    const look = { now, split: s.split, wrap: s.wrap, names: s.names, counts: s.counts, menu: s.menu };
+    const look = { now, split: s.split, wrap: s.wrap, names: s.names, counts: s.counts, edit: s.panel };
     const inside = tests.length > 0 ? tests.length * 28 + 8 : bands.reduce((sum, band) => sum + heightOf(band, look, isOpen), 0);
     return {
       height: folded ? TOP + 2 : TOP + 8 + inside,
       props: {
-        id: cardId(path), lineId: lineId(path), file, files, bands, tests: tests.length > 0 ? tests : undefined, folded, isRead: read.has(path), target: cut.target, back,
+        id: cardId(path), lineId: lineId(path), file, files, bands, tests: tests.length > 0 ? tests : undefined, folded, isRead: read.has(path), actions: fileItems(file, folded, review), target: cut.target, back,
         look, isOpen, drafts: s.drafts, top: y, near: (from, to) => to > top - ABOVE && from < top + BELOW, hands,
       },
     };

@@ -55,13 +55,13 @@ test("a change that agents work on has nothing for a person to press", (t) => {
 
 test("the menu of a change only has what someone can do with it", (t) => {
   openChange(t, "Change the font");
-  t.click("menu-more");
+  t.click("More");
   t.sees("Send back to be fixed", "Change actions");
   t.sees("Drop it", "Change actions");
   t.seesNo("Squash & merge", "Change actions");
   t.key("Escape");
   openChange(t, "Delete old orders");
-  t.click("menu-more");
+  t.click("More");
   t.sees("Squash & merge", "Change actions");
   t.sees("Close", "Change actions");
   t.seesNo("Send back to be fixed", "Change actions");
@@ -93,7 +93,7 @@ test("spaces around a filter don't matter", (t) => {
 
 test("only a test file can switch between its tests and its code", (t) => {
   openChange(t, "Delete old orders", "Diff");
-  t.click("more:infra/age.ts");
+  t.click("Actions for infra/age.ts");
   t.sees("Copy path", "Actions for infra/age.ts");
   t.seesNo("Show the test code");
 });

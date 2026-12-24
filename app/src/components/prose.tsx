@@ -1,6 +1,5 @@
 // Text that people and agents write. It knows headings, lists, links, and code, and shows everything else as it is.
 import { Link, Press, Stack, Surface, Text, type TextSize } from "doomed";
-import { Room } from "./bits";
 
 type Block = { kind: "text" | "title" | "heading" | "item" | "code"; text: string };
 
@@ -79,13 +78,10 @@ interface Look {
 export function Words({ children, size = "md", color, bold, onFile }: Look & { key?: string | number; children: string }) {
   const parts = partsOf(children);
   if (parts.every(({ style }) => style === "plain")) return <Text size={size} color={color} weight={bold ? "medium" : undefined}>{parts.map(({ text }) => text).join("")}</Text>;
-  const small = size !== "md";
   const draw = ({ text, style, to = "" }: Part, index: number, space: string) =>
     style === "code" ? (
       <Stack key={index} direction="row" gap="none">
-        <Surface color="surfaceHigh" border="strong" padding="none" radius="sm">
-          <Stack direction="row" gap="none"><Room width={small ? 3 : 4} /><Text size="xs" mono>{text}</Text><Room width={small ? 3 : 4} /></Stack>
-        </Surface>
+        <Surface color="surfaceHigh" border="strong" padding={{ x: size === "md" ? 4 : 3, y: 0 }} radius="sm"><Text size="xs" mono>{text}</Text></Surface>
         {space && <Text size={size}>{space}</Text>}
       </Stack>
     ) : style === "link" ? (
@@ -109,8 +105,16 @@ export function Words({ children, size = "md", color, bold, onFile }: Look & { k
   );
 }
 
-/** Before a block. Lists stay together, and with the line above them. */
-const roomBefore = (kind: Block["kind"], before?: Block["kind"]) => (!before ? 0 : kind === "title" ? 30 : kind === "item" && before !== "text" && before !== "code" ? 8 : 16);
+/** Puts each block with the ones before it, or starts a new group with it. */
+const grouped = (blocks: Block[], isWith: (block: Block, before: Block) => boolean): Block[][] =>
+  blocks.reduce<Block[][]>((groups, block) => {
+    const group = groups.at(-1);
+    if (group && isWith(block, group.at(-1)!)) group.push(block);
+    else groups.push([block]);
+    return groups;
+  }, []);
+/** Lists stay together, and with the title above them. */
+const isListed = ({ kind }: Block, before: Block) => kind === "item" && before.kind !== "text" && before.kind !== "code";
 
 export function Prose({ children, ...look }: Look & { children: string }) {
   const blocks = blocksOf(children);
@@ -119,20 +123,17 @@ export function Prose({ children, ...look }: Look & { children: string }) {
     if (kind === "title") return <Text size="lg" role="heading" weight="medium">{text}</Text>;
     if (kind !== "item") return <Words bold={kind === "heading"} {...look}>{text}</Words>;
     return (
-      <Stack direction="row" gap="none">
-        <Room width={8} />
+      <Stack direction="row" gap={10} padding={{ x: "sm", y: "none" }}>
         <Text size={look.size}>•</Text>
-        <Room width={10} />
         <Stack width="fill"><Words {...look}>{text}</Words></Stack>
       </Stack>
     );
   };
   return (
-    <Stack gap="none">
-      {blocks.map((block, index) => (
-        <Stack key={index} gap="none">
-          {index > 0 && <Room height={roomBefore(block.kind, blocks[index - 1]?.kind)} />}
-          {draw(block)}
+    <Stack gap={30}>
+      {grouped(blocks, ({ kind }) => kind !== "title").map((part, index) => (
+        <Stack key={index} gap="md">
+          {grouped(part, isListed).map((some, index) => <Stack key={index} gap="sm">{some.map((block, index) => <Stack key={index}>{draw(block)}</Stack>)}</Stack>)}
         </Stack>
       ))}
     </Stack>

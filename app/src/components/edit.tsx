@@ -1,6 +1,6 @@
 // What a line was before someone edited it, over the line as it is now.
 import { Stack } from "doomed";
-import { Room } from "./bits";
+import { Over } from "./bits";
 import { Code, editId, widthOfText } from "./code";
 import { blended, type Edit } from "./edits";
 import type { FilePatch } from "./patch";
@@ -16,12 +16,13 @@ export function editAt(files: FilePatch[], id: string): { file: FilePatch; edit:
   return undefined;
 }
 
-export function EditCard({ file, edit }: { file: FilePatch; edit: Edit }) {
+export function EditCard({ file, edit, onDismiss }: { file: FilePatch; edit: Edit; onDismiss: () => void }) {
   const width = Math.min(860, widthOfText(Math.max(edit.old.text.length, edit.now.text.length)));
   return (
-    <Stack gap="none" maxWidth={width}>
-      <Room width={width} />
-      <Code file={file} files={[]} lines={[edit.old, edit.now]} style="regular" open="" wrap={false} names={false} target={0} near={() => true} onName={none} onLine={none} onEdit={none} />
-    </Stack>
+    <Over anchor={editId(file, edit.now.now)} label="What changed in this line" placement="top-start" maxWidth={width + 18} onDismiss={onDismiss}>
+      <Stack width="fill" maxWidth={width}>
+        <Code file={file} files={[]} lines={[edit.old, edit.now]} style="regular" open="" wrap={false} names={false} target={0} near={() => true} onName={none} onLine={none} onEdit={none} />
+      </Stack>
+    </Over>
   );
 }

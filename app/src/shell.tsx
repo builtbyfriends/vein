@@ -4,11 +4,12 @@ import { Agents } from "./agents";
 import { Change } from "./change";
 import { Changes } from "./changes";
 import { Code } from "./code";
-import { ChangeIcon, Rest, Room, Tool } from "./components/bits";
+import { ChangeIcon, MenuTool, Tool } from "./components/bits";
 import { Logo } from "./components/marks";
 import { Nothing } from "./components/frame";
 import { sectionOf } from "./components/words";
 import { Inbox } from "./inbox";
+import { historyItems } from "./menus";
 import { openChange, Review } from "./review";
 import { Router } from "./router";
 import { sync } from "./sync";
@@ -53,8 +54,7 @@ export const Shell = feature("shell", {
   view: (s, a, db, { Router, Review }) => {
     if (db.sync.status === "auth_required") {
       return (
-        <Stack height="fill" align="center" label="Sign in">
-          <Stack height="fill" />
+        <Stack height="fill" align="center" justify="center" label="Sign in">
           <Surface padding="md" radius="none" border="none">
             <Surface padding="md" radius="lg" maxWidth={380} shadow="md">
               <Stack gap="lg">
@@ -67,13 +67,12 @@ export const Shell = feature("shell", {
                   <Surface color="surfaceLow" padding="sm"><Text size="xs" mono>bun run hub key</Text></Surface>
                 </Stack>
                 <Stack gap="sm">
-                  <Input label="Key" secure width="fill" value={s.key} onChange={(key) => a.typeKey({ key })} onSubmit={() => a.signIn()} />
+                  <Input label="Key" secure width="fill" value={s.key} onChange={(key) => a.typeKey({ key })} onSubmit={s.key.trim() ? () => a.signIn() : undefined} />
                   <Press label="Sign in" color="accent" width="fill" disabled={!s.key.trim()} onPress={() => a.signIn()}><Stack align="center"><Text size="sm">Sign in</Text></Stack></Press>
                 </Stack>
               </Stack>
             </Surface>
           </Surface>
-          <Stack height="fill" />
         </Stack>
       );
     }
@@ -94,30 +93,28 @@ export const Shell = feature("shell", {
     const rail = (to: string, label: string, icon: string, dot = false) => {
       const on = to === "/" ? path === "/" : path.startsWith(to.startsWith("/code/") ? "/code/" : to);
       return (
-        <Stack key={to} gap="none">
+        <Stack key={to}>
           <Press label={label} variant="ghost" compact selected={on} onPress={go(to)}>
-            <Stack direction="row" gap="none" align="center">
-              <Room height={22} />
+            <Stack direction="row" gap="none" align="center" minHeight={22}>
               <Icon name={icon} color={on ? "text" : "muted"} />
               {dot && <Canvas plain label="Something waits for you" width={4} height={16} shapes={[{ circle: true, x: 2, y: 3, radius: 2, color: "accent" }]} />}
             </Stack>
           </Press>
-          <Room height={6} />
         </Stack>
       );
     };
     return (
-      <Stack height="fill" gap="none" onDragStart={Review.state.menu ? () => Review.actions.shut({}) : undefined} dragSlop={0}>
-        <Stack direction="row" gap="none" align="center" label="Open changes">
-          <Room width={10} height={42} />
-          <Stack direction="row" gap="none" width="fill" maxWidth={listed ? 339 : 140} align="center">
+      <Stack height="fill" gap="none">
+        <Stack direction="row" gap="none" align="center" label="Open changes" minHeight={34} padding={{ x: "sm", y: "none" }}>
+          <Stack direction="row" gap="none" width="fill" maxWidth={listed ? 349 : 142} align="center" spread>
             <Tool label={Review.state.side ? "Hide the list" : "Show the list"} icon="sidebar" onPress={() => Review.actions.flip({ what: "side" })} />
-            <Rest />
-            <Tool id="menu-history" label="Recent pages" icon="history" onPress={() => Review.actions.menu({ id: "history" })} />
-            <Tool label="Back" icon="previous" color={index > 0 ? "text" : "muted"} onPress={() => Router.actions.back({})} />
-            <Tool label="Forward" icon="next" color={index < history.length - 1 ? "text" : "muted"} onPress={() => Router.actions.forward({})} />
+            <Stack direction="row" gap="none" align="center">
+              <MenuTool id="menu-history" label="Recent pages" icon="history" items={historyItems(db, Router)} />
+              <Tool label="Back" icon="previous" color="text" off={index === 0} onPress={() => Router.actions.back({})} />
+              <Tool label="Forward" icon="next" color="text" off={index === history.length - 1} onPress={() => Router.actions.forward({})} />
+            </Stack>
           </Stack>
-          <Stack direction="row" gap="xs" align="center" width="fill">
+          <Stack direction="row" gap="xs" align="center" width="fill" end={db.sync.status === "offline" && <Text size="sm" color="warning" role="status" truncate>Offline. Your answers go out later.</Text>}>
             {tabs.map((change) => (
               <Stack key={change.id} width="fill" maxWidth={220}>
                 <Press label={`Tab: ${change.title}`} variant={change.id === here ? "default" : "ghost"} compact width="fill" onPress={go(`/changes/${change.id}`)}>
@@ -129,32 +126,24 @@ export const Shell = feature("shell", {
               </Stack>
             ))}
             <Tool label="Open another change" icon="plus" onPress={go("/changes")} />
-            <Rest />
-            {db.sync.status === "offline" && <Text size="sm" color="warning" role="status" truncate>Offline. Your answers go out later.</Text>}
           </Stack>
-          <Room width={10} />
         </Stack>
-        <Stack direction="row" gap="none" height="fill">
-          <Stack width="fill" maxWidth={47} height="fill" align="center" gap="none" label="Sidebar">
-            <Room height={10} />
+        <Stack direction="row" gap="xs" height="fill" padding="sm">
+          <Stack width="fill" maxWidth={39} height="fill" align="center" gap={12} padding={{ x: "none", y: "sm" }} label="Sidebar" end={<Tool label="Sign out" icon="leave" onPress={() => a.signOut({})} />}>
             <Logo />
-            <Room height={12} />
-            {rail("/", "Inbox", "inbox", waiting.length > 0)}
-            {rail("/tasks", "Tasks", "board")}
-            {rail("/agents", "Agents", "pointer")}
-            {rail("/changes", "Reviews", "change", waiting.some(({ changeId }) => changeId))}
-            {firstRepo && rail(`/code/${firstRepo}`, "Code", "folder")}
-            <Rest />
-            <Tool label="Sign out" icon="leave" onPress={() => a.signOut({})} />
-            <Room height={12} />
+            <Stack gap={6}>
+              {rail("/", "Inbox", "inbox", waiting.length > 0)}
+              {rail("/tasks", "Tasks", "board")}
+              {rail("/agents", "Agents", "pointer")}
+              {rail("/changes", "Reviews", "change", waiting.some(({ changeId }) => changeId))}
+              {firstRepo && rail(`/code/${firstRepo}`, "Code", "folder")}
+            </Stack>
           </Stack>
           {listed && <Changes />}
           <Surface width="fill" height="fill" padding="none" radius="md" label="Page">
             <Stack height="fill" gap="none">{page ? page.view() : <Text>There is nothing at this address.</Text>}</Stack>
           </Surface>
-          <Room width={8} />
         </Stack>
-        <Room height={8} />
       </Stack>
     );
   },

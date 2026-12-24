@@ -5,12 +5,10 @@
     "": {
       "name": "vein-app",
       "dependencies": {
+        "@doomed/code": "file:../../doomed/packages/code",
         "@pierre/diffs": "1.7.3",
         "@pierre/trees": "1.5.0",
-        "@shikijs/core": "4.8.2",
-        "@shikijs/engine-javascript": "4.8.2",
         "@shikijs/langs-precompiled": "4.8.2",
-        "diff": "9.0.0",
         "doomed": "file:../../doomed/packages/doomed",
       },
       "devDependencies": {
@@ -20,6 +18,8 @@
     },
   },
   "packages": {
+    "@doomed/code": ["@doomed/code@file:../../doomed/packages/code", { "dependencies": { "@pierre/diffs": "1.7.3", "@pierre/trees": "1.5.0", "@shikijs/core": "4.8.2", "@shikijs/engine-javascript": "4.8.2" }, "devDependencies": { "@shikijs/langs-precompiled": "4.8.2", "@types/bun": "^1.5.0" }, "peerDependencies": { "doomed": "*" } }],
+
     "@pierre/diffs": ["@pierre/diffs@1.7.3", "", { "dependencies": { "@pierre/highlights": "0.7.0", "@pierre/patches": "0.0.1", "@pierre/theme": "2.1.0", "@pierre/theming": "1.0.2", "diff": "9.0.0", "hast-util-to-html": "9.0.5", "lru_map": "0.4.1", "shiki": "^3.0.0 || ^4.0.0" }, "peerDependencies": { "react": "^18.3.1 || ^19.0.0", "react-dom": "^18.3.1 || ^19.0.0" }, "optionalPeers": ["react", "react-dom"] }, "sha512-hWrOIKrfivPdzGsimfV5aCNXvaIH6OkI9LKUbSKEf9jNCb89zL5OI2NOOEEaHnZH2CzwtlEXgjPs1QGn4Oy3fQ=="],
 
     "@pierre/highlights": ["@pierre/highlights@0.7.0", "", {}, "sha512-ALiK8nPxIRwgJbQonY4xNxIpakVidT9WYsYZ55JQVlI9jGGdpWB/tvllzseU1TMQTxfmJhOT2UISFz2agL2fEw=="],

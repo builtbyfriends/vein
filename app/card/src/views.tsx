@@ -1,9 +1,7 @@
 // How each block of a card looks.
 import { Canvas, Divider, Press, Stack, Surface, Text } from "doomed";
-import { bandsOf } from "../../src/components/bands";
 import { FileRow } from "../../src/components/bits";
-import { EditCard, editAt } from "../../src/components/edit";
-import { Bands } from "../../src/components/file";
+import { FileCode } from "../../src/components/diff";
 import { Mark, Tag } from "../../src/components/marks";
 import { filesOf } from "../../src/components/patch";
 import { Plain, Prose } from "../../src/components/prose";
@@ -76,36 +74,14 @@ function Rows({ id, block: { title, items, more }, ...doing }: Doing & { id: str
   );
 }
 
-const none = () => {};
-
-/** The same code as on Vein's review page. Lines that were removed or edited show what they were when someone presses them. */
-function Code({ diff, open, onToggle }: { diff: string; open: readonly string[]; onToggle: Doing["onToggle"] }) {
-  const files = filesOf(diff);
-  const file = files[0];
+/** Without lines, a file is only a new name or a picture. */
+function Code({ id, diff }: { id: string; diff: string }) {
+  const [file] = filesOf(diff);
   if (!file || file.hunks.length === 0) return <Text size="xs" color="muted">There are no lines to show. Open it in Vein.</Text>;
-  const edit = open.map((id) => editAt(files, id)).find(Boolean);
-  const bands = bandsOf(file, { threads: [], opened: Object.fromEntries(open.map((id) => [id, true])), onlyThreads: false, target: 0, split: false });
-  return (
-    <Surface label={`Code of ${file.path}`} color="surfaceLow" padding="none" radius="md">
-      <Bands
-        lineId=""
-        file={file}
-        files={files}
-        bands={bands}
-        target={0}
-        top={0}
-        look={{ now: 0, split: false, wrap: false, names: false, counts: false, menu: open.find((id) => id.startsWith(`edit:${file.path}:`)) ?? "" }}
-        isOpen={(id) => open.includes(id)}
-        drafts={{}}
-        near={() => true}
-        hands={{ toggle: onToggle, menu: onToggle, goTo: none, read: none, draft: none, closeDraft: none, send: none }}
-      />
-      {edit && <Stack gap="none" label="Before the edit"><Divider /><EditCard {...edit} /></Stack>}
-    </Surface>
-  );
+  return <Surface label={`Code of ${file.path}`} color="surfaceLow" padding="none" radius="md"><FileCode id={id} file={file} /></Surface>;
 }
 
-function Files({ block: { change, items, more }, open, code, onFile, onToggle }: Doing & { block: Of<"files"> }) {
+function Files({ block: { change, items, more }, open, code, onFile }: Doing & { block: Of<"files"> }) {
   return (
     <Stack gap="xs" label="Files">
       <Title>{count(items.length + more, "file")}</Title>
@@ -116,7 +92,7 @@ function Files({ block: { change, items, more }, open, code, onFile, onToggle }:
         return (
           <Stack key={key} gap="xs">
             <FileRow file={{ ...file, widest: 0, hunks: [] }} on={isOpen} onPress={() => onFile(change, file.path)} />
-            {isOpen && (diff ? <Code diff={diff} open={open} onToggle={onToggle} /> : <Text size="xs" color="muted">{diff === "" ? "Its code didn't load. Open it in Vein." : "Loading…"}</Text>)}
+            {isOpen && (diff ? <Code id={key} diff={diff} /> : <Text size="xs" color="muted">{diff === "" ? "Its code didn't load. Open it in Vein." : "Loading…"}</Text>)}
           </Stack>
         );
       })}

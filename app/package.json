@@ -12,12 +12,10 @@
     "check": "bunx --bun doomed check && (cd card && bunx --bun doomed check) && bunx --bun tsc -p tsconfig.hub.json && bunx --bun tsc -p card/tsconfig.bridge.json && bun test hub"
   },
   "dependencies": {
+    "@doomed/code": "file:../../doomed/packages/code",
     "@pierre/diffs": "1.7.3",
     "@pierre/trees": "1.5.0",
-    "@shikijs/core": "4.8.2",
-    "@shikijs/engine-javascript": "4.8.2",
     "@shikijs/langs-precompiled": "4.8.2",
-    "diff": "9.0.0",
     "doomed": "file:../../doomed/packages/doomed"
   },
   "devDependencies": {
