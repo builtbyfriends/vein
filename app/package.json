@@ -17,6 +17,7 @@
     "@shikijs/core": "4.8.2",
     "@shikijs/engine-javascript": "4.8.2",
     "@shikijs/langs-precompiled": "4.8.2",
+    "diff": "9.0.0",
     "doomed": "file:../../doomed/packages/doomed"
   },
   "devDependencies": {

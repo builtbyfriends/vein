@@ -1,9 +1,10 @@
 // One changed file: its name, its code, and what people and agents said between the lines.
 import { Divider, Icon, Input, Press, Stack, Surface, Text, type Drawing } from "doomed";
-import { heightOf, TOP, type Band, type Thread } from "./bands";
-import { Check, Count, Face, FileName, Priority, Room, Tool } from "./bits";
-import { Code } from "./code";
-import type { FilePatch, Place } from "./patch";
+import { CUT, heightOf, TOP, type Band, type Thread } from "./bands";
+import { Check, Count, Face, FileName, Priority, Rest, Room, Tool } from "./bits";
+import { Code, type Style } from "./code";
+import { removedLabel } from "./edits";
+import type { FilePatch, Line, Place } from "./patch";
 import { Prose, Words } from "./prose";
 import { ago } from "./words";
 
@@ -24,6 +25,8 @@ export interface Look {
   wrap: boolean;
   names: boolean;
   counts: boolean;
+  /** The menu that is open. */
+  menu: string;
 }
 export interface CardProps {
   key?: string;
@@ -54,6 +57,11 @@ const header = (folded: boolean) => ({ width, height }: { width: number; height:
   return folded ? [round] : [round, square];
 };
 
+/** Behind lines that don't show. */
+const hidden = ({ width, height }: { width: number; height: number }): Drawing[] => [{ box: true, x: 0, y: 0, width, height, color: "surface" }];
+/** Where lines were removed. */
+const hairline = ({ width, height }: { width: number; height: number }): Drawing[] => [{ box: true, x: 0, y: Math.floor(height / 2), width, height: 1, color: "danger", alpha: 0.35 }];
+
 export function FileCard(props: CardProps) {
   const { id, file, folded, isRead, look, hands, tests } = props;
   return (
@@ -68,6 +76,8 @@ export function FileCard(props: CardProps) {
               </Press>
             </Stack>
           </Stack>
+          {folded && file.isGone && <Text size="sm" color="muted" truncate>Show deleted file</Text>}
+          {folded && file.isGone && <Room width={12} />}
           {look.counts && <Count added={file.added} removed={file.removed} />}
           <Room width={8} />
           <Check label="Reviewed" name={`Reviewed ${file.path}`} on={isRead} onPress={() => hands.read(file.path, !isRead)} />
@@ -90,21 +100,41 @@ function Bands(props: CardProps) {
       {bands.map((band, index) => {
         const top = y;
         y += heightOf(band, look, isOpen);
-        if (band.kind === "code") {
-          return (
+        const code = (lines: readonly Line[], style: Style, top: number) => (
             <Code
               key={index}
               file={file}
               files={files}
-              lines={band.lines}
-              split={look.split}
+              lines={lines}
+              style={style}
+              open={look.menu}
               wrap={look.wrap}
               names={look.names}
               target={target}
               near={(from, to) => near(top + from, top + to)}
               onName={(place, from) => hands.goTo(place, { path: file.path, line: from })}
               onLine={(line) => hands.draft(`${file.path}:${line}`, "")}
+              onEdit={hands.menu}
             />
+        );
+        if (band.kind === "code") return code(band.lines, look.split ? "split" : "blended", top);
+        if (band.kind === "cut") {
+          const open = isOpen(band.id);
+          const says = removedLabel(band.lines);
+          return (
+            <Stack key={band.id} gap="none">
+              <Press label={`${open ? "Hide" : "Show"}: ${says}`} variant="ghost" flush width="fill" a11y={{ role: "button", expanded: open }} onPress={() => hands.toggle(band.id, !open)}>
+                <Stack direction="row" gap="none" align="center" backdrop={hairline}>
+                  <Room width={1} height={CUT} />
+                  <Rest />
+                  <Surface color="surfaceLow" border="none" radius="none" padding="none">
+                    <Stack direction="row" gap="none"><Room width={10} /><Text size="xs" color="danger" truncate>{says}</Text><Room width={10} /></Stack>
+                  </Surface>
+                  <Room width={12} />
+                </Stack>
+              </Press>
+              {open && code(band.lines, "regular", top + CUT)}
+            </Stack>
           );
         }
         if (band.kind === "thread") return <ThreadCard key={band.thread.id} thread={band.thread} props={props} />;
@@ -123,14 +153,16 @@ function Bands(props: CardProps) {
         }
         const says = `${band.count.toLocaleString("en")} ${band.what} ${band.count === 1 ? "line" : "lines"}`;
         return (
-          <Press key={band.id || `gap${index}`} label={says} variant="ghost" compact width="fill" disabled={!band.id} onPress={() => hands.toggle(band.id, true)}>
-            <Stack direction="row" gap="none" align="center">
-              <Room width={12} height={18} />
-              {band.id && <Icon name={index === 0 ? "up" : "down"} size={12} color="muted" />}
-              <Room width={36} />
-              <Text size="sm" color="muted" truncate>{says}</Text>
-            </Stack>
-          </Press>
+          <Stack key={band.id || `gap${index}`} gap="none" backdrop={hidden}>
+            <Press label={says} variant="ghost" compact width="fill" disabled={!band.id} onPress={() => hands.toggle(band.id, true)}>
+              <Stack direction="row" gap="none" align="center">
+                <Room width={12} height={18} />
+                {band.id && <Icon name={index === 0 ? "up" : "down"} size={12} color="muted" />}
+                <Room width={36} />
+                <Text size="sm" color="muted" truncate>{says}</Text>
+              </Stack>
+            </Press>
+          </Stack>
         );
       })}
     </Stack>

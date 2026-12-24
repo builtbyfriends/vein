@@ -11,8 +11,8 @@ new file mode 100644
 +export const rate = 0.2;
 +export const tax = (total: number) => total * rate;`;
 
-/** Lines 5 to 34 of a file, where only one changed. */
-const long = Array.from({ length: 30 }, (_, index) => (index === 19 ? "-  return 1;\n+  return tax(total);" : ` // Line ${index + 5}`)).join("\n");
+/** Lines 5 to 34 of a file, where one was replaced and one was edited. */
+const long = Array.from({ length: 30 }, (_, index) => (index === 19 ? "-  return 1;\n+  return tax(total);" : index === 21 ? "-  // Rounds down to whole cents\n+  // Rounds up to whole cents" : ` // Line ${index + 5}`)).join("\n");
 const purge = `diff --git a/infra/purge.ts b/infra/purge.ts
 new file mode 100644
 --- /dev/null
@@ -52,7 +52,7 @@ const seed = {
     { ...change, id: "bnd_tax", title: "Add tax to the total", state: "needs_hil", agent: "ada", commitSha: "a1b2c3d4e5f6", attempts: 3, landedAt: at - 7_200_000 },
     { ...change, id: "bnd_menu", title: "Add a menu", state: "verified", agent: "bob", commitSha: "b1b2c3d4e5f6", taskId: "task_menu", landedAt: at - 3_600_000 },
     { ...change, id: "bnd_font", title: "Change the font", state: "waiting", agent: "bob", commitSha: "c1b2c3d4e5f6", landedAt: at - 9_600_000 },
-    { ...change, id: "ask_purge", title: "Delete old orders", body: "## Why\nThe law asks for `purge`.", state: "proposed", domain: "infra", agent: "ada", commitSha: "d1b2c3d4e5f6", irreversible: true, added: 7, removed: 1, files: 4, diff: `${purge}\n${total}`, landedAt: at - 200_000 },
+    { ...change, id: "ask_purge", title: "Delete old orders", body: "## Why\nThe law asks for `purge`.", state: "proposed", domain: "infra", agent: "ada", commitSha: "d1b2c3d4e5f6", irreversible: true, added: 8, removed: 2, files: 4, diff: `${purge}\n${total}`, landedAt: at - 200_000 },
   ],
   commits: [
     { id: "ask_purge:0", changeId: "ask_purge", order: 0, sha: "c0b2c3d4e5f6", title: "Delete them", at: at - 400_000, diff: purge },
