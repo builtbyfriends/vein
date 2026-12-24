@@ -396,3 +396,227 @@ exit 1
         }
     }
 }
+
+/// S26 TDD Spec: Strict GitHub Shadow Mode (`shadow_mode: true`) + Unconfigured/Skipped Repo Handling
+/// Proves that for shadowed repos:
+/// 1. Vein pulls new commits from GitHub into its local mirror and NEVER pushes `refs/heads/*`,
+///    auto-revert commits, or `refs/lkgr/*` back to GitHub (and disarms any `hooks/post-receive`).
+/// 2. `POST /bundles/land` is rejected with 403 Forbidden on shadowed repos.
+/// 3. Passing real checks advance local shadow `refs/lkgr/*` and mark commits Verified.
+/// 4. Failing real checks bisect to the EXACT breaking commit, record central error logs + dry-run
+///    revertability (while preserving `irreversible_paths`), hold `lkgr` at the last good commit,
+///    NEVER mutate GitHub or local mirror trunk, and expose failure details on `GET /repos` & `GET /quarantine`.
+/// 5. Unconfigured / empty repos are marked `unconfigured`/`skipped` and NEVER falsely marked Verified.
+test "S26: strict GitHub shadow mode is read-only against GitHub, bisects exact culprits, records dry-run revertability, and skips unconfigured repos" {
+    provide { std.sys.Host } {
+        let w = spawn_world("s26_shadow")?
+        defer { close_world(move w) }
+        let gh_bare = attach_github_upstream(w)?
+
+        // Plant a hostile post-receive hook on the local bare mirror that would push refs/heads/* to GitHub;
+        // shadow mode MUST disarm it before syncing!
+        let hostile_hook = "${w.origin_bare}/hooks/post-receive"
+        std.sys.write_text(hostile_hook, "#!/bin/sh\ngit push origin refs/heads/dev:refs/heads/dev\n")?
+        let _ = gh_run_ok("chmod", ["+x", hostile_hook.clone()], w.root)?
+
+        // Remove any pre-seeded lkgr ref so shadow mode starts with empty unverified lkgr
+        let _ = vein_cli.run_cmd("git", ["update-ref", "-d", "refs/lkgr/services"], w.origin_bare)?
+        let _ = vein_cli.run_cmd("git", ["update-ref", "-d", "refs/lkgr/desktop"], w.origin_bare)?
+        let _ = vein_cli.run_cmd("git", ["update-ref", "-d", "refs/lkgr/services"], gh_bare)?
+        let _ = vein_cli.run_cmd("git", ["update-ref", "-d", "refs/lkgr/desktop"], gh_bare)?
+
+        let shadow_cfg = vein_core.TrainConfig {
+            repo: w.config.repo.clone(),
+            trunk: w.config.trunk.clone(),
+            max_fix_attempts: 3,
+            batch_window_seconds: 300,
+            batch_max_commits: 6,
+            irreversible_paths: w.config.irreversible_paths.clone(),
+            domains: w.config.domains.clone(),
+            shadow_mode: true,
+        }
+        let rt_shadow = vein_server.ServerRuntime {
+            origin_bare: w.origin_bare.clone(),
+            config: shadow_cfg,
+            allowed_signers: w.allowed_signers.clone(),
+            scratch_dir: w.scratch_dir.clone(),
+            quarantine_agent: "",
+            central_runner_id: "central-s26",
+            allow_unsigned_dev: false,
+            upstream_remote: "origin",
+            upstream_url: gh_bare.clone(),
+            shadow_mode: true,
+        }
+
+        // Second repo: empty / unconfigured repo (like tabula-rasa)
+        let uncfg_train = vein_core.TrainConfig {
+            repo: "builtbyfriends/tabula-rasa",
+            trunk: "main",
+            max_fix_attempts: 3,
+            batch_window_seconds: 300,
+            batch_max_commits: 6,
+            irreversible_paths: [],
+            domains: [],
+            shadow_mode: true,
+            unconfigured: true,
+            unconfigured_reason: "empty repository (no commits yet)",
+        }
+        let rt_empty = vein_server.ServerRuntime {
+            origin_bare: "",
+            config: uncfg_train,
+            allowed_signers: w.allowed_signers.clone(),
+            scratch_dir: w.scratch_dir.clone(),
+            quarantine_agent: "",
+            central_runner_id: "central-s26",
+            allow_unsigned_dev: false,
+            shadow_mode: true,
+            unconfigured: true,
+            unconfigured_reason: "empty repository (no commits yet)",
+        }
+
+        let multi = vein_server.MultiRepoRuntime {
+            repos: [rt_shadow, rt_empty],
+            require_auth: false,
+        }
+
+        provide { sql.sqlite.Memory, vein_server.VeinMultiRepoLive(multi), vein_server.VeinApi.App, http.Call.Loopback } {
+            vein_server.init_schema()?
+            let api = vein_server.VeinApi.Client { base: "http://local" }
+
+            // 1. Direct landing into a shadowed repo MUST be rejected (403 Forbidden)
+            let ws_land = clone_agent_ws(w, "s26_blocked_land")?
+            let _ = commit_edit(ws_land, "services/cli-runner/blocked.txt", "nope\n", "feat(services): blocked land")?
+            let req_blocked = http_land_req(w, ws_land, "services", "blocked", "thr_blk", "blocked", w.agent_a_key, "dev-a")?
+            let land_status = try {
+                let _ = api.land(req_blocked)?
+                200u16
+            } catch {
+                http.ClientError.Response { status, .. } => status,
+                _ => 0u16,
+            }
+            assert land_status == 403u16
+
+            // 2. Healthy GitHub commit C1 -> shadow mode pulls C1, disarms post-receive hook, passes real Tier-2,
+            //    advances local shadow refs/lkgr/services, and NEVER pushes anything to gh_bare!
+            let gh_ws = clone_direct_github_ws(w.root, gh_bare, "shadow_human", "dev")?
+            let _ = commit_edit(gh_ws, "services/cli-runner/good1.txt", "c1 ok\n", "feat(services): good commit c1")?
+            let _ = gh_run_ok("git", ["push", "origin", "dev"], gh_ws)?
+            let c1_sha = gh_run_ok("git", ["rev-parse", "refs/heads/dev"], gh_bare)?
+
+            let tick1 = api.tick()?
+            // Post-receive hook MUST be removed and pushurl disabled
+            let hook_exists = vein_cli.run_cmd("test", ["-e", hostile_hook], w.root)?.exit_code == 0
+            assert !hook_exists
+            let push_url = gh_run_ok("git", ["remote", "get-url", "--push", "origin"], w.origin_bare)?
+            assert push_url == "DISABLED-SHADOW-MODE"
+
+            // Local shadow LKGR advanced to c1_sha, while GitHub upstream has NO refs/lkgr/services!
+            assert origin_ref(w, "refs/lkgr/services")? == c1_sha
+            let gh_has_lkgr = vein_cli.run_cmd("git", ["rev-parse", "--verify", "refs/lkgr/services"], gh_bare)?.exit_code == 0
+            assert !gh_has_lkgr
+
+            // Empty repo MUST be marked skipped/unconfigured (NEVER verified)
+            let repos1 = api.list_repos()?
+            assert repos1.len() == 2
+            assert repos1[0].shadow_mode
+            assert repos1[0].check_status == "configured"
+            assert repos1[0].domains[0].status == "verified"
+            assert repos1[0].domains[0].lkgr_sha == c1_sha
+            assert repos1[1].repo == "builtbyfriends/tabula-rasa"
+            assert repos1[1].check_status == "skipped"
+            assert repos1[1].shadow_mode
+
+            // 3. Push 3 commits to GitHub: C2 (good), C3 (breaks Tier-2!), C4 (good on unrelated file).
+            //    Shadow mode MUST bisect to EXACT culprit C3, record error logs + dry_run_revertable=true,
+            //    hold lkgr at C1, and NEVER push a revert commit to GitHub or mutate local mirror trunk!
+            let _ = commit_edit(gh_ws, "services/cli-runner/good2.txt", "c2 ok\n", "feat(services): good commit c2")?
+            let c2_sha = gh_run_ok("git", ["rev-parse", "HEAD"], gh_ws)?
+            let _ = commit_edit(gh_ws, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_FAIL_SHADOW_C3\n", "feat(services): break tier2 in c3")?
+            let c3_sha = gh_run_ok("git", ["rev-parse", "HEAD"], gh_ws)?
+            let _ = commit_edit(gh_ws, "services/cli-runner/good4.txt", "c4 ok\n", "feat(services): unrelated c4")?
+            let c4_sha = gh_run_ok("git", ["rev-parse", "HEAD"], gh_ws)?
+            let _ = gh_run_ok("git", ["push", "origin", "dev"], gh_ws)?
+            assert c2_sha != c3_sha && c3_sha != c4_sha
+
+            let tick2 = api.tick()?
+            let found_c3 = false
+            for i in 0..tick2.domains.len() {
+                let d = tick2.domains[i]
+                if d.domain == "services" && d.ran {
+                    assert !d.passed
+                    assert d.culprit_commit_sha == c3_sha
+                    assert d.lkgr_sha == c1_sha
+                    assert d.action == "shadow_failure_revertable"
+                    assert d.dry_run_revertable
+                    assert !d.failure_log_tail.trim().is_empty()
+                    found_c3 = true
+                }
+            }
+            assert found_c3
+
+            // GitHub AND local mirror trunk MUST still be at c4_sha (ZERO revert commits pushed or created!)
+            assert gh_run_ok("git", ["rev-parse", "refs/heads/dev"], gh_bare)? == c4_sha
+            assert origin_ref(w, "refs/heads/dev")? == c4_sha
+            // Local shadow LKGR MUST still be held at c1_sha!
+            assert origin_ref(w, "refs/lkgr/services")? == c1_sha
+
+            // Failure MUST be exposed clearly in GET /repos and GET /quarantine for the dashboard app!
+            let repos2 = api.list_repos()?
+            let svc_dom = repos2[0].domains[0]
+            assert svc_dom.status == "failing"
+            assert svc_dom.lkgr_sha == c1_sha
+            assert svc_dom.failing_commit_sha == c3_sha
+            assert svc_dom.dry_run_revertable
+            assert svc_dom.last_action == "shadow_failure_revertable"
+            assert !svc_dom.failure_log_tail.trim().is_empty()
+
+            let quar = api.list_quarantine()?
+            assert !quar.is_empty()
+            let handoff = api.get_handoff(svc_dom.failing_bundle_id)?
+            assert handoff.central_failure_receipt.exit_code != 0
+            assert !handoff.central_failure_receipt.log_tail.trim().is_empty()
+
+            // 4. Fix-forward commit C5 pushed to GitHub -> shadow mode verifies C5, advances shadow lkgr to C5,
+            //    clears failure state, and STILL never pushes anything to GitHub!
+            let _ = commit_edit(gh_ws, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_OK\n", "fix(services): restore tier2 in c5")?
+            let c5_sha = gh_run_ok("git", ["rev-parse", "HEAD"], gh_ws)?
+            let _ = gh_run_ok("git", ["push", "origin", "dev"], gh_ws)?
+
+            let _ = api.tick()?
+            assert origin_ref(w, "refs/lkgr/services")? == c5_sha
+            let repos3 = api.list_repos()?
+            assert repos3[0].domains[0].status == "verified"
+            assert repos3[0].domains[0].lkgr_sha == c5_sha
+            assert repos3[0].domains[0].failing_commit_sha == ""
+            // Still ZERO refs/lkgr pushed to GitHub!
+            assert vein_cli.run_cmd("git", ["rev-parse", "--verify", "refs/lkgr/services"], gh_bare)?.exit_code != 0
+
+            // 5. Irreversible path breaking commit C6 -> irreversible_paths rule MUST NEVER be relaxed:
+            //    dry_run_revertable MUST be false and action MUST be shadow_failure_irreversible!
+            std.sys.write_text("$gh_ws/packages/bwf-core/migrations/0099_irrev.sql", "DROP TABLE old_cache;\n")?
+            let _ = gh_run_ok("git", ["add", "packages/bwf-core/migrations/0099_irrev.sql"], gh_ws)?
+            let _ = commit_edit(gh_ws, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_FAIL_IRREV\n", "feat(db): irreversible break c6")?
+            let c6_sha = gh_run_ok("git", ["rev-parse", "HEAD"], gh_ws)?
+            let _ = gh_run_ok("git", ["push", "origin", "dev"], gh_ws)?
+
+            let tick4 = api.tick()?
+            let found_irrev = false
+            for i in 0..tick4.domains.len() {
+                let d = tick4.domains[i]
+                if d.domain == "services" && d.ran {
+                    assert !d.passed
+                    assert d.culprit_commit_sha == c6_sha
+                    assert d.lkgr_sha == c5_sha
+                    assert d.action == "shadow_failure_irreversible"
+                    assert !d.dry_run_revertable
+                    found_irrev = true
+                }
+            }
+            assert found_irrev
+            // GitHub trunk untouched at c6_sha and local shadow lkgr still held at c5_sha
+            assert gh_run_ok("git", ["rev-parse", "refs/heads/dev"], gh_bare)? == c6_sha
+            assert origin_ref(w, "refs/lkgr/services")? == c5_sha
+            let _ = tick1
+        }
+    }
+}

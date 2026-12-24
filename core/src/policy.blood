@@ -97,6 +97,31 @@ pub fn extraction_strategy(bundle: ChangeBundle) -> ExtractionStrategy {
     ExtractionStrategy.AutoRevertToQuarantine
 }
 
+/// Pure policy: in strict GitHub Shadow Mode (`shadow_mode == true`), Vein MUST remain strictly
+/// read-only against GitHub and never push `refs/heads/*`, revert commits, or tags upstream.
+pub fn allow_upstream_push(shadow_mode: bool) -> bool {
+    !shadow_mode
+}
+
+/// Pure policy: classifies a Tier-2 failure in strict Shadow Mode without mutating trunk or GitHub.
+/// Preserves the `irreversible_paths` invariant: an irreversible commit is NEVER marked revertable.
+/// Returns `(bundle_state, action_label, dry_run_revertable)`.
+pub fn shadow_failure_action(irreversible: bool, dry_run_revert_ok: bool) -> (BundleState, str, bool) {
+    if irreversible {
+        return (BundleState.FixForward, "shadow_failure_irreversible", false)
+    }
+    if dry_run_revert_ok {
+        return (BundleState.FixForward, "shadow_failure_revertable", true)
+    }
+    (BundleState.FixForward, "shadow_failure_not_revertable", false)
+}
+
+/// Pure policy: a domain may only verify commits and advance `refs/lkgr/*` when the repo is
+/// configured and at least one real Tier-2 check is defined.
+pub fn is_domain_configured(unconfigured: bool, tier2_checks: Vec<CheckSpec>) -> bool {
+    !unconfigured && !tier2_checks.is_empty()
+}
+
 /// Pure Quarantine / FixForward state transition function.
 /// Enforces bounded retries (`attempts < max_attempts`) before mandatory HIL escalation.
 pub fn apply_quarantine_action(
