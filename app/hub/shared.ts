@@ -107,7 +107,12 @@ export class SharedEngine extends Engine {
     if (path === "/quarantine") return Response.json(await this.quarantine());
     const [, kind, id = "", rest] = path.split("/");
     const missing = () => Response.json({ error: `Not found: GET ${path}` }, { status: 404 });
-    const wanted = decodeURIComponent(id);
+    let wanted: string;
+    try {
+      wanted = decodeURIComponent(id);
+    } catch {
+      return missing();
+    }
     const detail = await this.bundle(wanted).catch(() => undefined);
     if (!detail) return missing();
     if (kind === "bundles" && rest === undefined) return Response.json(detail);

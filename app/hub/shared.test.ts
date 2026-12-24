@@ -91,6 +91,11 @@ test("nobody can change it through the hub", async () => {
   expect(asked.filter((one) => !one.startsWith("GET "))).toEqual([]);
 });
 
+test("a bundle id that isn't a valid address is not found", async () => {
+  const response = await fetch(`${running.url}/r/shop/bundles/%`, { headers: { Authorization: `Bearer ${running.hub.keys.personKey}` } });
+  expect(response.status).toBe(404);
+});
+
 test("a repo that the server doesn't have is not found, and a server in trouble is an error", async () => {
   const url = `http://127.0.0.1:${server.port}`;
   expect((await new SharedEngine(new SharedServer(url, TOKEN, 60_000), "acme/gone").forward("GET", "/train/status")).status).toBe(404);
