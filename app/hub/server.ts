@@ -15,6 +15,8 @@ import { join } from "./files";
 
 const WEB = join(import.meta.dir, "../dist/web");
 const SEEN_EVERY_MS = 15_000;
+/** The agent that tools are when a person connects them by signing in with Cloudflare. */
+const SIGNED_IN_TOOLS = "signed-in-tools";
 
 const say = (status: number, error: string, headers?: Record<string, string>) => Response.json({ error }, { status, headers });
 
@@ -49,7 +51,10 @@ export async function startHub(config: HubConfig): Promise<RunningHub> {
   const hub = new Hub(config, await Keys.open(config.data, config.person));
   const mirror = new Mirror(hub);
 
+  if (config.access?.toolsAudience) hub.keys.addKeyless(SIGNED_IN_TOOLS);
+
   hub.write((tx) => {
+    tx.places.put({ id: "hub", signOutUrl: config.access ? `${config.url}/cdn-cgi/access/logout` : "" });
     // Repos that are no longer in hub.json, and agents that `bun run hub agent` added or removed.
     for (const { id } of tx.repos.all()) if (!hub.repo(id)) tx.repos.delete(id);
     for (const { name, revoked } of hub.keys.agents()) tx.agents.put({ doing: "", lastSeenAt: 0, ...tx.agents.get(name), id: name, revoked });
@@ -95,11 +100,16 @@ export async function startHub(config: HubConfig): Promise<RunningHub> {
     }
   }
 
-  function mcp(request: Request): Response | Promise<Response> {
+  async function mcp(request: Request): Promise<Response> {
     if (request.method !== "POST") return say(405, "Use POST");
-    const caller = hub.keys.caller(keyIn(request));
+    const caller = hub.keys.caller(keyIn(request)) ?? (await signedInTool(request));
     if (caller?.kind !== "agent") return say(401, "Send an agent's key as a bearer token", { "WWW-Authenticate": "Bearer" });
     return answerMcp(request, (name, input) => perform(caller, name, input));
+  }
+
+  /** An agent and never the person, because the hub can't tell what the person did from what the tool did. */
+  async function signedInTool(request: Request): Promise<Caller | null> {
+    return hub.keys.isActive(SIGNED_IN_TOOLS) && (await hub.access?.tool(request)) ? { kind: "agent", name: SIGNED_IN_TOOLS } : null;
   }
 
   async function repoRoute(request: Request, path: string, key: string | undefined): Promise<Response> {

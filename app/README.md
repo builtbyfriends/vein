@@ -52,6 +52,26 @@ Put the token in that environment variable, not in `hub.json`. Without it, only 
 
 **Addresses.** The hub and its servers only listen on this computer. To reach the hub from elsewhere, put a tunnel with HTTPS in front of the hub's port, and set `url`. Never expose a `vein-server`: it doesn't check who asks.
 
+**Signing in with Cloudflare.** With [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/) in front of the tunnel, people sign in there and don't need the key:
+
+```json
+{
+  "url": "https://vein.example.com",
+  "access": {
+    "team": "https://example.cloudflareaccess.com",
+    "audience": "<audience tag of the application for the app>",
+    "toolsAudience": "<audience tag of the application for /mcp>",
+    "emails": ["you@example.com"]
+  }
+}
+```
+
+- Make two self-hosted applications: one for the whole address, and one for `/mcp` with managed OAuth turned on. They have to be separate, because a tool's token for a shared one would also open the app, where it could answer its own questions.
+- Make `/api`, `/api/*`, `/r/*` and `/as/*` public in the first one. The `vein` CLI, Git and agents that run on their own can't sign in there, and the hub still asks them for a key.
+- Everyone in `emails` acts as `person`. The hub checks Cloudflare's signature on each request, and never trusts a plain header with an email address.
+- Tools that connect to `/mcp` this way are together one agent, `signed-in-tools`. Revoke it on the Agents page to keep them all out.
+- Build the app for that address, with `VEIN_HUB_URL=https://vein.example.com bun run web`. The desktop app can't sign in with Cloudflare.
+
 ## For agents
 
 `GET /api` lists every operation, and `/mcp` has the same ones as MCP tools. Both take the agent's key as a bearer token.
@@ -109,7 +129,7 @@ bearer_token_env_var = "VEIN_AUTH"
 claude mcp add --transport http vein http://127.0.0.1:4300/mcp --header "Authorization: Bearer $VEIN_AUTH"
 ```
 
-Conductor takes MCP servers in its settings, and shows text as far as we know. claude.ai needs OAuth and a public address, which the hub doesn't have.
+Conductor takes MCP servers in its settings, and shows text as far as we know. claude.ai needs OAuth and a public address, which Cloudflare Access can add (see *Signing in with Cloudflare*).
 
 `bun run demo` prints a key to try this with. `bun run web` builds the cards too.
 

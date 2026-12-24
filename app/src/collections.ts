@@ -189,6 +189,9 @@ export const Agent = collection("agents", {
   revoked: flag(false),
 });
 
+/** One row, "hub", about the hub itself. `signOutUrl` is empty when people sign in with the key. */
+export const Place = collection("places", { signOutUrl: text() });
+
 export const Event = collection(
   "events",
   {

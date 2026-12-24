@@ -3,6 +3,7 @@
 - `src/` is the Doomed app. Read `node_modules/doomed/AGENTS.md` before you change it.
 - `src/sync.ts` is the data that the hub and the app share. People only write through its mutators.
 - `hub/` is the server. `gate.ts` decides what gets to a `vein-server`, and every change to it needs a test in `hub.test.ts`.
+- `hub/access.ts` decides who Cloudflare signed in. Someone at a window is the person, and a tool at `/mcp` is always an agent. Every change to it needs a test in `access.test.ts`.
 - `card/` is a second, small Doomed app: what `/mcp` shows inside of coding tools. `hub/cards.ts` makes what it shows, and `card/bridge.ts` talks to the tool. A card has the agent's key, so it can never decide what only a person can.
 - `demo/engine.ts` stands in for `vein-server`. Change it only to match what `../server` does.
 - Vein's own words, such as "quarantined" and "bundle", don't show in the app. `src/components/words.ts` has the ones that do.
