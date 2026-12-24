@@ -11,3 +11,8 @@
 *.key
 deploy/runtime/
 
+
+/app/node_modules/
+/app/dist/
+/app/.vein-hub/
+/app/hub.json

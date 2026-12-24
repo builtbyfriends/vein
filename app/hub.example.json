@@ -1,0 +1,11 @@
+{
+  "person": "Zack",
+  "port": 4300,
+  "url": "http://127.0.0.1:4300",
+  "data": ".vein-hub",
+  "veinServer": {
+    "command": "../bin/vein-server",
+    "every": 60
+  },
+  "repos": []
+}
