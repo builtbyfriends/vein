@@ -1,0 +1,22 @@
+{
+  "name": "vein-app",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "demo": "bun demo/run.ts",
+    "hub": "bun hub/main.ts",
+    "web": "bunx --bun doomed web",
+    "start": "bunx --bun doomed start",
+    "build": "bunx --bun doomed build",
+    "dmg": "bunx --bun doomed dmg",
+    "check": "bunx --bun doomed check && bunx --bun tsc -p tsconfig.hub.json && bun test hub"
+  },
+  "dependencies": {
+    "doomed": "file:../../doomed/packages/doomed"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "typescript": "^7.1.2"
+  },
+  "engines": { "bun": ">=1.5.0" }
+}
