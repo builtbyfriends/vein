@@ -142,7 +142,12 @@ export const Review = feature("review", {
     readAll: {
       input: { changeId: text(), on: flag() },
       run: (s, { changeId, on }, { db, mutate }) => {
-        for (const chapter of db.chapters.by("byChange", changeId)) for (const what of [chapter.id, ...chapter.files]) mutate.setRead({ changeId, what, on });
+        for (const chapter of db.chapters.by("byChange", changeId)) {
+          for (const what of [chapter.id, ...chapter.files]) {
+            mutate.setRead({ changeId, what, on });
+            delete s.open[cardId(what)];
+          }
+        }
         s.menu = "";
       },
     },

@@ -2,7 +2,7 @@
 import type { Caller } from "./keys";
 import { loadTrain, type RepoConfig } from "./config";
 import { snake } from "./engine";
-import { clip, inspectBundle } from "./git";
+import { clip, inspectBundle, type Candidate } from "./git";
 import { APPROVAL_OPTIONS, type Hub } from "./hub";
 
 /** The same as `path_matches_pattern` in core/src/policy.blood. */
@@ -72,13 +72,16 @@ async function land(hub: Hub, caller: Caller, repo: RepoConfig, body: any): Prom
   let approved: string | undefined;
   // Without the commits, vein-server only answers with the checks to run. It can't land anything.
   if (typeof body.git_bundle_b64 === "string" && body.git_bundle_b64.trim() && repo.askBeforeIrreversible !== false) {
+    const train = loadTrain(repo);
+    let landing: Candidate;
     try {
-      const answer = await approval(hub, caller, repo, body);
-      if (answer instanceof Response) return answer;
-      approved = answer;
+      landing = await inspectBundle(repo.git, train.trunk, body.git_bundle_b64);
     } catch (error) {
       return say(409, `The hub couldn't read these commits, so it didn't pass them on. Rebase on trunk and try again. ${error instanceof Error ? error.message : ""}`);
     }
+    const answer = approval(hub, caller, repo, body, train.irreversiblePaths, landing);
+    if (answer instanceof Response) return answer;
+    approved = answer;
   }
 
   const response = await hub.engines.get(repo.name)!.forward("POST", "/bundles/land", JSON.stringify(body));
@@ -98,9 +101,7 @@ async function land(hub: Hub, caller: Caller, repo: RepoConfig, body: any): Prom
 }
 
 /** Returns nothing when the change may land, or what a person approved. */
-async function approval(hub: Hub, caller: Caller, repo: RepoConfig, body: any): Promise<Response | string | undefined> {
-  const { trunk, irreversiblePaths } = loadTrain(repo);
-  const { paths, fingerprint, patch, commits } = await inspectBundle(repo.git, trunk, body.git_bundle_b64);
+function approval(hub: Hub, caller: Caller, repo: RepoConfig, body: any, irreversiblePaths: string[], { paths, fingerprint, patch, commits }: Candidate): Response | string | undefined {
   const touched = paths.filter((path) => irreversiblePaths.some((pattern) => matches(path, pattern)));
   if (touched.length === 0 && body.bundle.irreversible !== true) return;
 

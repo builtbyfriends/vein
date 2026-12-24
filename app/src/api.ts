@@ -11,8 +11,8 @@ new file mode 100644
 +export const rate = 0.2;
 +export const tax = (total: number) => total * rate;`;
 
-/** Lines 1 to 30 of a file, where only one changed. */
-const long = Array.from({ length: 30 }, (_, index) => (index === 19 ? "-  return 1;\n+  return tax(total);" : ` // Line ${index + 1}`)).join("\n");
+/** Lines 5 to 34 of a file, where only one changed. */
+const long = Array.from({ length: 30 }, (_, index) => (index === 19 ? "-  return 1;\n+  return tax(total);" : ` // Line ${index + 5}`)).join("\n");
 const purge = `diff --git a/infra/purge.ts b/infra/purge.ts
 new file mode 100644
 --- /dev/null
@@ -37,7 +37,7 @@ new file mode 100644
 const total = `diff --git a/api/total.ts b/api/total.ts
 --- a/api/total.ts
 +++ b/api/total.ts
-@@ -1,30 +1,30 @@
+@@ -5,30 +5,30 @@
 ${long}`;
 
 const change = { repo: "shop", domain: "api", body: "", author: "Zack", taskId: "", irreversible: false, entangled: false, diverged: false, attempts: 0, maxAttempts: 3, added: 2, removed: 0, files: 1, diff, transcript: "user: add tax" };

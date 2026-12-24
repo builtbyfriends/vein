@@ -244,8 +244,10 @@ export const operations: Record<string, Operation> = {
     },
   ),
 
-  resolve_finding: operation("Marks a finding as fixed, or as not a problem.", { finding: id("The finding's id"), why: { type: "string", description: "What fixed it, or why it isn't a problem", max: LONG } }, (hub, agent, { finding, why }) => {
-    const { changeId, path, line } = need(hub.row("findings", finding), `finding ${finding}`);
+  resolve_finding: operation("Marks a finding as fixed, or as not a problem. For the agent that reported it, and the one whose change it is.", { finding: id("The finding's id"), why: { type: "string", description: "What fixed it, or why it isn't a problem", max: LONG } }, (hub, agent, { finding, why }) => {
+    const { changeId, path, line, by } = need(hub.row("findings", finding), `finding ${finding}`);
+    const owner = hub.row("changes", changeId)?.agent;
+    if (agent !== by && agent !== owner) throw new Refused(403, `Only ${by}${owner && owner !== by ? ` or ${owner}` : ""} can resolve this`);
     hub.write((tx) => {
       tx.findings.patch(finding, { resolved: true });
       tx.notes.put({ id: hub.id("note"), changeId, by: agent, at: Date.now(), path, line, findingId: finding, text: why });

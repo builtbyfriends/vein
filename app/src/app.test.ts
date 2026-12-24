@@ -124,6 +124,7 @@ test("the diff shows single commits, folds what didn't change, and lists what te
   t.press("Delete old orders");
   t.press("Diff");
   t.sees("keeps orders from last year", "Changed files");
+  t.sees("4 unchanged lines");
   t.press("16 unchanged lines");
   t.seesNo("16 unchanged lines");
   t.press("Commits");
@@ -147,4 +148,29 @@ test("a change gets a task, and shows it", (t) => {
   t.press("Create a task");
   t.press("Task: Delete old orders");
   t.sees("Delete old orders", "Task");
+  t.press("Recent pages");
+  t.sees("Task: Delete old orders", "Recent pages");
+});
+
+test("a change can get another task, and lose it", (t) => {
+  t.press("Reviews");
+  t.press("Delete old orders");
+  t.press("Link a task");
+  t.press("Search for products");
+  t.press("Link a task");
+  t.press("Unlink the task");
+  t.sees("No task");
+});
+
+test("a card that someone opened closes when all is marked as reviewed", (t) => {
+  t.press("Reviews");
+  t.press("Delete old orders");
+  t.press("Diff");
+  t.press("Reviewed api/total.ts");
+  t.press("Open api/total.ts");
+  t.press("Guide");
+  t.press("Guide actions");
+  t.press("Mark all as reviewed");
+  t.press("Diff");
+  t.seesNo("Fold api/total.ts");
 });

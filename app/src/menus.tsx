@@ -33,8 +33,16 @@ export const Menus = feature("menus", {
 
     if (menu === "history") {
       const seen = [...new Set(Router.state.history.toReversed())].slice(0, 12);
-      const nameOf = (path: string) => db.changes.get(openChange(path)?.id ?? "")?.title ?? db.tasks.get(path.replace("/tasks/", ""))?.title ?? { "/": "Inbox", "/tasks": "Tasks", "/changes": "Reviews", "/agents": "Agents" }[path] ?? path.replace("/code/", "");
-      const entries: Entry[] = [...new Map(seen.map((path) => [nameOf(path), path]))].map(([label, path]) => ({ icon: openChange(path) ? "change" : "page", label, onPress: () => go(path) }));
+      const taskNamed = (path: string) => {
+        const title = db.tasks.get(path.replace("/tasks/", ""))?.title;
+        return title && `Task: ${title}`;
+      };
+      const nameOf = (path: string) => db.changes.get(openChange(path)?.id ?? "")?.title ?? taskNamed(path) ?? { "/": "Inbox", "/tasks": "Tasks", "/changes": "Reviews", "/agents": "Agents" }[path] ?? path.replace("/code/", "");
+      // The tabs of a change are one page here.
+      const pageOf = (path: string) => openChange(path)?.id ?? path;
+      const entries = seen
+        .filter((path, index) => seen.findIndex((one) => pageOf(one) === pageOf(path)) === index)
+        .map((path): Entry => ({ icon: openChange(path) ? "change" : "page", label: nameOf(path), onPress: () => go(path) }));
       return show("menu-history", "Recent pages", <Entries groups={[entries]} />);
     }
     if (menu === "settings") {
@@ -97,7 +105,9 @@ export const Menus = feature("menus", {
         "link-task",
         "Link a task",
         <Scroll label="Tasks to link" maxHeight={360} gap="none">
-          {entries.length > 0 ? <Entries groups={[!!change.taskId && [{ icon: "close", label: "Unlink the task", onPress: () => a.linkTask({ changeId: id, taskId: "" }) }], entries].filter((one) => !!one)} /> : <Text size="sm" color="muted">{`There are no other tasks in ${change.repo}.`}</Text>}
+          {change.taskId && <Entries groups={[[{ icon: "close", label: "Unlink the task", onPress: () => a.linkTask({ changeId: id, taskId: "" }) }]]} />}
+          {change.taskId && <Divider />}
+          {entries.length > 0 ? <Entries groups={[entries]} /> : <Text size="sm" color="muted">{`There are no other tasks in ${change.repo}.`}</Text>}
         </Scroll>,
         "bottom-end",
       );

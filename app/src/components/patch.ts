@@ -48,6 +48,7 @@ function read(diff: string): FilePatch[] {
       file = { path: row.slice(row.lastIndexOf(" b/") + 3), isNew: false, isGone: false, added: 0, removed: 0, widest: 0, hunks: [] };
       files.push(file);
       lines = undefined;
+      now = 0;
       continue;
     }
     if (!file) continue;

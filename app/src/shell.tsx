@@ -89,7 +89,7 @@ export const Shell = feature("shell", {
     const tabs = [...new Set([...history.map((one) => openChange(one)?.id ?? ""), ...waiting.map(({ changeId }) => changeId)])]
       .flatMap((id) => db.changes.get(id) ?? [])
       .filter(({ id, state }) => id === here || !["Merged", "Closed"].includes(sectionOf[state]))
-      .slice(-MOST_TABS);
+      .filter(({ id }, index, all) => id === here || index >= all.length - MOST_TABS);
     const firstRepo = db.repos.all()[0]?.id;
     const rail = (to: string, label: string, icon: string, dot = false) => {
       const on = to === "/" ? path === "/" : path.startsWith(to.startsWith("/code/") ? "/code/" : to);

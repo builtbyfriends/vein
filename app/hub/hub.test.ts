@@ -248,6 +248,8 @@ test("agents write the guide of their own change, and talk about each other's", 
   const finding = { change: id, path: "api/new.ts", line: 1, title: "It is empty", body: "Remove it." };
   expect((await call(bob, "report_finding", { ...finding, priority: "bad" })).status).toBe(400);
   const { body } = await call(bob, "report_finding", { ...finding, priority: "P2" });
+  const cleo = running.hub.keys.addAgent("cleo");
+  expect((await call(cleo, "resolve_finding", { finding: body.finding, why: "No." })).status).toBe(403);
   await call(ada, "resolve_finding", { finding: body.finding, why: "It is for later." });
   await call(ada, "note_change", { change: id, text: "Ready to read." });
   const seen = (await call(bob, "get_change", { change: id })).body;
@@ -272,6 +274,17 @@ test("commits that the hub can't read don't get past it", async () => {
   const response = await post("/r/shop/bundles/land", ada, { bundle: { id: "bnd_x", context: {} }, receipts: [], git_bundle_b64: "bm90IGEgYnVuZGxl" });
   expect(response.status).toBe(409);
   expect(shop.engine.bundles.size).toBe(0);
+});
+
+test("when the hub can't save the question, it doesn't blame the commits or land them", async () => {
+  running.hub.ask = () => {
+    throw new Error("disk full");
+  };
+  const work = await edit(join(dir, "migration"), clone(ada), { "infra/migrations/002.sql": "DROP TABLE orders;\n" });
+  const failure = await landHead(work, at(ada), { intent: "Drop orders", domain: "infra" }).then((result) => JSON.stringify(result), String);
+  expect(failure).not.toContain("Rebase");
+  expect(shop.engine.bundles.size).toBe(0);
+  expect(decisions()).toHaveLength(0);
 });
 
 test("an agent can't do what is for a person or for vein-server", async () => {
