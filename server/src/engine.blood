@@ -23,6 +23,19 @@ pub struct ServerRuntime {
     pub allow_unsigned_dev: bool,
     pub doomed_updates_url: str = "",
     pub doomed_publish_token: str = "",
+    pub upstream_remote: str = "",
+    pub upstream_url: str = "",
+    pub github_app_helper: str = "",
+    pub is_private: bool = false,
+}
+
+/// Multi-repo runtime holding one or more `ServerRuntime` entries plus shared GitHub App auth config.
+@derive(Eq, Show)
+pub struct MultiRepoRuntime {
+    pub repos: Vec<ServerRuntime>,
+    pub github_app_helper: str = "",
+    pub require_auth: bool = false,
+    pub static_token: str = "",
 }
 
 /// Outcome of a central Tier-2 rolling batch verification + optional culprit bisection.
@@ -498,6 +511,11 @@ pub fn land_git_bundle_to_remote(
         fail EngineError.SignatureInvalid { detail: "server has no allowed_signers configured and unsigned dev mode is disabled" }
     }
 
+    // Pre-land bidirectional sync: pull any direct GitHub pushes before squashing so trunk stays linear!
+    if !rt.upstream_remote.trim().is_empty() || !rt.upstream_url.trim().is_empty() {
+        let _ = sync_repo_bidirectional(rt)?
+    }
+
     // B. Decode Git bundle and fetch candidate commits into an isolated server staging clone
     let stage_root = eng_mktemp_dir("vein-http-stage")?
     let stage_dir = "$stage_root/repo"
@@ -662,6 +680,11 @@ pub fn land_git_bundle_to_remote(
         e => fail EngineError.StoreFailed { detail: std.text.show(e) }
     }
 
+    // Push landed commit + refs/context/<id> back to GitHub upstream immediately if configured
+    if !rt.upstream_remote.trim().is_empty() || !rt.upstream_url.trim().is_empty() {
+        let _ = sync_repo_bidirectional(rt)?
+    }
+
     vein_core.LandResponse {
         admitted: true,
         bundle_id: admitted.id.clone(),
@@ -784,13 +807,13 @@ pub fn run_tier2_batch(
 
     if tip_res.passed {
         // Advance refs/lkgr/<domain> in origin_bare and mark pending domain bundles Verified
-        let pending = try { list_pending_domain_bundles(domain_name)? } catch {
+        let pending = try { list_pending_repo_domain_bundles(cfg.repo, domain_name)? } catch {
             e => fail EngineError.StoreFailed { detail: std.text.show(e) }
         }
         let _ = eng_git_ok(["update-ref", dom.lkgr_ref.clone(), dev_sha.clone()], origin_bare)?
         let any_verdict_diverged = false
         try {
-            set_domain_lkgr(domain_name, dev_sha)?
+            set_repo_domain_lkgr(cfg.repo, domain_name, dev_sha)?
             for i in 0..pending.len() {
                 let pb = pending[i]
                 let verified = vein_core.ChangeBundle {
@@ -876,7 +899,7 @@ pub fn run_tier2_batch(
     }
 
     // Step 2: Batch failed -> Package-filtered binary culprit bisection over domain candidates only
-    let candidates = try { list_pending_domain_bundles(domain_name)? } catch {
+    let candidates = try { list_pending_repo_domain_bundles(cfg.repo, domain_name)? } catch {
         e => fail EngineError.StoreFailed { detail: std.text.show(e) }
     }
     if candidates.is_empty() {
@@ -1405,11 +1428,11 @@ pub fn run_quarantine_recovery(
 
 /// Returns true if any domain has pending bundles waiting for Tier-2 or quarantined bundles ready for recovery.
 pub fn has_pending_train_work(rt: ServerRuntime) -> bool needs { sql.Db } fails { sql.Error } {
-    if !rt.doomed_updates_url.trim().is_empty() {
+    if !rt.doomed_updates_url.trim().is_empty() || !rt.upstream_remote.trim().is_empty() || !rt.upstream_url.trim().is_empty() {
         return true
     }
     for i in 0..rt.config.domains.len() {
-        let pending = list_pending_domain_bundles(rt.config.domains[i].name)?
+        let pending = list_pending_repo_domain_bundles(rt.config.repo, rt.config.domains[i].name)?
         if !pending.is_empty() {
             return true
         }
@@ -1417,7 +1440,7 @@ pub fn has_pending_train_work(rt: ServerRuntime) -> bool needs { sql.Db } fails 
     if !rt.quarantine_agent.is_empty() {
         let q = list_quarantine_bundles()?
         for i in 0..q.len() {
-            if q[i].state == vein_core.BundleState.Quarantined {
+            if q[i].repo == rt.config.repo && q[i].state == vein_core.BundleState.Quarantined {
                 return true
             }
         }
@@ -1431,7 +1454,7 @@ pub fn should_flush_train_batch(rt: ServerRuntime) -> bool needs { sql.Db } fail
         return false
     }
     for i in 0..rt.config.domains.len() {
-        let pending = list_pending_domain_bundles(rt.config.domains[i].name)?
+        let pending = list_pending_repo_domain_bundles(rt.config.repo, rt.config.domains[i].name)?
         if pending.len() >= rt.config.batch_max_commits {
             return true
         }
@@ -1440,13 +1463,19 @@ pub fn should_flush_train_batch(rt: ServerRuntime) -> bool needs { sql.Db } fail
 }
 
 /// 7. Live Train Scheduler Tick:
-///    Verifies every domain with pending bundles (or uninitialized LKGR) via Tier-2 batch + bisection,
-///    dispatches `quarantine_agent` on any Quarantined bundles if configured, and re-verifies healed domains.
+///    Syncs bidirectional GitHub upstream, polls Doomed open crash incidents, verifies every domain with pending
+///    bundles (or uninitialized LKGR) via Tier-2 batch + bisection, dispatches `quarantine_agent`, pushes updated
+///    `refs/lkgr/*` and any `revert(quarantine)` commits back to GitHub, and promotes Doomed `canary -> lkgr`.
 pub fn run_train_tick(
     rt: ServerRuntime,
 ) -> vein_core.TrainTickResponse needs { sql.Db, std.sys.Process, std.sys.Fs } fails { EngineError } {
     let domain_results: Vec<vein_core.TrainTickDomainResult> = []
     let recovery_results: Vec<vein_core.TrainTickRecoveryResult> = []
+
+    // Step -1 (Bidirectional GitHub Inbound Sync): Fetch & ingest direct GitHub pushes BEFORE Tier-2!
+    if !rt.upstream_remote.trim().is_empty() || !rt.upstream_url.trim().is_empty() {
+        let _ = sync_repo_bidirectional(rt)?
+    }
 
     // Step 0 (Reverse Bridge): Poll Doomed update server for any open live crash rollback incidents
     // BEFORE advancing LKGR so crashing releases are immediately quarantined & auto-reverted!
@@ -1456,10 +1485,10 @@ pub fn run_train_tick(
 
     for i in 0..rt.config.domains.len() {
         let dom = rt.config.domains[i]
-        let pending = try { list_pending_domain_bundles(dom.name)? } catch {
+        let pending = try { list_pending_repo_domain_bundles(rt.config.repo, dom.name)? } catch {
             e => fail EngineError.StoreFailed { detail: std.text.show(e) }
         }
-        let cur_lkgr = try { get_domain_lkgr(dom.name)? } catch {
+        let cur_lkgr = try { get_repo_domain_lkgr(rt.config.repo, dom.name)? } catch {
             e => fail EngineError.StoreFailed { detail: std.text.show(e) }
         }
         if pending.is_empty() && !cur_lkgr.is_empty() {
@@ -1499,7 +1528,7 @@ pub fn run_train_tick(
         }
         for i in 0..q_bundles.len() {
             let qb = q_bundles[i]
-            if qb.state == vein_core.BundleState.Quarantined {
+            if qb.repo == rt.config.repo && qb.state == vein_core.BundleState.Quarantined {
                 let rec = run_quarantine_recovery(rt.origin_bare, rt.scratch_dir, rt.config, qb.id, rt.quarantine_agent)?
                 recovery_results.push(vein_core.TrainTickRecoveryResult {
                     bundle_id: rec.bundle_id.clone(),
@@ -1529,6 +1558,11 @@ pub fn run_train_tick(
                 }
             }
         }
+    }
+
+    // Step 2b (Bidirectional GitHub Outbound Push): Push updated refs/lkgr/* and any revert(quarantine) back to GitHub!
+    if !rt.upstream_remote.trim().is_empty() || !rt.upstream_url.trim().is_empty() {
+        let _ = sync_repo_bidirectional(rt)?
     }
 
     // Step 3 (Forward Bridge): When central Tier-2 promoted LKGR cleanly with no failures or synced incidents,

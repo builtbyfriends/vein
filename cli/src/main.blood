@@ -9,8 +9,10 @@ Commands:
   vein check [--config FILE] [--repo DIR] [--domain NAME] [--sign-key PATH]
   vein land --server URL --config FILE --intent TEXT [--repo DIR] [--domain NAME]
             [--thread-id ID] [--transcript FILE] [--sign-key PATH] [--doomed-receipt FILE] [--auto-check] [--sync]
-  vein status --server URL
-  vein tick --server URL
+  vein status --server URL [--token TOK]
+  vein repos --server URL [--token TOK]
+  vein sync [--repo OWNER/REPO] --server URL [--token TOK]
+  vein tick --server URL [--token TOK]
   vein incident ingest --server URL --bundle ID --app APP --reason TEXT [--recording FILE] [--explore-token TOKEN] [--stage trial] [--channel canary]
   vein release link --server URL --app APP --version NUM --bundle ID
   vein quarantine list --server URL
@@ -42,18 +44,43 @@ priv fn load_config(path: str) -> vein_core.TrainConfig needs { std.sys.Fs } fai
     std.json.decode<vein_core.TrainConfig>(raw)?
 }
 
-priv fn http_get_json<T: std.Json>(url: str) -> T needs { http.Client } fails { http.ClientError } {
-    let req = http.ClientRequest.get(url)
+priv fn resolve_bearer_token(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } {
+    let cli_tok = flag_value(args, "--token", "")
+    if !cli_tok.is_empty() { return cli_tok }
+    let env_vein = std.sys.Env.var("VEIN_TOKEN") ?? ""
+    if !env_vein.trim().is_empty() { return env_vein.trim() }
+    let env_gh = std.sys.Env.var("GH_TOKEN") ?? ""
+    if !env_gh.trim().is_empty() { return env_gh.trim() }
+    let gh = try { run_cmd("gh", ["auth", "token"], "")? } catch { _ => CmdResult { exit_code: 1, elapsed_ms: 0, stdout: "", stderr: "" } }
+    if gh.exit_code == 0 { return gh.stdout.trim() }
+    ""
+}
+
+priv fn http_get_json<T: std.Json>(url: str, token: str) -> T needs { http.Client } fails { http.ClientError } {
+    let req = if token.trim().is_empty() {
+        http.ClientRequest.get(url)
+    } else {
+        try { http.ClientRequest.get(url).with_header("Authorization", "Bearer ${token.trim()}")? } catch { _ => http.ClientRequest.get(url) }
+    }
     http.Client.execute(req)?.filter_status_ok()?.json<T>()?
 }
 
-priv fn http_post_json<B: std.Json, R: std.Json>(url: str, body: B) -> R needs { http.Client } fails { http.ClientError } {
-    let req = http.ClientRequest.post(url).with_json(body)
+priv fn http_post_json<B: std.Json, R: std.Json>(url: str, body: B, token: str) -> R needs { http.Client } fails { http.ClientError } {
+    let base = http.ClientRequest.post(url).with_json(body)
+    let req = if token.trim().is_empty() {
+        base
+    } else {
+        try { base.with_header("Authorization", "Bearer ${token.trim()}")? } catch { _ => http.ClientRequest.post(url).with_json(body) }
+    }
     http.Client.execute(req)?.filter_status_ok()?.json<R>()?
 }
 
-priv fn http_post_empty<R: std.Json>(url: str) -> R needs { http.Client } fails { http.ClientError } {
-    let req = http.ClientRequest.post(url)
+priv fn http_post_empty<R: std.Json>(url: str, token: str) -> R needs { http.Client } fails { http.ClientError } {
+    let req = if token.trim().is_empty() {
+        http.ClientRequest.post(url)
+    } else {
+        try { http.ClientRequest.post(url).with_header("Authorization", "Bearer ${token.trim()}")? } catch { _ => http.ClientRequest.post(url) }
+    }
     http.Client.execute(req)?.filter_status_ok()?.json<R>()?
 }
 
@@ -116,6 +143,7 @@ priv fn cmd_land(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
     let runner_id = flag_value(args, "--runner-id", "local-edge")
     let auto_check = has_flag(args, "--auto-check")
     let sync_after = has_flag(args, "--sync")
+    let token = resolve_bearer_token(args)
 
     let res = try {
         let cfg = load_config(cfg_path)?
@@ -189,6 +217,7 @@ priv fn cmd_land(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
                 git_bundle_b64: initial_bundle_b64,
                 full_transcript: transcript_raw.clone(),
             },
+            token,
         )?
 
         if !first_resp.admitted && !first_resp.missing_checks.is_empty() && auto_check {
@@ -209,6 +238,7 @@ priv fn cmd_land(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
                     git_bundle_b64,
                     full_transcript: transcript_raw,
                 },
+                token,
             )?
             if second_resp.admitted && sync_after {
                 let _ = run_cmd("git", ["fetch", "origin", cfg.trunk.clone()], repo_dir)?
@@ -251,8 +281,9 @@ priv fn cmd_land(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
 
 priv fn cmd_status(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
     let server = flag_value(args, "--server", "http://127.0.0.1:7420")
+    let token = resolve_bearer_token(args)
     try {
-        let st = http_get_json<vein_core.TrainStatus>("$server/train/status")?
+        let st = http_get_json<vein_core.TrainStatus>("$server/train/status", token)?
         std.sys.Stdio.write_out("${std.json.encode(st)}\n")?
         0u8
     } catch {
@@ -271,10 +302,62 @@ priv fn cmd_status(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
     }
 }
 
+priv fn cmd_repos(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
+    let server = flag_value(args, "--server", "http://127.0.0.1:7420")
+    let token = resolve_bearer_token(args)
+    try {
+        let list = http_get_json<Vec<vein_core.RepoStatusSummary>>("$server/repos", token)?
+        std.sys.Stdio.write_out("${std.json.encode(list)}\n")?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vein repos error: stdout write failed")
+            1u8
+        },
+        http.ClientError.Request { url, .. } => {
+            std.sys.Stdio.eprintln("vein repos error: request failed for $url")
+            1u8
+        },
+        http.ClientError.Response { url, status, .. } => {
+            std.sys.Stdio.eprintln("vein repos error: HTTP $status from $url")
+            1u8
+        },
+    }
+}
+
+priv fn cmd_sync(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
+    let server = flag_value(args, "--server", "http://127.0.0.1:7420")
+    let repo = flag_value(args, "--repo", "")
+    let token = resolve_bearer_token(args)
+    try {
+        let res = http_post_json<vein_core.RepoSyncRequest, Vec<vein_core.GitHubSyncResult>>(
+            "$server/repos/sync",
+            vein_core.RepoSyncRequest { repo },
+            token,
+        )?
+        std.sys.Stdio.write_out("${std.json.encode(res)}\n")?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vein sync error: stdout write failed")
+            1u8
+        },
+        http.ClientError.Request { url, .. } => {
+            std.sys.Stdio.eprintln("vein sync error: request failed for $url")
+            1u8
+        },
+        http.ClientError.Response { url, status, .. } => {
+            std.sys.Stdio.eprintln("vein sync error: HTTP $status from $url")
+            1u8
+        },
+    }
+}
+
 priv fn cmd_tick(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
     let server = flag_value(args, "--server", "http://127.0.0.1:7420")
+    let token = resolve_bearer_token(args)
     try {
-        let rep = http_post_empty<vein_core.TrainTickResponse>("$server/train/tick")?
+        let rep = http_post_empty<vein_core.TrainTickResponse>("$server/train/tick", token)?
         std.sys.Stdio.write_out("${std.json.encode(rep)}\n")?
         0u8
     } catch {
@@ -311,9 +394,10 @@ priv fn cmd_quarantine(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client }
     }
     let verb = args[1]
     let server = flag_value(args, "--server", "http://127.0.0.1:7420")
+    let token = resolve_bearer_token(args)
     try {
         if verb == "list" {
-            let items = http_get_json<Vec<vein_core.ChangeBundle>>("$server/quarantine")?
+            let items = http_get_json<Vec<vein_core.ChangeBundle>>("$server/quarantine", token)?
             std.sys.Stdio.write_out("${std.json.encode(items)}\n")?
             return 0u8
         }
@@ -323,12 +407,12 @@ priv fn cmd_quarantine(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client }
         }
         let id = args[2]
         if verb == "show" {
-            let detail = http_get_json<vein_core.BundleDetail>("$server/bundles/$id")?
+            let detail = http_get_json<vein_core.BundleDetail>("$server/bundles/$id", token)?
             std.sys.Stdio.write_out("${std.json.encode(detail)}\n")?
             return 0u8
         }
         if verb == "handoff" {
-            let handoff = http_get_json<vein_core.QuarantineHandoff>("$server/quarantine/$id/handoff")?
+            let handoff = http_get_json<vein_core.QuarantineHandoff>("$server/quarantine/$id/handoff", token)?
             std.sys.Stdio.write_out("${std.json.encode(handoff)}\n")?
             return 0u8
         }
@@ -340,6 +424,7 @@ priv fn cmd_quarantine(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client }
         let updated = http_post_json<vein_core.TransitionRequest, vein_core.ChangeBundle>(
             "$server/quarantine/$id/transition",
             vein_core.TransitionRequest { action: act, note },
+            token,
         )?
         std.sys.Stdio.write_out("${std.json.encode(updated)}\n")?
         0u8
@@ -368,9 +453,10 @@ priv fn cmd_hil(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
     let id = args[2]
     let server = flag_value(args, "--server", "http://127.0.0.1:7420")
     let note = flag_value(args, "--note", "")
+    let token = resolve_bearer_token(args)
     try {
         if verb == "show" {
-            let handoff = http_get_json<vein_core.QuarantineHandoff>("$server/quarantine/$id/handoff")?
+            let handoff = http_get_json<vein_core.QuarantineHandoff>("$server/quarantine/$id/handoff", token)?
             std.sys.Stdio.write_out("${std.json.encode(handoff)}\n")?
             return 0u8
         }
@@ -382,6 +468,7 @@ priv fn cmd_hil(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
         let updated = http_post_json<vein_core.TransitionRequest, vein_core.ChangeBundle>(
             "$server/quarantine/$id/transition",
             vein_core.TransitionRequest { action: act, note },
+            token,
         )?
         std.sys.Stdio.write_out("${std.json.encode(updated)}\n")?
         0u8
@@ -431,6 +518,7 @@ priv fn cmd_incident(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
         return 2u8
     }
     try {
+        let token = resolve_bearer_token(args)
         let recording_jsonl = if rec_path.is_empty() { "" } else { std.sys.Fs.read_text(rec_path)? }
         let resp = http_post_json<vein_core.DoomedIncidentIngestRequest, vein_core.IncidentIngestResponse>(
             "$server/incidents/doomed",
@@ -445,6 +533,7 @@ priv fn cmd_incident(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
                 recording_jsonl,
                 explore_token,
             },
+            token,
         )?
         std.sys.Stdio.write_out("${std.json.encode(resp)}\n")?
         0u8
@@ -483,9 +572,11 @@ priv fn cmd_release(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
         return 2u8
     }
     try {
+        let token = resolve_bearer_token(args)
         let resp = http_post_json<vein_core.ReleaseLinkRequest, vein_core.ReleaseLinkResponse>(
             "$server/releases/link",
             vein_core.ReleaseLinkRequest { app: app_id, version, bundle_id },
+            token,
         )?
         std.sys.Stdio.write_out("${std.json.encode(resp)}\n")?
         0u8
@@ -518,6 +609,8 @@ pub fn main() -> u8 {
         if sub == "check" { return cmd_check(args) }
         if sub == "land" { return cmd_land(args) }
         if sub == "status" { return cmd_status(args) }
+        if sub == "repos" { return cmd_repos(args) }
+        if sub == "sync" { return cmd_sync(args) }
         if sub == "tick" { return cmd_tick(args) }
         if sub == "incident" { return cmd_incident(args) }
         if sub == "release" { return cmd_release(args) }

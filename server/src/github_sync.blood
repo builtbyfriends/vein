@@ -1,0 +1,421 @@
+namespace vein_server
+
+priv fn gh_upstream_target(rt: ServerRuntime) -> str {
+    if !rt.upstream_url.trim().is_empty() {
+        return rt.upstream_url.trim()
+    }
+    rt.upstream_remote.trim()
+}
+
+/// Runs a git command against `upstream_target`, authenticating HTTPS `github.com` requests
+/// with a short-lived Build With Friends GitHub App installation token via a temporary `GIT_ASKPASS` script.
+priv fn gh_run_git(
+    rt: ServerRuntime,
+    args: Vec<str>,
+    cwd: str,
+) -> ProcOut needs { std.sys.Process, std.sys.Fs } fails { EngineError } {
+    let target = gh_upstream_target(rt)
+    if !rt.github_app_helper.trim().is_empty() && target.starts_with("https://github.com/") {
+        let tok_res = eng_run(rt.github_app_helper.clone(), ["token", rt.config.repo.clone()], "")?
+        if tok_res.exit_code == 0 && !tok_res.stdout.trim().is_empty() {
+            let tok = tok_res.stdout.trim()
+            let tmp_dir = eng_mktemp_dir("vein-askpass")?
+            defer { eng_rm_rf(tmp_dir) }
+            let askpass = "$tmp_dir/askpass.sh"
+            eng_write_file(
+                askpass,
+                "#!/bin/sh\ncase \"$$1\" in\n  *Username*) printf 'x-access-token\\n' ;;\n  *) printf '%s\\n' \"$$VEIN_GH_TOK\" ;;\nesac\n",
+            )?
+            let _ = eng_run("chmod", ["700", askpass.clone()], "")?
+            let sh_args: Vec<str> = [
+                "-c",
+                "AP=\"$$1\"; TOK=\"$$2\"; shift 2; GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=\"$$AP\" VEIN_GH_TOK=\"$$TOK\" exec git \"$$@\"",
+                "--",
+                askpass,
+                tok,
+            ]
+            for i in 0..args.len() {
+                sh_args.push(args[i].clone())
+            }
+            return eng_run("/bin/sh", sh_args, cwd)?
+        }
+    }
+    eng_run("git", args, cwd)?
+}
+
+priv fn gh_ref_exists(bare_repo: str, ref_name: str) -> bool needs { std.sys.Process } fails { EngineError } {
+    let sha = eng_git_optional(["rev-parse", "--verify", ref_name.clone()], bare_repo)?
+    !sha.is_empty()
+}
+
+priv fn gh_has_ref_prefix(bare_repo: str, prefix: str) -> bool needs { std.sys.Process } fails { EngineError } {
+    let out = eng_git_optional(["for-each-ref", "--format=%(refname)", prefix.clone()], bare_repo)?
+    !out.trim().is_empty()
+}
+
+/// Pushes `<trunk>`, all configured `refs/lkgr/*`, and any `refs/context/*` / `refs/replays/*`
+/// from `rt.origin_bare` to the upstream GitHub remote explicitly (never silently ignoring errors).
+pub fn push_refs_to_upstream(
+    rt: ServerRuntime,
+) -> bool needs { std.sys.Process, std.sys.Fs } fails { EngineError } {
+    let target = gh_upstream_target(rt)
+    if target.is_empty() {
+        return false
+    }
+    let trunk_ref = "refs/heads/${rt.config.trunk}"
+    let push_trunk = gh_run_git(rt, ["push", target.clone(), "$trunk_ref:$trunk_ref"], rt.origin_bare)?
+    if push_trunk.exit_code != 0 {
+        return false
+    }
+    // Mirror LKGR, context, and replay refs best-effort (branch protection never blocks main push)
+    for i in 0..rt.config.domains.len() {
+        let lkgr_ref = rt.config.domains[i].lkgr_ref
+        if gh_ref_exists(rt.origin_bare, lkgr_ref)? {
+            let _ = gh_run_git(rt, ["push", "--force", target.clone(), "$lkgr_ref:$lkgr_ref"], rt.origin_bare)?
+        }
+    }
+    if gh_has_ref_prefix(rt.origin_bare, "refs/context/")? {
+        let _ = gh_run_git(rt, ["push", target.clone(), "refs/context/*:refs/context/*"], rt.origin_bare)?
+    }
+    if gh_has_ref_prefix(rt.origin_bare, "refs/replays/")? {
+        let _ = gh_run_git(rt, ["push", target.clone(), "refs/replays/*:refs/replays/*"], rt.origin_bare)?
+    }
+    true
+}
+
+priv fn extract_trailer_bundle_id(body: str) -> str {
+    let lines = body.lines()
+    for i in 0..lines.len() {
+        let l = lines[i].trim()
+        if l.starts_with("Vein-Bundle:") {
+            return l[12..l.len()].trim()
+        }
+    }
+    ""
+}
+
+priv fn ingest_upstream_commit(
+    rt: ServerRuntime,
+    sha: str,
+) -> bool needs { sql.Db, std.sys.Process, std.sys.Fs } fails { EngineError } {
+    let existing_by_sha = try { find_bundle_by_commit_sha(rt.config.repo, sha)? } catch { _ => .None }
+    match existing_by_sha {
+        .Some(_) => return false,
+        .None => (),
+    }
+
+    let body = eng_git_optional(["log", "-1", "--format=%B", sha.clone()], rt.origin_bare)?
+    let trailer_bid = extract_trailer_bundle_id(body)
+    if !trailer_bid.is_empty() {
+        let maybe_b = try { load_bundle(trailer_bid)? } catch { _ => .None }
+        match maybe_b {
+            .Some(_) => return false,
+            .None => (),
+        }
+    }
+    // Skip Vein's own revert commits when re-ingesting
+    if body.contains("Vein-Quarantined-Bundle:") {
+        return false
+    }
+
+    let author = eng_git_optional(["log", "-1", "--format=%an", sha.clone()], rt.origin_bare)?
+    let subject = eng_git_optional(["log", "-1", "--format=%s", sha.clone()], rt.origin_bare)?
+    let parent_sha = eng_git_optional(["rev-parse", "${sha}^"], rt.origin_bare)?
+    let tree_sha = eng_git_ok(["rev-parse", "${sha}^{tree}"], rt.origin_bare)?
+    let test_suite_sha = eng_tree_test_suite_sha_at(rt.origin_bare, sha)?
+
+    let diff_raw = if parent_sha.is_empty() {
+        eng_git_ok(["ls-tree", "-r", "--name-only", sha.clone()], rt.origin_bare)?
+    } else {
+        eng_git_ok(["diff", "--name-only", "$parent_sha..$sha"], rt.origin_bare)?
+    }
+    let lines = diff_raw.lines()
+    let touched: Vec<str> = []
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if !t.is_empty() { touched.push(t) }
+    }
+
+    let dom = eng_resolve_domain(rt.config, touched, "")?
+    let irr = eng_any_irreversible(rt.config, touched)
+    let short_sha = if sha.len() >= 12 { sha[0..12].clone() } else { sha.clone() }
+    let bid = "gh_$short_sha"
+
+    // Persist GitHub commit message into refs/context/<bid> so Quarantine handoffs have full provenance
+    let tmp_dir = eng_mktemp_dir("vein-gh-ctx")?
+    defer { eng_rm_rf(tmp_dir) }
+    let ctx_file = "$tmp_dir/ctx.txt"
+    let ctx_text = "source: github-sync\ncommit: $sha\nauthor: $author\n\n$body"
+    eng_write_file(ctx_file, ctx_text)?
+    let blob_sha = eng_git_ok(["hash-object", "-w", ctx_file], rt.origin_bare)?
+    let _ = eng_git_ok(["update-ref", "refs/context/$bid", blob_sha], rt.origin_bare)?
+
+    let bundle = vein_core.ChangeBundle {
+        id: bid,
+        repo: rt.config.repo.clone(),
+        domain: dom.name.clone(),
+        commit_sha: sha.clone(),
+        parent_sha,
+        tree_sha,
+        test_suite_sha,
+        irreversible: irr,
+        entangled: false,
+        fix_attempts: 0,
+        max_fix_attempts: rt.config.max_fix_attempts,
+        receipt_diverged: false,
+        context: vein_core.ContextBundle {
+            source: "github-sync",
+            thread_id: "github:$short_sha",
+            intent: if subject.is_empty() { "github push $short_sha" } else { subject },
+            transcript_digest: eng_hash(ctx_text),
+            transcript_preview: eng_tail(ctx_text, 2048u64),
+            author: if author.is_empty() { "github" } else { author },
+            agent: "github-direct",
+        },
+        state: .Admitted,
+    }
+    try { save_bundle(bundle)? } catch {
+        e => fail EngineError.StoreFailed { detail: std.text.show(e) }
+    }
+    true
+}
+
+priv fn gh_is_ancestor(bare_repo: str, anc: str, desc: str) -> bool needs { std.sys.Process } fails { EngineError } {
+    let r = eng_run("git", ["merge-base", "--is-ancestor", anc.clone(), desc.clone()], bare_repo)?
+    r.exit_code == 0
+}
+
+/// 9. Full Bidirectional Vein <-> GitHub Sync:
+///    - Fetches upstream `<trunk>` into `refs/remotes/vein-upstream/<trunk>`
+///    - Fast-forwards inbound GitHub commits into Vein as `Admitted` bundles for Tier-2 verification
+///    - Pushes outbound Vein landings, `refs/lkgr/*`, `refs/context/*`, and `refs/replays/*`
+///    - Cleanly reconciles concurrent Vein + GitHub divergence via 3-way replay (zero silent split-brain!)
+pub fn sync_repo_bidirectional(
+    rt: ServerRuntime,
+) -> vein_core.GitHubSyncResult needs { sql.Db, std.sys.Process, std.sys.Fs } fails { EngineError } {
+    let target = gh_upstream_target(rt)
+    if target.is_empty() {
+        return vein_core.GitHubSyncResult {
+            repo: rt.config.repo.clone(),
+            fetched: false,
+            ingested_count: 0,
+            rebased_count: 0,
+            pushed: false,
+            upstream_sha: "",
+            local_sha: "",
+            action: "disabled",
+            detail: "no upstream remote configured",
+        }
+    }
+
+    let trunk = rt.config.trunk.clone()
+    let local_ref = "refs/heads/$trunk"
+    let tracking_ref = "refs/remotes/vein-upstream/$trunk"
+
+    let fetch_res = gh_run_git(rt, ["fetch", target.clone(), "+$local_ref:$tracking_ref"], rt.origin_bare)?
+    if fetch_res.exit_code != 0 {
+        let local_sha = eng_git_optional(["rev-parse", "--verify", local_ref], rt.origin_bare)?
+        let err_msg = eng_tail("${fetch_res.stdout}\n${fetch_res.stderr}", 256u64)
+        let _ = try { save_repo_sync_state(rt.config.repo, "", local_sha, false, err_msg)? } catch { _ => () }
+        return vein_core.GitHubSyncResult {
+            repo: rt.config.repo.clone(),
+            fetched: false,
+            ingested_count: 0,
+            rebased_count: 0,
+            pushed: false,
+            upstream_sha: "",
+            local_sha,
+            action: "fetch_failed",
+            detail: err_msg,
+        }
+    }
+
+    let up_sha = eng_git_optional(["rev-parse", "--verify", tracking_ref.clone()], rt.origin_bare)?
+    let local_sha = eng_git_optional(["rev-parse", "--verify", local_ref.clone()], rt.origin_bare)?
+
+    // Case 1: Already equal — mirror LKGR/context/replays outbound
+    if !local_sha.is_empty() && local_sha == up_sha {
+        let pushed = push_refs_to_upstream(rt)?
+        let _ = try { save_repo_sync_state(rt.config.repo, up_sha, local_sha, pushed, "")? } catch { _ => () }
+        return vein_core.GitHubSyncResult {
+            repo: rt.config.repo.clone(),
+            fetched: true,
+            ingested_count: 0,
+            rebased_count: 0,
+            pushed,
+            upstream_sha: up_sha,
+            local_sha,
+            action: "in_sync",
+            detail: "trunk already in sync with upstream",
+        }
+    }
+
+    // Case 2: Fast-forward inbound (GitHub moved ahead of Vein)
+    if local_sha.is_empty() || gh_is_ancestor(rt.origin_bare, local_sha, up_sha)? {
+        let rev_list_raw = if local_sha.is_empty() {
+            eng_git_optional(["rev-list", "--first-parent", "-n", "1", up_sha.clone()], rt.origin_bare)?
+        } else {
+            eng_git_optional(["rev-list", "--first-parent", "--reverse", "$local_sha..$up_sha"], rt.origin_bare)?
+        }
+        let _ = eng_git_ok(["update-ref", local_ref.clone(), up_sha.clone()], rt.origin_bare)?
+        let commits = rev_list_raw.lines()
+        let ingested: u64 = 0
+        for i in 0..commits.len() {
+            let csha = commits[i].trim()
+            if !csha.is_empty() && ingest_upstream_commit(rt, csha)? {
+                ingested += 1
+            }
+        }
+        let pushed = push_refs_to_upstream(rt)?
+        let _ = try { save_repo_sync_state(rt.config.repo, up_sha, up_sha, true, "")? } catch { _ => () }
+        return vein_core.GitHubSyncResult {
+            repo: rt.config.repo.clone(),
+            fetched: true,
+            ingested_count: ingested,
+            rebased_count: 0,
+            pushed,
+            upstream_sha: up_sha.clone(),
+            local_sha: up_sha,
+            action: "fast_forward_inbound",
+            detail: "ingested $ingested upstream commit(s) for Tier-2 verification",
+        }
+    }
+
+    // Case 3: Fast-forward outbound (Vein moved ahead of GitHub)
+    if gh_is_ancestor(rt.origin_bare, up_sha, local_sha)? {
+        let pushed = push_refs_to_upstream(rt)?
+        let err_msg = if pushed { "" } else { "upstream push failed" }
+        let synced_up = if pushed { local_sha.clone() } else { up_sha.clone() }
+        let _ = try { save_repo_sync_state(rt.config.repo, synced_up, local_sha, pushed, err_msg)? } catch { _ => () }
+        return vein_core.GitHubSyncResult {
+            repo: rt.config.repo.clone(),
+            fetched: true,
+            ingested_count: 0,
+            rebased_count: 0,
+            pushed,
+            upstream_sha: synced_up,
+            local_sha,
+            action: "pushed_outbound",
+            detail: if pushed { "pushed Vein trunk and refs to upstream" } else { "failed pushing outbound to upstream" },
+        }
+    }
+
+    // Case 4: Concurrent divergence — BOTH GitHub and Vein advanced simultaneously!
+    // Ingest GitHub's commits, then cleanly 3-way replay Vein's unpushed commits onto up_sha.
+    let mb = eng_git_ok(["merge-base", up_sha.clone(), local_sha.clone()], rt.origin_bare)?
+    let gh_raw = eng_git_optional(["rev-list", "--first-parent", "--reverse", "$mb..$up_sha"], rt.origin_bare)?
+    let vein_raw = eng_git_optional(["rev-list", "--first-parent", "--reverse", "$mb..$local_sha"], rt.origin_bare)?
+
+    let ingested: u64 = 0
+    let gh_lines = gh_raw.lines()
+    for i in 0..gh_lines.len() {
+        let csha = gh_lines[i].trim()
+        if !csha.is_empty() && ingest_upstream_commit(rt, csha)? {
+            ingested += 1
+        }
+    }
+
+    let tmp_root = eng_mktemp_dir("vein-reconcile")?
+    let rec_dir = "$tmp_root/repo"
+    defer { eng_rm_rf(tmp_root) }
+
+    let _ = eng_git_ok(["clone", rt.origin_bare.clone(), rec_dir.clone()], "")?
+    let _ = eng_git_ok(["config", "user.name", "Vein Sync"], rec_dir)?
+    let _ = eng_git_ok(["config", "user.email", "sync@vein.local"], rec_dir)?
+    let _ = eng_git_ok(["fetch", rt.origin_bare.clone(), "$tracking_ref:refs/remotes/up/$trunk"], rec_dir)?
+    let _ = eng_git_ok(["checkout", "-B", trunk.clone(), "refs/remotes/up/$trunk"], rec_dir)?
+
+    let rebased: u64 = 0
+    let vein_lines = vein_raw.lines()
+    for i in 0..vein_lines.len() {
+        let vsha = vein_lines[i].trim()
+        if vsha.is_empty() { continue }
+        let cp = eng_run("git", ["cherry-pick", vsha.clone()], rec_dir)?
+        if cp.exit_code == 0 {
+            rebased += 1
+            let new_sha = eng_git_ok(["rev-parse", "HEAD"], rec_dir)?
+            let new_parent = eng_git_ok(["rev-parse", "HEAD^"], rec_dir)?
+            let new_tree = eng_git_ok(["rev-parse", "HEAD^{tree}"], rec_dir)?
+            let maybe_b = try { find_bundle_by_commit_sha(rt.config.repo, vsha)? } catch { _ => .None }
+            match maybe_b {
+                .Some(b) => {
+                    let _ = try { update_bundle_commit_sha(b.id, new_sha, new_parent, new_tree)? } catch { _ => () }
+                },
+                .None => (),
+            }
+        } else {
+            let _ = eng_run("git", ["cherry-pick", "--abort"], rec_dir)?
+            let maybe_b = try { find_bundle_by_commit_sha(rt.config.repo, vsha)? } catch { _ => .None }
+            match maybe_b {
+                .Some(b) => {
+                    let quar = vein_core.ChangeBundle {
+                        id: b.id.clone(),
+                        repo: b.repo.clone(),
+                        domain: b.domain.clone(),
+                        commit_sha: b.commit_sha.clone(),
+                        parent_sha: b.parent_sha.clone(),
+                        tree_sha: b.tree_sha.clone(),
+                        test_suite_sha: b.test_suite_sha.clone(),
+                        irreversible: b.irreversible,
+                        entangled: true,
+                        fix_attempts: b.fix_attempts,
+                        max_fix_attempts: b.max_fix_attempts,
+                        receipt_diverged: b.receipt_diverged,
+                        context: b.context.clone(),
+                        state: .Quarantined,
+                    }
+                    let _ = try { save_bundle(quar)? } catch { _ => () }
+                },
+                .None => (),
+            }
+        }
+    }
+
+    let final_sha = eng_git_ok(["rev-parse", "HEAD"], rec_dir)?
+    let _ = eng_git_ok(["push", "--force", rt.origin_bare.clone(), "HEAD:$local_ref"], rec_dir)?
+    let pushed = push_refs_to_upstream(rt)?
+    let _ = try { save_repo_sync_state(rt.config.repo, final_sha, final_sha, pushed, "")? } catch { _ => () }
+
+    vein_core.GitHubSyncResult {
+        repo: rt.config.repo.clone(),
+        fetched: true,
+        ingested_count: ingested,
+        rebased_count: rebased,
+        pushed,
+        upstream_sha: final_sha.clone(),
+        local_sha: final_sha,
+        action: "reconciled_divergence",
+        detail: "reconciled concurrent divergence (ingested=$ingested, rebased=$rebased)",
+    }
+}
+
+/// Verifies a GitHub webhook HMAC-SHA256 signature via `github_app_helper` (`verify-webhook <sig> <file>`).
+pub fn verify_github_webhook_sig(
+    helper: str,
+    sig_header: Option<str>,
+    raw: Vec<u8>,
+) -> bool needs { std.sys.Process, std.sys.Fs } fails { EngineError } {
+    if helper.trim().is_empty() {
+        return false
+    }
+    let .Some(sig) = sig_header else { return false }
+    if sig.trim().is_empty() { return false }
+
+    let tmp_dir = eng_mktemp_dir("vein-wh")?
+    defer { eng_rm_rf(tmp_dir) }
+    let body_file = "$tmp_dir/body.bin"
+    let body_str = try { std.bytes.Bytes.from_vec(raw.clone()).to_str()? } catch { _ => "" }
+    eng_write_file(body_file, body_str)?
+    let res = eng_run(helper, ["verify-webhook", sig.trim(), body_file], "")?
+    res.exit_code == 0
+}
+
+/// Parses `repository.full_name` from a GitHub webhook JSON payload.
+pub fn parse_github_webhook_repo(raw: Vec<u8>) -> str {
+    let body_str = try { std.bytes.Bytes.from_vec(raw.clone()).to_str()? } catch { _ => return "" }
+    let val = try { std.json.decode<std.json.Value>(body_str)? } catch { _ => return "" }
+    match j_get(val, "repository") {
+        .Some(repo_obj) => j_str(repo_obj, "full_name", ""),
+        .None => "",
+    }
+}

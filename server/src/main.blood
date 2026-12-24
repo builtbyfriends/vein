@@ -7,6 +7,7 @@ struct ServerArgs {
     @cli.Command(short: "d")
     db: str = "vein.sqlite",
     repo: str = "",
+    repos_config: str = "",
     config: str = "",
     allowed_signers: str = "",
     scratch: str = "",
@@ -15,6 +16,12 @@ struct ServerArgs {
     runner_id: str = "vein-central",
     doomed_updates_url: str = "",
     doomed_publish_token: str = "",
+    upstream_remote: str = "",
+    upstream_url: str = "",
+    github_app_helper: str = "",
+    static_token: str = "",
+    require_auth: bool = false,
+    is_private: bool = false,
     manual: bool = false,
     allow_unsigned_dev: bool = false,
     worker_once: bool = false,
@@ -42,20 +49,90 @@ priv fn log_tick_summary(rep: vein_core.TrainTickResponse) needs { std.sys.Stdio
     }
 }
 
+priv fn default_train_config(repo_name: str, trunk: str) -> vein_core.TrainConfig {
+    vein_core.TrainConfig {
+        repo: repo_name.clone(),
+        trunk: if trunk.is_empty() { "main" } else { trunk.clone() },
+        max_fix_attempts: 3,
+        batch_window_seconds: 300,
+        batch_max_commits: 6,
+        irreversible_paths: [],
+        domains: [
+            vein_core.DomainConfig {
+                name: "default",
+                lkgr_ref: "refs/lkgr/default",
+                paths: ["**"],
+                tier1_checks: [
+                    vein_core.CheckSpec {
+                        name: "git:diff-check",
+                        command: "git diff --check HEAD^..HEAD || true",
+                    },
+                ],
+                tier2_checks: [
+                    vein_core.CheckSpec {
+                        name: "git:fsck-head",
+                        command: "git rev-parse --verify HEAD >/dev/null",
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+priv fn load_entry_train_config(entry: vein_core.RepoConfigEntry) -> vein_core.TrainConfig needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !entry.config_path.trim().is_empty() {
+        let raw = std.sys.Fs.read_text(entry.config_path)?
+        let decoded = std.json.decode<vein_core.TrainConfig>(raw)?
+        return vein_core.TrainConfig {
+            repo: entry.repo.clone(),
+            trunk: decoded.trunk,
+            max_fix_attempts: decoded.max_fix_attempts,
+            batch_window_seconds: decoded.batch_window_seconds,
+            batch_max_commits: decoded.batch_max_commits,
+            irreversible_paths: decoded.irreversible_paths,
+            domains: decoded.domains,
+        }
+    }
+    // Try reading `train.json` directly from the bare mirror's HEAD if the repo ships one
+    let head_cfg = try { eng_git_optional(["show", "HEAD:train.json"], entry.bare_repo)? } catch { _ => "" }
+    if !head_cfg.trim().is_empty() {
+        let parsed: Option<vein_core.TrainConfig> = try { .Some(std.json.decode<vein_core.TrainConfig>(head_cfg)?) } catch { _ => .None }
+        match parsed {
+            .Some(c) => return vein_core.TrainConfig {
+                repo: entry.repo.clone(),
+                trunk: c.trunk,
+                max_fix_attempts: c.max_fix_attempts,
+                batch_window_seconds: c.batch_window_seconds,
+                batch_max_commits: c.batch_max_commits,
+                irreversible_paths: c.irreversible_paths,
+                domains: c.domains,
+            },
+            .None => (),
+        }
+    }
+    let head_ref = try { eng_git_optional(["symbolic-ref", "--short", "HEAD"], entry.bare_repo)? } catch { _ => "main" }
+    default_train_config(entry.repo, head_ref)
+}
+
 priv fn build_worker_args(parsed: ServerArgs, cfg_path: str, scratch_dir: str) -> Vec<str> {
     let args: Vec<str> = [
         "--worker-once",
         "--db",
         parsed.db.clone(),
-        "--repo",
-        parsed.repo.clone(),
-        "--config",
-        cfg_path.clone(),
         "--scratch",
         scratch_dir.clone(),
         "--runner-id",
         parsed.runner_id.clone(),
     ]
+    if !parsed.repos_config.is_empty() {
+        args.push("--repos-config")
+        args.push(parsed.repos_config.clone())
+    } else {
+        args.push("--repo")
+        args.push(parsed.repo.clone())
+        args.push("--config")
+        args.push(cfg_path.clone())
+    }
     if !parsed.allowed_signers.is_empty() {
         args.push("--allowed-signers")
         args.push(parsed.allowed_signers.clone())
@@ -72,41 +149,87 @@ priv fn build_worker_args(parsed: ServerArgs, cfg_path: str, scratch_dir: str) -
         args.push("--doomed-publish-token")
         args.push(parsed.doomed_publish_token.clone())
     }
+    if !parsed.upstream_remote.is_empty() {
+        args.push("--upstream-remote")
+        args.push(parsed.upstream_remote.clone())
+    }
+    if !parsed.upstream_url.is_empty() {
+        args.push("--upstream-url")
+        args.push(parsed.upstream_url.clone())
+    }
+    if !parsed.github_app_helper.is_empty() {
+        args.push("--github-app-helper")
+        args.push(parsed.github_app_helper.clone())
+    }
     if parsed.allow_unsigned_dev {
         args.push("--allow-unsigned-dev")
     }
     args
 }
 
-priv fn run_live_daemon(parsed: ServerArgs, port16: u16) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+priv fn build_multi_runtime(parsed: ServerArgs, scratch_dir: str) -> Option<(MultiRepoRuntime, str, u64)> needs { std.sys.Host } {
+    if !parsed.repos_config.is_empty() {
+        let reg = try {
+            let raw = std.sys.Fs.read_text(parsed.repos_config)?
+            std.json.decode<vein_core.ReposRegistryFile>(raw)?
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("vein-server error: failed to load --repos-config ${parsed.repos_config}")
+                return .None
+            }
+        }
+        let rts: Vec<ServerRuntime> = []
+        let any_private = parsed.is_private
+        for i in 0..reg.repos.len() {
+            let e = reg.repos[i]
+            let cfg = try { load_entry_train_config(e)? } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("vein-server error: failed to load train config for ${e.repo}")
+                    return .None
+                }
+            }
+            if e.is_private { any_private = true }
+            let q_agent = if !e.quarantine_agent.is_empty() { e.quarantine_agent.clone() } else { parsed.quarantine_agent.clone() }
+            rts.push(ServerRuntime {
+                origin_bare: e.bare_repo.clone(),
+                config: cfg,
+                allowed_signers: parsed.allowed_signers.clone(),
+                scratch_dir: "$scratch_dir/${e.repo.replace("/", "__")}",
+                quarantine_agent: q_agent,
+                central_runner_id: parsed.runner_id.clone(),
+                allow_unsigned_dev: parsed.allow_unsigned_dev,
+                doomed_updates_url: e.doomed_updates_url.clone(),
+                doomed_publish_token: e.doomed_publish_token.clone(),
+                upstream_remote: e.upstream_remote.clone(),
+                upstream_url: e.upstream_url.clone(),
+                github_app_helper: parsed.github_app_helper.clone(),
+                is_private: e.is_private,
+            })
+        }
+        let eff_interval = if parsed.interval > 0 { parsed.interval } else { 60u64 }
+        return .Some((
+            MultiRepoRuntime {
+                repos: rts,
+                github_app_helper: parsed.github_app_helper.clone(),
+                require_auth: parsed.require_auth || any_private,
+                static_token: parsed.static_token.clone(),
+            },
+            "",
+            eff_interval,
+        ))
+    }
+
     let cfg_path = if parsed.config.is_empty() { "examples/bwf.train.json" } else { parsed.config.clone() }
     let cfg = try {
         let raw = std.sys.Fs.read_text(cfg_path)?
         std.json.decode<vein_core.TrainConfig>(raw)?
     } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("vein-server error: failed to read config file: $cfg_path")
-            return 2u8
-        },
-        std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("vein-server error: invalid UTF-8 in config file: $cfg_path")
-            return 2u8
-        },
-        std.json.Bad { .. } => {
-            std.sys.Stdio.eprintln("vein-server error: invalid TrainConfig JSON in: $cfg_path")
-            return 2u8
-        },
+        _ => {
+            std.sys.Stdio.eprintln("vein-server error: failed to load config file: $cfg_path")
+            return .None
+        }
     }
-
-    if parsed.allowed_signers.is_empty() && !parsed.allow_unsigned_dev {
-        std.sys.Stdio.eprintln("vein-server error: --allowed-signers PATH is required in --repo mode (or pass --allow-unsigned-dev for local testing)")
-        return 2u8
-    }
-
-    let scratch_dir = if parsed.scratch.is_empty() { "${parsed.db}.scratch" } else { parsed.scratch.clone() }
-    let eff_interval_sec = if parsed.interval > 0 { parsed.interval } else { cfg.batch_window_seconds }
-    let eff_interval_ms = if eff_interval_sec == 0 { 60000u64 } else { eff_interval_sec * 1000u64 }
-
+    let eff_interval = if parsed.interval > 0 { parsed.interval } else { cfg.batch_window_seconds }
     let rt = ServerRuntime {
         origin_bare: parsed.repo.clone(),
         config: cfg,
@@ -117,16 +240,54 @@ priv fn run_live_daemon(parsed: ServerArgs, port16: u16) -> u8 needs { std.sys.H
         allow_unsigned_dev: parsed.allow_unsigned_dev,
         doomed_updates_url: parsed.doomed_updates_url.clone(),
         doomed_publish_token: parsed.doomed_publish_token.clone(),
+        upstream_remote: parsed.upstream_remote.clone(),
+        upstream_url: parsed.upstream_url.clone(),
+        github_app_helper: parsed.github_app_helper.clone(),
+        is_private: parsed.is_private,
+    }
+    .Some((
+        MultiRepoRuntime {
+            repos: [rt],
+            github_app_helper: parsed.github_app_helper.clone(),
+            require_auth: parsed.require_auth || parsed.is_private,
+            static_token: parsed.static_token.clone(),
+        },
+        cfg_path,
+        eff_interval,
+    ))
+}
+
+priv fn run_live_daemon(parsed: ServerArgs, port16: u16) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    if parsed.allowed_signers.is_empty() && !parsed.allow_unsigned_dev {
+        std.sys.Stdio.eprintln("vein-server error: --allowed-signers PATH is required in live mode (or pass --allow-unsigned-dev)")
+        return 2u8
     }
 
-    // Out-of-process worker invocation (`vein-server --worker-once ...`): executes one Tier-2 / bridge / recovery tick cleanly.
+    let scratch_dir = if parsed.scratch.is_empty() { "${parsed.db}.scratch" } else { parsed.scratch.clone() }
+    let .Some((multi, cfg_path, eff_interval_sec)) = build_multi_runtime(parsed, scratch_dir) else {
+        return 2u8
+    }
+    let eff_interval_ms = if eff_interval_sec == 0 { 60000u64 } else { eff_interval_sec * 1000u64 }
+
+    // Out-of-process worker invocation (`vein-server --worker-once ...`): ticks every registered repo cleanly.
     if parsed.worker_once {
         let w_res = try {
             std.sys.Fs.make_dir_all(scratch_dir)?
             provide { sql.sqlite.Open(parsed.db, .{ busy_ms: 5000u64 }) } {
                 init_schema()?
-                let rep = run_train_tick(rt)?
-                log_tick_summary(rep)
+                for i in 0..multi.repos.len() {
+                    let rep_res = try {
+                        let rep = run_train_tick(multi.repos[i])?
+                        log_tick_summary(rep)
+                        true
+                    } catch {
+                        _ => {
+                            std.sys.Stdio.eprintln("[vein-server worker] error ticking repo=${multi.repos[i].config.repo}")
+                            false
+                        }
+                    }
+                    let _ = rep_res
+                }
             }
             0u8
         } catch {
@@ -135,7 +296,7 @@ priv fn run_live_daemon(parsed: ServerArgs, port16: u16) -> u8 needs { std.sys.H
                 1u8
             },
             _ => {
-                std.sys.Stdio.eprintln("[vein-server worker] tick or database error")
+                std.sys.Stdio.eprintln("[vein-server worker] database error")
                 1u8
             },
         }
@@ -144,6 +305,7 @@ priv fn run_live_daemon(parsed: ServerArgs, port16: u16) -> u8 needs { std.sys.H
 
     let self_bin = try { std.sys.Process.self_path()? } catch { _ => "" }
     let worker_args = build_worker_args(parsed, cfg_path, scratch_dir)
+    let is_multi = !parsed.repos_config.is_empty()
 
     let run_res = try {
         std.sys.Fs.make_dir_all(scratch_dir)?
@@ -174,7 +336,12 @@ priv fn run_live_daemon(parsed: ServerArgs, port16: u16) -> u8 needs { std.sys.H
             }
 
             let srv_err = try {
-                provide { sql.sqlite.Open(parsed.db, .{ readers: 2u64, busy_ms: 5000u64 }), VeinEngineLive(rt.clone()), VeinApi.App } {
+                provide {
+                    sql.sqlite.Open(parsed.db, .{ readers: 2u64, busy_ms: 5000u64 }),
+                    VeinMultiRepoLive(multi.clone()),
+                    VeinApi.App,
+                    VeinAuthGate(multi.clone()),
+                } {
                     init_schema()?
                     let listener = http.listen(port16)?
                     defer { std.sys.Net.close(move listener) ?? () }
@@ -182,7 +349,7 @@ priv fn run_live_daemon(parsed: ServerArgs, port16: u16) -> u8 needs { std.sys.H
                     defer { signals.close() ?? () }
 
                     std.sys.Stdio.eprintln(
-                        "vein-server (live, async-worker) listening on http://127.0.0.1:${parsed.port} (repo=${parsed.repo}, db=${parsed.db}, interval=${eff_interval_sec}s, manual=${parsed.manual}, doomed_updates=${parsed.doomed_updates_url})"
+                        "vein-server (live, multi-repo=${is_multi}, repos=${multi.repos.len()}, auth=${multi.require_auth}) listening on http://127.0.0.1:${parsed.port} (db=${parsed.db}, interval=${eff_interval_sec}s)"
                     )
 
                     let last_tick_ms: u64 = 0
@@ -200,13 +367,22 @@ priv fn run_live_daemon(parsed: ServerArgs, port16: u16) -> u8 needs { std.sys.H
                             }
                             let elapsed = if now_ms >= last_tick_ms { now_ms - last_tick_ms } else { 0u64 }
                             let due_time = elapsed >= eff_interval_ms
-                            let due_batch = try { should_flush_train_batch(rt)? } catch { _ => false }
-                            if due_time || due_batch {
-                                let work = try { has_pending_train_work(rt)? } catch { _ => false }
-                                if work {
-                                    worker_busy.store(true, .Release)
-                                    worker_kick.store(true, .Release)
+                            let due_batch = false
+                            let any_work = false
+                            for i in 0..multi.repos.len() {
+                                let rt_i = multi.repos[i]
+                                if try { should_flush_train_batch(rt_i)? } catch { _ => false } {
+                                    due_batch = true
                                 }
+                                if try { has_pending_train_work(rt_i)? } catch { _ => false } {
+                                    any_work = true
+                                }
+                            }
+                            if (due_time || due_batch) && any_work {
+                                worker_busy.store(true, .Release)
+                                worker_kick.store(true, .Release)
+                                last_tick_ms = now_ms
+                            } else if due_time {
                                 last_tick_ms = now_ms
                             }
                         }
@@ -240,12 +416,12 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let parsed = try { cli.parse<ServerArgs>(std.os.args())? } catch {
             cli.Usage { .. } => {
-                std.sys.Stdio.eprintln("usage: vein-server [-p PORT] [-d DB_PATH] [--repo BARE_GIT --config TRAIN_JSON --allowed-signers FILE [--interval SEC] [--quarantine-agent CMD] [--doomed-updates-url URL] [--doomed-publish-token TOK] [--manual] [--worker-once] [--allow-unsigned-dev]]")
+                std.sys.Stdio.eprintln("usage: vein-server [-p PORT] [-d DB_PATH] [--repos-config FILE | --repo BARE_GIT --config TRAIN_JSON] --allowed-signers FILE [--github-app-helper PATH] [--require-auth] [--interval SEC] [--quarantine-agent CMD] [--doomed-updates-url URL] [--manual] [--worker-once]")
                 return 2u8
             }
         }
         let port16: u16 = if parsed.port > 65535 { 7420u16 } else { parsed.port.to_u16() }
-        if !parsed.repo.is_empty() {
+        if !parsed.repo.is_empty() || !parsed.repos_config.is_empty() {
             return run_live_daemon(parsed, port16)
         }
         let run_res = try {

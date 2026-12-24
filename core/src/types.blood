@@ -279,6 +279,63 @@ pub struct TrainStatus {
     pub domains: Vec<DomainStatus>,
 }
 
+@derive(Eq, Show, std.Json)
+pub struct RepoConfigEntry {
+    pub repo: str,
+    pub bare_repo: str,
+    pub upstream_url: str = "",
+    pub upstream_remote: str = "origin",
+    pub config_path: str = "",
+    pub is_private: bool = false,
+    pub doomed_updates_url: str = "",
+    pub doomed_publish_token: str = "",
+    pub quarantine_agent: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReposRegistryFile {
+    pub repos: Vec<RepoConfigEntry>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GitHubSyncResult {
+    pub repo: str,
+    pub fetched: bool,
+    pub ingested_count: u64,
+    pub rebased_count: u64,
+    pub pushed: bool,
+    pub upstream_sha: str,
+    pub local_sha: str,
+    pub action: str,
+    pub detail: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RepoSyncRequest {
+    pub repo: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RepoStatusSummary {
+    pub repo: str,
+    pub trunk: str,
+    pub is_private: bool,
+    pub upstream_sha: str,
+    pub local_sha: str,
+    pub upstream_synced: bool,
+    pub last_sync_error: str,
+    pub domains: Vec<DomainStatus>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GitHubWebhookResponse {
+    pub accepted: bool,
+    pub repo: str,
+    pub event: str,
+    pub action: str,
+    pub ingested_count: u64,
+}
+
 pub fn trust_tier_to_str(t: TrustTier) -> str {
     match t {
         TrustTier.SelfReported => "self_reported",

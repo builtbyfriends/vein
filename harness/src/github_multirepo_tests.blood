@@ -1,0 +1,398 @@
+namespace vein_harness
+
+priv fn gh_run_ok(program: str, args: Vec<str>, cwd: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let r = vein_cli.run_cmd(program, args, cwd)?
+    assert r.exit_code == 0
+    r.stdout.trim()
+}
+
+/// Helper: wires a second bare remote `github_upstream.git` as `origin` of `w.origin_bare`,
+/// simulating a real remote GitHub repository!
+priv fn attach_github_upstream(w: World) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let gh_bare = "${w.root}/github_upstream.git"
+    let _ = gh_run_ok("git", ["clone", "--bare", w.origin_bare.clone(), gh_bare.clone()], w.root)?
+    let _ = gh_run_ok("git", ["remote", "add", "origin", gh_bare.clone()], w.origin_bare)?
+    gh_bare
+}
+
+priv fn clone_direct_github_ws(root: str, gh_bare: str, name: str, branch: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let ws = "$root/gh_ws_$name"
+    let _ = gh_run_ok("git", ["clone", "-b", branch.clone(), gh_bare.clone(), ws.clone()], root)?
+    let _ = gh_run_ok("git", ["config", "user.name", "GitHub Human"], ws)?
+    let _ = gh_run_ok("git", ["config", "user.email", "human@github.local"], ws)?
+    ws
+}
+
+/// S22 TDD Spec: Bidirectional Vein <-> GitHub Sync
+/// 1. Vein -> GitHub outbound: landing + Tier-2 tick pushes `dev`, `refs/lkgr/services`, and `refs/context/<id>` to GitHub.
+/// 2. GitHub -> Vein inbound (healthy): a human pushes directly to GitHub `dev` -> Vein fetches, ingests `gh_*` bundle,
+///    verifies Tier-2, and pushes updated `refs/lkgr/services` back to GitHub!
+/// 3. GitHub -> Vein -> GitHub self-healing: a human pushes a broken Tier-2 commit directly to GitHub `dev` ->
+///    Vein ingests it, catches Tier-2 failure, auto-reverts it off `dev`, pushes `revert(quarantine): ...` BACK to GitHub,
+///    and holds `refs/lkgr/services` safely at the last green commit on BOTH Vein and GitHub!
+test "S22: bidirectional Vein <-> GitHub sync pushes outbound, ingests direct GitHub pushes, and auto-reverts broken GitHub commits back to GitHub" {
+    provide { std.sys.Host } {
+        let w = spawn_world("s22_gh_bidir")?
+        defer { close_world(move w) }
+        let gh_bare = attach_github_upstream(w)?
+
+        let rt = vein_server.ServerRuntime {
+            origin_bare: w.origin_bare.clone(),
+            config: w.config.clone(),
+            allowed_signers: w.allowed_signers.clone(),
+            scratch_dir: w.scratch_dir.clone(),
+            quarantine_agent: "",
+            central_runner_id: "central-s22",
+            allow_unsigned_dev: false,
+            upstream_remote: "origin",
+            upstream_url: gh_bare.clone(),
+        }
+
+        provide { sql.sqlite.Memory, vein_server.VeinEngineLive(rt), vein_server.VeinApi.App, http.Call.Loopback } {
+            vein_server.init_schema()?
+            let api = vein_server.VeinApi.Client { base: "http://local" }
+
+            // 1. VEIN -> GITHUB OUTBOUND
+            let ws = clone_agent_ws(w, "s22_vein")?
+            let _ = commit_edit(ws, "services/cli-runner/vein_out.txt", "from vein\n", "feat(services): vein outbound")?
+            let req1 = http_land_req(w, ws, "services", "vein outbound", "thr_s22_1", "vein outbound transcript", w.agent_a_key, "dev-a")?
+            let land1 = api.land(req1)?
+            assert land1.admitted
+
+            let _ = api.tick()?
+            // GitHub upstream MUST have received dev, refs/lkgr/services, AND refs/context/<id>!
+            assert gh_run_ok("git", ["rev-parse", "refs/heads/dev"], gh_bare)? == land1.commit_sha
+            assert gh_run_ok("git", ["rev-parse", "refs/lkgr/services"], gh_bare)? == land1.commit_sha
+            let gh_ctx = gh_run_ok("git", ["cat-file", "-p", "refs/context/${land1.bundle_id}"], gh_bare)?
+            assert gh_ctx == "vein outbound transcript"
+
+            // 2. GITHUB -> VEIN INBOUND (HEALTHY DIRECT PUSH)
+            let gh_ws = clone_direct_github_ws(w.root, gh_bare, "human1", "dev")?
+            let _ = commit_edit(gh_ws, "services/cli-runner/direct_gh.txt", "direct github push\n", "feat(services): direct github commit")?
+            let _ = gh_run_ok("git", ["push", "origin", "dev"], gh_ws)?
+            let gh_good_sha = gh_run_ok("git", ["rev-parse", "refs/heads/dev"], gh_bare)?
+
+            let sync_res = api.sync_repos(vein_core.RepoSyncRequest { repo: "" })?
+            assert sync_res.len() == 1
+            assert sync_res[0].ingested_count == 1
+            assert origin_ref(w, "refs/heads/dev")? == gh_good_sha
+
+            // Next tick verifies the GitHub commit and advances refs/lkgr/services on BOTH Vein and GitHub!
+            let _ = api.tick()?
+            assert origin_ref(w, "refs/lkgr/services")? == gh_good_sha
+            assert gh_run_ok("git", ["rev-parse", "refs/lkgr/services"], gh_bare)? == gh_good_sha
+
+            // 3. GITHUB -> VEIN -> GITHUB SELF-HEALING (BROKEN DIRECT GITHUB PUSH)
+            let _ = commit_edit(gh_ws, "services/cli-runner/app.sh", "echo BASIC_OK\necho STRICT_FAIL_FROM_GITHUB\n", "feat(services): broken direct github push")?
+            let _ = gh_run_ok("git", ["push", "origin", "dev"], gh_ws)?
+            let gh_bad_sha = gh_run_ok("git", ["rev-parse", "refs/heads/dev"], gh_bare)?
+            assert gh_bad_sha != gh_good_sha
+
+            // Tick pulls broken GitHub commit, runs Tier-2, auto-reverts, and pushes revert(quarantine) BACK to GitHub!
+            let tick_bad = api.tick()?
+            let found_rev = false
+            for i in 0..tick_bad.domains.len() {
+                if tick_bad.domains[i].domain == "services" && tick_bad.domains[i].action == "auto_revert_quarantined" {
+                    found_rev = true
+                }
+            }
+            assert found_rev
+
+            let gh_head_subj = gh_run_ok("git", ["log", "-1", "--format=%s", "refs/heads/dev"], gh_bare)?
+            assert gh_head_subj.starts_with("revert(quarantine):")
+            // LKGR on BOTH Vein and GitHub stays safely at gh_good_sha!
+            assert origin_ref(w, "refs/lkgr/services")? == gh_good_sha
+            assert gh_run_ok("git", ["rev-parse", "refs/lkgr/services"], gh_bare)? == gh_good_sha
+        }
+    }
+}
+
+/// S23 TDD Spec: Concurrent Vein + GitHub Divergence Reconciliation (zero split-brain) + HMAC-SHA256 Webhook
+test "S23: concurrent Vein + GitHub push reconciles cleanly without split-brain and HMAC-SHA256 webhook verifies signature" {
+    provide { std.sys.Host } {
+        let w = spawn_world("s23_diverge_hook")?
+        defer { close_world(move w) }
+        let gh_bare = attach_github_upstream(w)?
+
+        // Tiny HMAC-SHA256 webhook verifier helper matching `deploy/bwf/github-app.ts verify-webhook` contract
+        let secret = "s23-webhook-secret"
+        let helper = "${w.root}/mock_gh_app.sh"
+        std.sys.write_text(helper, """
+#!/usr/bin/env bash
+set -euo pipefail
+CMD="$$1"
+if [ "$$CMD" = "verify-webhook" ]; then
+  SIG="$$2"
+  BODY_FILE="$$3"
+  EXPECTED="sha256=$$(openssl dgst -sha256 -hmac "$secret" "$$BODY_FILE" | awk '{print $$NF}')"
+  [ "$$SIG" = "$$EXPECTED" ]
+  exit $$?
+fi
+exit 1
+""")?
+        let _ = gh_run_ok("chmod", ["+x", helper.clone()], w.root)?
+
+        let rt = vein_server.ServerRuntime {
+            origin_bare: w.origin_bare.clone(),
+            config: w.config.clone(),
+            allowed_signers: w.allowed_signers.clone(),
+            scratch_dir: w.scratch_dir.clone(),
+            quarantine_agent: "",
+            central_runner_id: "central-s23",
+            allow_unsigned_dev: false,
+            upstream_remote: "origin",
+            upstream_url: gh_bare.clone(),
+            github_app_helper: helper,
+        }
+
+        provide { sql.sqlite.Memory, vein_server.VeinEngineLive(rt), vein_server.VeinApi.App, http.Call.Loopback } {
+            vein_server.init_schema()?
+            let api = vein_server.VeinApi.Client { base: "http://local" }
+
+            // 1. Simulate concurrent divergence:
+            //    - Human pushes disjoint file `gh_race.txt` directly to github_upstream.git
+            //    - Vein locally has unpushed commit `vein_race.txt` on w.origin_bare (seeded before sync)
+            let gh_ws = clone_direct_github_ws(w.root, gh_bare, "race_gh", "dev")?
+            let _ = commit_edit(gh_ws, "services/cli-runner/gh_race.txt", "github won race\n", "feat(services): github race")?
+            let _ = gh_run_ok("git", ["push", "origin", "dev"], gh_ws)?
+
+            let vein_ws = clone_agent_ws(w, "race_vein")?
+            let _ = commit_edit(vein_ws, "services/cli-runner/vein_race.txt", "vein concurrent\n", "feat(services): vein concurrent")?
+            let req_v = prepare_land_request(w, vein_ws, "services", "vein concurrent", "thr_race", "race transcript", w.agent_a_key, "dev-a")?
+            // Land directly into local origin_bare WITHOUT pushing upstream first -> creates true divergence!
+            let _ = vein_server.land_to_remote(w.origin_bare, vein_ws, w.config, req_v, w.allowed_signers, "race transcript")?
+
+            // Bidirectional sync MUST reconcile cleanly (replay Vein commit onto GitHub tip and push)!
+            let s1 = api.sync_repos(vein_core.RepoSyncRequest { repo: "" })?
+            assert s1.len() == 1
+            assert s1[0].rebased_count == 1
+            assert s1[0].pushed
+            assert gh_run_ok("git", ["rev-parse", "refs/heads/dev"], gh_bare)? == origin_ref(w, "refs/heads/dev")?
+
+            // BOTH disjoint files MUST exist on github_upstream.git dev!
+            let tree = gh_run_ok("git", ["ls-tree", "-r", "--name-only", "refs/heads/dev"], gh_bare)?
+            assert tree.contains("services/cli-runner/gh_race.txt")
+            assert tree.contains("services/cli-runner/vein_race.txt")
+
+            // 2. GitHub Webhook HMAC-SHA256 verification
+            let _ = gh_run_ok("git", ["fetch", "origin", "dev"], gh_ws)?
+            let _ = gh_run_ok("git", ["reset", "--hard", "FETCH_HEAD"], gh_ws)?
+            let _ = commit_edit(gh_ws, "services/cli-runner/hook_file.txt", "triggered by webhook\n", "feat(services): webhook commit")?
+            let _ = gh_run_ok("git", ["push", "origin", "dev"], gh_ws)?
+            let hook_sha = gh_run_ok("git", ["rev-parse", "refs/heads/dev"], gh_bare)?
+
+            let payload = "{\"ref\":\"refs/heads/dev\",\"repository\":{\"full_name\":\"${w.config.repo}\"}}"
+            let payload_bytes = std.bytes.of_str(payload)
+            let pfile = "${w.root}/hook_body.json"
+            std.sys.write_text(pfile, payload)?
+            let sig_hex = gh_run_ok("/bin/sh", ["-c", "openssl dgst -sha256 -hmac \"$$1\" \"$$2\" | awk '{print $$NF}'", "--", secret, pfile], w.root)?
+            let good_sig = "sha256=$sig_hex"
+
+            // Forged signature MUST be rejected with 403!
+            let bad_status = try {
+                let _ = api.github_webhook(.Some("sha256=0000bad"), .Some("push"), payload_bytes.clone())?
+                200u16
+            } catch {
+                http.ClientError.Response { status, .. } => status,
+                _ => 0u16,
+            }
+            assert bad_status == 403u16
+
+            // Valid signature MUST return 200 and immediately ingest the GitHub push!
+            let wh_ok = api.github_webhook(.Some(good_sig), .Some("push"), payload_bytes)?
+            assert wh_ok.accepted
+            assert wh_ok.ingested_count == 1
+            assert origin_ref(w, "refs/heads/dev")? == hook_sha
+        }
+    }
+}
+
+/// S24 TDD Spec: Multi-Repo Control Plane (`VeinMultiRepoLive`)
+/// One Vein server governs two completely independent repositories (`builtbyfriends/alpha` on `dev`
+/// and `nvsd/beta` on `dev`), routing `POST /bundles/land` by `bundle.repo`, tracking independent
+/// `refs/lkgr/*`, and listing both via `GET /repos` with zero cross-contamination.
+test "S24: single multi-repo Vein server governs multiple repos independently and exposes GET /repos" {
+    provide { std.sys.Host } {
+        let w_a = spawn_world("s24_alpha")?
+        defer { close_world(move w_a) }
+        let w_b = spawn_world("s24_beta")?
+        defer { close_world(move w_b) }
+
+        let cfg_a = vein_core.TrainConfig {
+            repo: "builtbyfriends/alpha",
+            trunk: w_a.config.trunk.clone(),
+            max_fix_attempts: 3,
+            batch_window_seconds: 300,
+            batch_max_commits: 6,
+            irreversible_paths: w_a.config.irreversible_paths.clone(),
+            domains: w_a.config.domains.clone(),
+        }
+        let cfg_b = vein_core.TrainConfig {
+            repo: "nvsd/beta",
+            trunk: w_b.config.trunk.clone(),
+            max_fix_attempts: 3,
+            batch_window_seconds: 300,
+            batch_max_commits: 6,
+            irreversible_paths: w_b.config.irreversible_paths.clone(),
+            domains: w_b.config.domains.clone(),
+        }
+
+        let rt_a = vein_server.ServerRuntime {
+            origin_bare: w_a.origin_bare.clone(),
+            config: cfg_a.clone(),
+            allowed_signers: w_a.allowed_signers.clone(),
+            scratch_dir: w_a.scratch_dir.clone(),
+            quarantine_agent: "",
+            central_runner_id: "central-alpha",
+            allow_unsigned_dev: false,
+            is_private: false,
+        }
+        let rt_b = vein_server.ServerRuntime {
+            origin_bare: w_b.origin_bare.clone(),
+            config: cfg_b.clone(),
+            allowed_signers: w_b.allowed_signers.clone(),
+            scratch_dir: w_b.scratch_dir.clone(),
+            quarantine_agent: "",
+            central_runner_id: "central-beta",
+            allow_unsigned_dev: false,
+            is_private: true,
+        }
+        let multi = vein_server.MultiRepoRuntime {
+            repos: [rt_a, rt_b],
+            require_auth: false,
+        }
+
+        provide { sql.sqlite.Memory, vein_server.VeinMultiRepoLive(multi), vein_server.VeinApi.App, http.Call.Loopback } {
+            vein_server.init_schema()?
+            let api = vein_server.VeinApi.Client { base: "http://local" }
+
+            // Land into alpha
+            let ws_a = clone_agent_ws(w_a, "alpha_dev")?
+            let _ = commit_edit(ws_a, "services/cli-runner/alpha.txt", "alpha change\n", "feat(alpha): add file")?
+            let req_a_raw = http_land_req(w_a, ws_a, "services", "alpha feature", "thr_a", "alpha chat", w_a.agent_a_key, "dev-a")?
+            let req_a = vein_core.LandRequest {
+                bundle: vein_core.ChangeBundle {
+                    id: req_a_raw.bundle.id.clone(),
+                    repo: "builtbyfriends/alpha",
+                    domain: req_a_raw.bundle.domain.clone(),
+                    commit_sha: req_a_raw.bundle.commit_sha.clone(),
+                    parent_sha: req_a_raw.bundle.parent_sha.clone(),
+                    tree_sha: req_a_raw.bundle.tree_sha.clone(),
+                    test_suite_sha: req_a_raw.bundle.test_suite_sha.clone(),
+                    irreversible: false,
+                    entangled: false,
+                    fix_attempts: 0,
+                    max_fix_attempts: 3,
+                    receipt_diverged: false,
+                    context: req_a_raw.bundle.context.clone(),
+                    state: .PendingAdmission,
+                },
+                required_checks: req_a_raw.required_checks,
+                receipts: req_a_raw.receipts,
+                git_bundle_b64: req_a_raw.git_bundle_b64,
+                full_transcript: req_a_raw.full_transcript,
+            }
+            let land_a = api.land(req_a)?
+            assert land_a.admitted
+
+            // Land into beta
+            let ws_b = clone_agent_ws(w_b, "beta_dev")?
+            let _ = commit_edit(ws_b, "services/cli-runner/beta.txt", "beta change\n", "feat(beta): add file")?
+            let req_b_raw = http_land_req(w_b, ws_b, "services", "beta feature", "thr_b", "beta chat", w_b.agent_a_key, "dev-b")?
+            let req_b = vein_core.LandRequest {
+                bundle: vein_core.ChangeBundle {
+                    id: req_b_raw.bundle.id.clone(),
+                    repo: "nvsd/beta",
+                    domain: req_b_raw.bundle.domain.clone(),
+                    commit_sha: req_b_raw.bundle.commit_sha.clone(),
+                    parent_sha: req_b_raw.bundle.parent_sha.clone(),
+                    tree_sha: req_b_raw.bundle.tree_sha.clone(),
+                    test_suite_sha: req_b_raw.bundle.test_suite_sha.clone(),
+                    irreversible: false,
+                    entangled: false,
+                    fix_attempts: 0,
+                    max_fix_attempts: 3,
+                    receipt_diverged: false,
+                    context: req_b_raw.bundle.context.clone(),
+                    state: .PendingAdmission,
+                },
+                required_checks: req_b_raw.required_checks,
+                receipts: req_b_raw.receipts,
+                git_bundle_b64: req_b_raw.git_bundle_b64,
+                full_transcript: req_b_raw.full_transcript,
+            }
+            let land_b = api.land(req_b)?
+            assert land_b.admitted
+
+            // Tick verifies BOTH repos independently!
+            let _ = api.tick()?
+            assert origin_ref(w_a, "refs/lkgr/services")? == land_a.commit_sha
+            assert origin_ref(w_b, "refs/lkgr/services")? == land_b.commit_sha
+            assert land_a.commit_sha != land_b.commit_sha
+
+            // GET /repos lists both repositories with accurate privacy flags & independent LKGRs
+            let repos = api.list_repos()?
+            assert repos.len() == 2
+            assert repos[0].repo == "builtbyfriends/alpha" && !repos[0].is_private
+            assert repos[1].repo == "nvsd/beta" && repos[1].is_private
+        }
+    }
+}
+
+/// S25 TDD Spec: Private Repo Auth Gate (`VeinAuthGate` backed by Build With Friends GitHub App / Bearer token)
+/// - `/health` stays open (`200`)
+/// - Unauthenticated requests to private repo server return `401`
+/// - Unauthorized Bearer token returns `403`
+/// - Valid GitHub-App-verified Bearer token succeeds (`200`)
+test "S25: VeinAuthGate enforces GitHub App Bearer auth on private repos (401 missing, 403 invalid, 200 authorized)" {
+    provide { std.sys.Host } {
+        let w = spawn_world("s25_auth")?
+        defer { close_world(move w) }
+
+        let auth_helper = "${w.root}/mock_auth_helper.sh"
+        std.sys.write_text(auth_helper, """
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "$$1" = "verify-user-token" ] && [ "$$2" = "ghu_valid_bwf_token" ]; then
+  exit 0
+fi
+exit 1
+""")?
+        let _ = gh_run_ok("chmod", ["+x", auth_helper.clone()], w.root)?
+
+        let rt = vein_server.ServerRuntime {
+            origin_bare: w.origin_bare.clone(),
+            config: w.config.clone(),
+            allowed_signers: w.allowed_signers.clone(),
+            scratch_dir: w.scratch_dir.clone(),
+            quarantine_agent: "",
+            central_runner_id: "central-s25",
+            allow_unsigned_dev: false,
+            github_app_helper: auth_helper.clone(),
+            is_private: true,
+        }
+        let multi = vein_server.MultiRepoRuntime {
+            repos: [rt],
+            github_app_helper: auth_helper,
+            require_auth: true,
+        }
+
+        provide { sql.sqlite.Memory, vein_server.VeinMultiRepoLive(multi.clone()), vein_server.VeinApi.App, vein_server.VeinAuthGate(multi), http.Call.Loopback } {
+            vein_server.init_schema()?
+
+            // 1. /health stays accessible without auth
+            assert http.Call.execute(http.ClientRequest.get("http://local/health"))?.status == 200u16
+
+            // 2. /train/status without Authorization -> 401 Unauthorized
+            assert http.Call.execute(http.ClientRequest.get("http://local/train/status"))?.status == 401u16
+
+            // 3. /train/status with invalid Bearer token -> 403 Forbidden
+            let bad_req = http.ClientRequest.get("http://local/train/status").with_header("Authorization", "Bearer ghu_rogue_token")?
+            assert http.Call.execute(bad_req)?.status == 403u16
+
+            // 4. /train/status with valid GitHub App token -> 200 OK
+            let good_req = http.ClientRequest.get("http://local/train/status").with_header("Authorization", "Bearer ghu_valid_bwf_token")?
+            assert http.Call.execute(good_req)?.status == 200u16
+        }
+    }
+}
