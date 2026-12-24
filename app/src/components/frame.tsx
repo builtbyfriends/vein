@@ -10,7 +10,7 @@ export function Page({ title, back, action, children }: { title: string; back?: 
       <Surface color="surface" padding="sm" radius="none" border="none">
         <Stack direction="row" gap="xs" align="center">
           {back && <Press label={back.label} variant="ghost" compact onPress={back.onPress} />}
-          <Stack width="fill"><Surface padding="xs" radius="none" border="none"><Text weight="medium" role="heading" truncate>{back ? `/ ${title}` : title}</Text></Surface></Stack>
+          <Stack width="fill"><Surface padding="xs" radius="none" border="none"><Text size="sm" weight="medium" role="heading" truncate>{back ? `/ ${title}` : title}</Text></Surface></Stack>
           {action}
         </Stack>
       </Surface>
@@ -47,7 +47,7 @@ export function Rail({ children }: { children?: Node }) {
 export function Fact({ label, children }: { label: string; children?: Node }) {
   return (
     <Stack gap="sm" label={label}>
-      <Text size="sm" color="muted">{label}</Text>
+      <Text size="xs" color="muted">{label}</Text>
       {children}
     </Stack>
   );
@@ -59,8 +59,8 @@ export function Row({ label, look, detail, end, onPress }: { label: string; look
     <Press label={label} variant="ghost" compact width="fill" onPress={onPress}>
       <Stack direction="row" gap="sm" align="center">
         <Mark look={look} />
-        <Stack width="fill"><Text truncate>{label}</Text></Stack>
-        {detail && <Text color="muted">{detail}</Text>}
+        <Stack width="fill"><Text size="sm" truncate>{label}</Text></Stack>
+        {detail && <Text size="sm" color="muted">{detail}</Text>}
         {end}
       </Stack>
     </Press>
@@ -73,8 +73,8 @@ export function Group({ title, many, children }: { title: string; many: number; 
     <Stack gap="xs" label={title}>
       <Surface color="surfaceHigh" padding="xs" radius="sm" border="none">
         <Stack direction="row" gap="sm">
-          <Text size="sm" weight="medium">{title}</Text>
-          <Text size="sm" color="muted">{String(many)}</Text>
+          <Text size="xs" weight="medium">{title}</Text>
+          <Text size="xs" color="muted">{String(many)}</Text>
         </Stack>
       </Surface>
       <Stack gap="none">{children}</Stack>
@@ -85,8 +85,8 @@ export function Group({ title, many, children }: { title: string; many: number; 
 export function Nothing({ title, detail }: { title: string; detail?: string }) {
   return (
     <Stack gap="xs">
-      <Text weight="medium">{title}</Text>
-      {detail && <Text color="muted">{detail}</Text>}
+      <Text size="sm" weight="medium">{title}</Text>
+      {detail && <Text size="sm" color="muted">{detail}</Text>}
     </Stack>
   );
 }

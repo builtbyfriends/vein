@@ -1,30 +1,32 @@
-// Ink on paper. Color only ever says how something is doing, so that it stands out when it is there.
-import type { Design } from "doomed";
+// The look of the review page. It is dark only, because the colors of code and of changed lines are picked for one theme.
+import type { Color, Design } from "doomed";
+
+const same = (dark: number): Color => ({ light: dark, dark });
 
 export const design: Design = {
-  theme: "system",
+  theme: "dark",
   page: 0,
   color: {
-    background: { light: 0xffffff, dark: 0x131312 },
-    surface: { light: 0xffffff, dark: 0x131312 },
-    surfaceLow: { light: 0xf8f8f6, dark: 0x0d0d0c },
-    surfaceHigh: { light: 0xf3f3f0, dark: 0x1e1e1c },
-    control: { light: 0xecece8, dark: 0x262624 },
-    border: { light: 0xe7e7e2, dark: 0x282826 },
-    borderStrong: { light: 0xcfcfc8, dark: 0x464642 },
-    text: { light: 0x1a1a18, dark: 0xebebe6 },
-    muted: { light: 0x6a6a64, dark: 0x9b9b94 },
-    contrast: { light: 0x1a1a18, dark: 0xebebe6 },
-    accent: { light: 0x1a1a18, dark: 0xebebe6 },
-    info: { light: 0x2459c9, dark: 0x8ab0ff },
-    warning: { light: 0x946000, dark: 0xe5b454 },
-    danger: { light: 0xc4302b, dark: 0xff8178 },
-    success: { light: 0x1b7a43, dark: 0x5fcf8a },
-    focusRing: { light: 0x2459c9, dark: 0x8ab0ff },
+    background: same(0x09090a),
+    surface: same(0x121213),
+    surfaceLow: same(0x1a1a1b),
+    surfaceHigh: same(0x28292a),
+    control: same(0x29292b),
+    border: same(0x212224),
+    borderStrong: same(0x37383b),
+    text: same(0xe3e4e6),
+    muted: same(0x949597),
+    contrast: same(0xe3e4e6),
+    accent: same(0x606acc),
+    info: same(0xb0bbff),
+    warning: same(0xe5b454),
+    danger: same(0xff6b55),
+    success: same(0x74e072),
+    focusRing: same(0x606acc),
   },
   space: { xs: 4, sm: 8, md: 16, lg: 24, xl: 32 },
-  text: { xs: 11, sm: 12, md: 13, lg: 15, xl: 22 },
-  radius: { sm: 6, md: 8, lg: 12, full: 999 },
-  layout: { sidebar: 336 },
+  text: { xs: 12, sm: 13, md: 15, lg: 20, xl: 24 },
+  radius: { sm: 6, md: 10, lg: 12, full: 999 },
+  layout: { sidebar: 320 },
   motion: { preset: "crisp", fast: 110, normal: 150, slow: 240 },
 };

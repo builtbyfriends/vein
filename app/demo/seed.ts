@@ -11,16 +11,21 @@ const FILES: Record<string, string> = {
   "infra/migrations/001_orders.sql": "CREATE TABLE orders (id TEXT PRIMARY KEY, total INTEGER NOT NULL);\n",
 };
 
-export async function seed(dir: string) {
-  const work = join(dir, "seed");
-  const git = join(dir, "shop.git");
+export async function seedRepo(dir: string, name: string, files: Record<string, string>, train: TrainFile) {
+  const work = join(dir, `seed-${name}`);
+  const git = join(dir, `${name}.git`);
   await mkdir(work, { recursive: true });
-  await ok(work, "git", "init", "-q", "-b", "main");
-  for (const [path, text] of Object.entries(FILES)) await Bun.write(join(work, path), text);
+  await ok(work, "git", "init", "-q", "-b", train.trunk);
+  for (const [path, text] of Object.entries(files)) await Bun.write(join(work, path), text);
   await ok(work, "git", "add", "-A");
-  await ok(work, "git", "commit", "-q", "-m", "Start the shop");
+  await ok(work, "git", "commit", "-q", "-m", `Start ${name}`);
   await ok(dir, "git", "clone", "-q", "--bare", work, git);
+  const trainFile = join(dir, `${name}.train.json`);
+  await Bun.write(trainFile, JSON.stringify(train, null, 2));
+  return { git, trainFile, engine: startEngine(git, train) };
+}
 
+export async function seed(dir: string) {
   const train: TrainFile = {
     repo: "shop",
     trunk: "main",
@@ -33,9 +38,7 @@ export async function seed(dir: string) {
       { name: "infra", paths: ["infra/**"], tier1_checks: [{ name: "sql", command: "ls infra/migrations/*.sql" }], tier2_checks: [{ name: "migrate", command: "echo 'migrated an empty database'" }] },
     ],
   };
-  const trainFile = join(dir, "train.json");
-  await Bun.write(trainFile, JSON.stringify(train, null, 2));
-  return { git, trainFile, engine: startEngine(git, train) };
+  return seedRepo(dir, "shop", FILES, train);
 }
 
 /** An agent's own clone, with one commit that isn't on trunk yet. */

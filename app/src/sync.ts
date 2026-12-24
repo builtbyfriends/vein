@@ -1,159 +1,9 @@
-// What the hub shares with every open window. The hub fills these from Git, from each repo's vein-server, and from
-// what agents send. People only write through the mutators at the end.
-import { choice, collection, defineSync, flag, list, number, record, text } from "doomed";
+// What the hub shares with every open window. People only write through these mutators.
+import { defineSync, flag, number, text } from "doomed";
+import { Agent, Change, Chapter, Check, Commit, Decision, Domain, Event, File, Finding, Note, Read, Repo, Task, Tree } from "./collections";
 
-export const CHANGE_STATES = [
-  "admitted",
-  "verified",
-  "quarantined",
-  "fixing",
-  "re_queued",
-  "needs_hil",
-  "waiting",
-  "abandoned",
-  "fix_forward",
-  "rejected",
-] as const;
-export type ChangeState = (typeof CHANGE_STATES)[number];
-
-export const TASK_STATUSES = ["open", "working", "done", "closed"] as const;
-export type TaskStatus = (typeof TASK_STATUSES)[number];
-
-/** An agent asked, a change can't be undone, or automatic fixing ran out of attempts. */
-export const DECISION_KINDS = ["question", "approval", "escalation"] as const;
-export type DecisionKind = (typeof DECISION_KINDS)[number];
-
-const Repo = collection("repos", {
-  description: text(),
-  trunk: text("main"),
-  headSha: text(),
-  cloneUrl: text(),
-  engineOnline: flag(true),
-  /** Something else runs its vein-server, and the hub only looks. */
-  readOnly: flag(),
-  /** What went wrong the last time that the hub read this repo. */
-  problem: text(),
-  /** What keeps it from being the same as where it came from, such as GitHub. */
-  upstream: text(),
-});
-
-const Domain = collection(
-  "domains",
-  { repo: text(), name: text(), lkgrSha: text(), pending: number(0), broken: number(0) },
-  { indexes: { byRepo: ["repo"] } },
-);
-
-/** All file names of a repo, one on each line. The contents only come when someone opens a file. */
-const Tree = collection("trees", { sha: text(), paths: text(), more: number(0) });
-
-const File = collection("files", { repo: text(), path: text(), sha: text(), content: text(), note: text() });
-
-const Change = collection(
-  "changes",
-  {
-    repo: text(),
-    domain: text(),
-    title: text(),
-    state: choice(CHANGE_STATES, "admitted"),
-    agent: text(),
-    author: text(),
-    taskId: text(),
-    commitSha: text(),
-    irreversible: flag(false),
-    entangled: flag(false),
-    diverged: flag(false),
-    attempts: number(0),
-    maxAttempts: number(3),
-    landedAt: number(0),
-    added: number(0),
-    removed: number(0),
-    files: number(0),
-    diff: text(),
-    transcript: text(),
-  },
-  { indexes: { byRepo: ["repo"], byTask: ["taskId"] } },
-);
-
-const Check = collection(
-  "checks",
-  {
-    changeId: text(),
-    /** Its place among the change's checks, from the first that ran. */
-    order: number(0),
-    name: text(),
-    command: text(),
-    /** Ran on the hub's own trusted computer, and not on the agent's. */
-    central: flag(false),
-    exitCode: number(0),
-    durationMs: number(0),
-    runner: text(),
-    log: text(),
-  },
-  { indexes: { byChange: ["changeId"] } },
-);
-
-const Task = collection(
-  "tasks",
-  {
-    repo: text(),
-    title: text(),
-    body: text(),
-    status: choice(TASK_STATUSES, "open"),
-    agent: text(),
-    createdBy: text(),
-    createdAt: number(0),
-    updatedAt: number(0),
-  },
-  { indexes: { byRepo: ["repo"] } },
-);
-
-const Decision = collection(
-  "decisions",
-  {
-    kind: choice(DECISION_KINDS, "question"),
-    repo: text(),
-    taskId: text(),
-    changeId: text(),
-    agent: text(),
-    question: text(),
-    context: text(),
-    /** What an approval would let land. Other changes have theirs in `changes`. */
-    diff: text(),
-    options: list(record({ label: text(), consequence: text() })),
-    /** The index of the option that the agent would pick, or -1. */
-    recommended: number(-1),
-    status: choice(["open", "answered", "withdrawn"] as const, "open"),
-    /** The index of the option that was picked, or -1 for an answer in someone's own words. */
-    choice: number(-1),
-    answer: text(),
-    note: text(),
-    askedAt: number(0),
-    answeredAt: number(0),
-  },
-  { indexes: { byStatus: ["status"], byTask: ["taskId"], byChange: ["changeId"] } },
-);
-
-const Agent = collection("agents", {
-  doing: text(),
-  lastSeenAt: number(0),
-  revoked: flag(false),
-});
-
-const Event = collection(
-  "events",
-  {
-    at: number(0),
-    repo: text(),
-    taskId: text(),
-    changeId: text(),
-    actor: text(),
-    /** Reads on after the actor's name, such as "claimed this". */
-    text: text(),
-    /** What someone wrote, in full. */
-    body: text(),
-  },
-  { indexes: { byTask: ["taskId"], byChange: ["changeId"] } },
-);
+export { CHANGE_STATES, DECISION_KINDS, PRIORITIES, TASK_STATUSES } from "./collections";
+export type { ChangeState, DecisionKind, TaskStatus } from "./collections";
 
 export const sync = defineSync({
   collections: {
@@ -162,6 +12,11 @@ export const sync = defineSync({
     trees: Tree,
     files: File,
     changes: Change,
+    commits: Commit,
+    findings: Finding,
+    notes: Note,
+    chapters: Chapter,
+    reads: Read,
     checks: Check,
     tasks: Task,
     decisions: Decision,
@@ -177,6 +32,9 @@ export const sync = defineSync({
         if (!decision || decision.status !== "open") return;
         const answer = decision.options[picked]?.label ?? note;
         if (!answer.trim()) return;
+        if (decision.kind === "approval" && tx.changes.get(decision.changeId)?.state === "proposed") {
+          tx.changes.patch(decision.changeId, { state: picked === 0 ? "approved" : "rejected" });
+        }
         tx.decisions.patch(decisionId, { status: "answered", choice: decision.options[picked] ? picked : -1, answer, note, answeredAt: now });
         tx.events.put({
           id: `${decisionId}:${now}`,
@@ -225,6 +83,30 @@ export const sync = defineSync({
           text: open ? "reopened this task" : "closed this task",
           body: "",
         });
+      },
+    },
+    note: {
+      input: { id: text(), changeId: text(), path: text(), line: number(0), findingId: text(), text: text() },
+      run: (tx, { text: said, ...note }, { now, actor }) => {
+        if (!tx.changes.has(note.changeId) || !said.trim() || tx.notes.has(note.id)) return;
+        tx.notes.put({ ...note, by: actor ?? "You", at: now, text: said.trim() });
+      },
+    },
+    /** `what` is the path of a file, or the id of a chapter. */
+    setRead: {
+      input: { changeId: text(), what: text(), on: flag() },
+      run: (tx, { changeId, what, on }) => {
+        const id = `${changeId}:${what}`;
+        if (!on) tx.reads.delete(id);
+        else if (tx.changes.has(changeId)) tx.reads.put({ id, changeId, what });
+      },
+    },
+    linkTask: {
+      input: { changeId: text(), taskId: text() },
+      run: (tx, { changeId, taskId }) => {
+        const change = tx.changes.get(changeId);
+        if (!change || (taskId && tx.tasks.get(taskId)?.repo !== change.repo)) return;
+        tx.changes.patch(changeId, { taskId });
       },
     },
     /** For a change that is parked. The hub passes this on to the repo's vein-server. */

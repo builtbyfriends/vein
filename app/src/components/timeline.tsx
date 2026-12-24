@@ -20,8 +20,8 @@ export function Timeline({ entries, now, label }: { entries: readonly Entry[]; n
           <Face name={entry.actor} />
           <Stack gap="xs" width="fill">
             <Stack direction="row" gap="xs">
-              <Text weight="medium">{entry.actor}</Text>
-              <Text color="muted">{line(entry.text, ago(now, entry.at))}</Text>
+              <Text size="sm" weight="medium">{entry.actor}</Text>
+              <Text size="sm" color="muted">{line(entry.text, ago(now, entry.at))}</Text>
             </Stack>
             {entry.body && <Prose>{entry.body}</Prose>}
           </Stack>

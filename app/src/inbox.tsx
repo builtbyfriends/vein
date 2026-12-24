@@ -60,23 +60,23 @@ export const Inbox = feature("inbox", {
         <Stack direction="row" gap="sm">
           <Mark look={decision.status === "open" ? kindLook[decision.kind] : { label: "Answered", tone: "success", shape: "done" }} />
           <Stack gap="xs" width="fill">
-            <Text maxLines={2} color={decision.status === "open" ? undefined : "muted"}>{decision.question}</Text>
-            <Text size="sm" color="muted" truncate>{decision.status === "open" ? line(decision.agent || "Vein", decision.repo) : decision.answer}</Text>
+            <Text size="sm" maxLines={2} color={decision.status === "open" ? undefined : "muted"}>{decision.question}</Text>
+            <Text size="xs" color="muted" truncate>{decision.status === "open" ? line(decision.agent || "Vein", decision.repo) : decision.answer}</Text>
           </Stack>
-          <Text size="sm" color="muted">{ago(now, at)}</Text>
+          <Text size="xs" color="muted">{ago(now, at)}</Text>
         </Stack>
       </Press>
     );
 
     return (
-      <Page title="Inbox" action={<Text color="muted">{open.length > 0 ? `${count(open.length, "decision")} for you` : "Nothing needs you"}</Text>}>
+      <Page title="Inbox" action={<Text size="sm" color="muted">{open.length > 0 ? `${count(open.length, "decision")} for you` : "Nothing needs you"}</Text>}>
         <Stack direction="row" gap="none" height="fill">
           <Surface label="Decisions" color="surface" width="sidebar" height="fill" padding="sm" radius="none" border="none">
             <Scroll label="Decision list" height="fill">
               <Stack gap="md">
                 {open.length > 0 && <Group title="Waiting for you" many={open.length}>{open.map((decision) => item(decision, decision.askedAt))}</Group>}
                 {answered.length > 0 && <Group title="Answered" many={answered.length}>{answered.map((decision) => item(decision, decision.answeredAt))}</Group>}
-                {open.length + answered.length === 0 && <Text color="muted">Questions from agents come here.</Text>}
+                {open.length + answered.length === 0 && <Text size="sm" color="muted">Questions from agents come here.</Text>}
               </Stack>
             </Scroll>
           </Surface>

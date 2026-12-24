@@ -2,7 +2,7 @@
 import type { Caller } from "./keys";
 import { loadTrain, type RepoConfig } from "./config";
 import { snake } from "./engine";
-import { inspectBundle } from "./git";
+import { clip, inspectBundle } from "./git";
 import { APPROVAL_OPTIONS, type Hub } from "./hub";
 
 /** The same as `path_matches_pattern` in core/src/policy.blood. */
@@ -69,15 +69,16 @@ async function land(hub: Hub, caller: Caller, repo: RepoConfig, body: any): Prom
   if (typeof bundle?.id !== "string" || typeof bundle.context !== "object" || bundle.context === null) return say(400, "This isn't a landing");
   if (caller.kind === "agent") bundle.context.agent = caller.name;
 
+  let approved: string | undefined;
   // Without the commits, vein-server only answers with the checks to run. It can't land anything.
   if (typeof body.git_bundle_b64 === "string" && body.git_bundle_b64.trim() && repo.askBeforeIrreversible !== false) {
-    let wait: Response | undefined;
     try {
-      wait = await approval(hub, caller, repo, body);
+      const answer = await approval(hub, caller, repo, body);
+      if (answer instanceof Response) return answer;
+      approved = answer;
     } catch (error) {
       return say(409, `The hub couldn't read these commits, so it didn't pass them on. Rebase on trunk and try again. ${error instanceof Error ? error.message : ""}`);
     }
-    if (wait) return wait;
   }
 
   const response = await hub.engines.get(repo.name)!.forward("POST", "/bundles/land", JSON.stringify(body));
@@ -90,54 +91,64 @@ async function land(hub: Hub, caller: Caller, repo: RepoConfig, body: any): Prom
   }
   if (response.ok && result?.admitted) {
     if (caller.kind === "agent") hub.keys.recordLanding(repo.name, String(result.bundle_id), caller.name);
+    if (approved) hub.landed(approved, String(result.bundle_id));
     hub.onStale(repo.name);
   }
   return new Response(text, { status: response.status, headers: { "Content-Type": "application/json" } });
 }
 
-/** Returns nothing when the change may land. */
-async function approval(hub: Hub, caller: Caller, repo: RepoConfig, body: any): Promise<Response | undefined> {
+/** Returns nothing when the change may land, or what a person approved. */
+async function approval(hub: Hub, caller: Caller, repo: RepoConfig, body: any): Promise<Response | string | undefined> {
   const { trunk, irreversiblePaths } = loadTrain(repo);
-  const { paths, fingerprint, diff } = await inspectBundle(repo.git, trunk, body.git_bundle_b64);
+  const { paths, fingerprint, patch, commits } = await inspectBundle(repo.git, trunk, body.git_bundle_b64);
   const touched = paths.filter((path) => irreversiblePaths.some((pattern) => matches(path, pattern)));
   if (touched.length === 0 && body.bundle.irreversible !== true) return;
 
   const id = `approve_${repo.name}_${fingerprint}`;
   const known = hub.row("decisions", id);
   if (known?.status === "answered") {
-    if (known.choice === 0) return;
+    if (known.choice === 0) return id;
     return held(body.bundle.id, "Rejected", `${hub.config.person} said not to land this.${known.note ? ` ${known.note}` : ""}`);
   }
   if (!known) {
     const { context } = body.bundle;
     const intent = String(context.intent ?? "").slice(0, 2000);
     const task = hub.row("tasks", String(context.thread_id ?? ""));
-    const shown = touched.slice(0, 12).map((path) => `- ${path}`);
-    if (touched.length > shown.length) shown.push(`- and ${touched.length - shown.length} more`);
-    hub.write((tx) =>
+    const listed = touched.slice(0, 12).map((path) => `- ${path}`);
+    if (touched.length > listed.length) listed.push(`- and ${touched.length - listed.length} more`);
+    const title = intent.split("\n")[0]!.slice(0, 200);
+    const details = intent.split("\n").slice(1).join("\n").trim();
+    const taskId = task?.repo === repo.name ? task.id : "";
+    hub.write((tx) => {
+      tx.changes.put({
+        id, repo: repo.name, domain: String(body.bundle.domain ?? ""), title: title || "No description", body: details, state: "proposed", agent: caller.name,
+        author: String(context.author ?? ""), taskId, commitSha: String(body.bundle.commit_sha ?? ""), irreversible: true, entangled: false, diverged: false,
+        attempts: 0, maxAttempts: 0, landedAt: Date.now(), ...patch, transcript: String(body.full_transcript || context.transcript_preview || "").slice(0, 40_000),
+      });
+      commits.forEach((commit, order) => tx.commits.put({ id: `${id}:${order}`, changeId: id, order, ...commit }));
       hub.ask(
         tx,
         {
           id,
           kind: "approval",
           repo: repo.name,
-          taskId: task?.repo === repo.name ? task.id : "",
-          changeId: "",
+          taskId,
+          changeId: id,
           agent: caller.name,
-          question: `Land “${intent.split("\n")[0]!.slice(0, 200) || "a change with no description"}”?`,
+          question: `Land “${title || "a change with no description"}”?`,
           context: [
-            touched.length > 0 ? `Vein can't undo this one if it goes wrong. It changes:\n${shown.join("\n")}` : "The agent marked this change as one that can't be undone.",
-            intent.split("\n").slice(1).join("\n").trim(),
+            touched.length > 0 ? `Vein can't undo this one if it goes wrong. It changes:\n${listed.join("\n")}` : "The agent marked this change as one that can't be undone.",
+            details,
           ]
             .filter(Boolean)
             .join("\n\n"),
-          diff,
+          diff: clip(patch.diff),
           options: APPROVAL_OPTIONS,
           recommended: -1,
         },
         "asked to land a change that can't be undone",
-      ),
-    );
+      );
+    });
   }
   return held(
     body.bundle.id,

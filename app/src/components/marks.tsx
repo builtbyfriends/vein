@@ -53,7 +53,7 @@ export function Who({ name, muted = true }: { name: string; muted?: boolean }) {
   return (
     <Stack direction="row" gap="sm" align="center">
       <Face name={name} />
-      <Text color={muted ? "muted" : undefined}>{name}</Text>
+      <Text size="sm" color={muted ? "muted" : undefined}>{name}</Text>
     </Stack>
   );
 }

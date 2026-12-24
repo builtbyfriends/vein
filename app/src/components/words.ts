@@ -20,7 +20,27 @@ export const changeLook: Record<ChangeState, Look & { detail: string }> = {
   waiting: { label: "Parked", tone: "muted", shape: "ring", detail: "Nobody works on it until you send it back." },
   abandoned: { label: "Dropped", tone: "muted", shape: "off", detail: "It is closed for good." },
   fix_forward: { label: "Broken on trunk", tone: "danger", shape: "alert", detail: "The central checks failed, and it can't be taken out. Releases wait for a fix." },
+  proposed: { label: "Open", tone: "success", shape: "ring", detail: "It can't be undone, so it waits for you before it reaches trunk." },
+  approved: { label: "Ready to merge", tone: "success", shape: "half", detail: "You approved it. Its agent merges it now." },
   rejected: { label: "Refused", tone: "danger", shape: "off", detail: "It never reached trunk." },
+};
+
+/** The parts of the review list. */
+export const SECTIONS = ["Needs you", "Ready to merge", "Open", "Merged", "Closed"] as const;
+export type Section = (typeof SECTIONS)[number];
+export const sectionOf: Record<ChangeState, Section> = {
+  needs_hil: "Needs you",
+  fix_forward: "Needs you",
+  approved: "Ready to merge",
+  proposed: "Open",
+  admitted: "Open",
+  re_queued: "Open",
+  quarantined: "Open",
+  fixing: "Open",
+  waiting: "Open",
+  verified: "Merged",
+  abandoned: "Closed",
+  rejected: "Closed",
 };
 
 export const taskLook: Record<TaskStatus, Look> = {

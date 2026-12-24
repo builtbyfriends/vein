@@ -1,70 +1,92 @@
-// What agents landed, across all repositories.
-import { Select, Stack, Text, feature, text } from "doomed";
+// The list beside a change: what waits for a review, and what came of the others.
+import { Divider, Icon, Press, Scroll, Stack, Text, choice, feature } from "doomed";
 import { Clock } from "./clock";
-import { Count } from "./components/diff";
-import { Column, Group, Nothing, Page, Row } from "./components/frame";
-import { Face } from "./components/marks";
-import { ago, changeLook, line } from "./components/words";
+import { Caret, Pill, Rest, Room, Tool } from "./components/bits";
+import { ago, changeLook, SECTIONS, sectionOf, type Section } from "./components/words";
+import { openChange, Review } from "./review";
 import { Router } from "./router";
-import { sync, type ChangeState } from "./sync";
+import { sync } from "./sync";
 
-const GROUPS: { title: string; holds: readonly ChangeState[] }[] = [
-  { title: "In trouble", holds: ["needs_hil", "fix_forward", "quarantined", "fixing"] },
-  { title: "Checking", holds: ["admitted", "re_queued"] },
-  { title: "Parked", holds: ["waiting"] },
-  { title: "Settled", holds: ["verified", "abandoned", "rejected"] },
-];
-const MOST = 100;
+const MOST = 60;
+const SHOWS = ["To review", "All"] as const;
+const LOW: readonly Section[] = ["Merged", "Closed"];
 
 export const Changes = feature("changes", {
   sync,
-  uses: { Router, Clock },
-  state: { repo: text() },
+  uses: { Router, Review, Clock },
+  state: { show: choice(SHOWS, "All") },
   actions: {
-    pickRepo: {
-      input: { repo: text() },
-      run: (s, { repo }) => {
-        s.repo = repo;
+    pick: {
+      input: { show: choice(SHOWS) },
+      run: (s, { show }) => {
+        s.show = show;
       },
     },
   },
-  view: (s, a, db, { Router, Clock }) => {
-    const repos = db.repos.all().map(({ id }) => ({ value: id, label: id }));
-    const changes = db.changes
+  view: (s, a, db, { Router, Review, Clock }) => {
+    const current = openChange(Router.state.path)?.id;
+    const waits = new Set(db.decisions.by("byStatus", "open").map(({ changeId }) => changeId));
+    const all = db.changes
       .all()
-      .filter((change) => !s.repo || change.repo === s.repo)
+      .filter((change) => !Review.state.repo || change.repo === Review.state.repo)
       .toSorted((one, other) => other.landedAt - one.landedAt);
+    const shown = s.show === "To review" ? all.filter(({ id, state }) => waits.has(id) || state === "waiting") : all;
+    const section = (title: Section) => {
+      const held = shown.filter(({ state }) => sectionOf[state] === title);
+      if (held.length === 0) return null;
+      const id = `list:${title}`;
+      const open = Review.state.open[id] ?? !LOW.includes(title);
+      return (
+        <Stack key={title} gap="none" label={title}>
+          <Stack>
+            <Press label={`${title} (${held.length})`} variant="ghost" compact a11y={{ role: "button", expanded: open }} onPress={() => Review.actions.toggle({ id, open: !open })}>
+              <Stack direction="row" gap="xs" align="center">
+                <Text size="sm" color={LOW.includes(title) ? undefined : "muted"} truncate>{title}</Text>
+                <Text size="sm" color="muted" truncate>{String(held.length)}</Text>
+                <Caret open={open} />
+              </Stack>
+            </Press>
+          </Stack>
+          {open &&
+            held.slice(0, MOST).map((change) => (
+              <Press key={change.id} label={change.title} variant="ghost" compact width="fill" selected={change.id === current} onPress={() => Router.actions.push({ path: `/changes/${change.id}` })}>
+                <Stack direction="row" gap="none" align="center" end={<Text size="sm" color="muted" truncate>{ago(Clock.state.now, change.landedAt)}</Text>}>
+                  <Icon name="change" label={changeLook[change.state].label} color={changeLook[change.state].tone} />
+                  <Room width={8} height={26} />
+                  <Stack width="fill"><Text size="sm" truncate>{change.title}</Text></Stack>
+                </Stack>
+              </Press>
+            ))}
+          {open && held.length > MOST && <Text size="sm" color="muted">{`These are the newest ${MOST}.`}</Text>}
+          {open && <Room height={12} />}
+        </Stack>
+      );
+    };
     return (
-      <Page title="Changes" action={<Select id="changes-in" label="In" value={s.repo} options={[{ value: "", label: "All repositories" }, ...repos]} onChange={(repo) => a.pickRepo({ repo })} />}>
-        <Column label="Change list" width={1080}>
-          {GROUPS.map(({ title, holds }) => {
-            const held = changes.filter(({ state }) => holds.includes(state));
-            return (
-              held.length > 0 && (
-                <Group key={title} title={title} many={held.length}>
-                  {held.slice(0, MOST).map((change) => (
-                    <Row
-                      key={change.id}
-                      label={change.title}
-                      look={changeLook[change.state]}
-                      detail={line(changeLook[change.state].label, change.repo, ago(Clock.state.now, change.landedAt))}
-                      end={
-                        <Stack direction="row" gap="sm">
-                          <Count added={change.added} removed={change.removed} />
-                          <Face name={change.agent} />
-                        </Stack>
-                      }
-                      onPress={() => Router.actions.push({ path: `/changes/${change.id}` })}
-                    />
-                  ))}
-                  {held.length > MOST && <Text color="muted">{`These are the newest ${MOST}. Pick a repository to see fewer.`}</Text>}
-                </Group>
-              )
-            );
-          })}
-          {changes.length === 0 && <Nothing title="Nothing has landed yet" detail="Changes go straight to trunk, and Vein takes out the ones that break it." />}
-        </Column>
-      </Page>
+      <Stack direction="row" gap="none" width="fill" maxWidth={302} height="fill">
+        <Room width={10} />
+        <Stack label="Reviews" gap="none" width="fill" height="fill">
+          <Stack direction="row" gap="none" align="center">
+            <Room width={10} height={44} />
+            <Text size="sm" weight="medium" role="heading" truncate>Reviews</Text>
+            <Rest />
+            <Tool label="New task" icon="compose" color="text" onPress={() => Router.actions.push({ path: "/tasks" })} />
+          </Stack>
+          <Stack direction="row" gap="xs" align="center">
+            {SHOWS.map((show) => <Pill key={show} label={show} count={show === "To review" ? waits.size || undefined : undefined} on={s.show === show} onPress={() => a.pick({ show })} />)}
+            <Rest />
+            {Review.state.repo && <Text size="sm" color="muted" truncate>{Review.state.repo}</Text>}
+            <Tool id="menu-repos" label="Show one repository" icon="filter" color={Review.state.repo ? "text" : "muted"} onPress={() => Review.actions.menu({ id: "repos" })} />
+          </Stack>
+          <Room height={8} />
+          <Scroll label="Change list" height="fill" gap="none">{SECTIONS.filter((one) => !LOW.includes(one)).map(section)}{shown.length === 0 && <Text size="sm" color="muted">Nothing waits for your review.</Text>}</Scroll>
+          <Divider />
+          <Room height={8} />
+          <Scroll label="Finished" maxHeight={360} gap="none">{LOW.map(section)}</Scroll>
+          <Room height={8} />
+        </Stack>
+        <Room width={10} />
+      </Stack>
     );
   },
 });

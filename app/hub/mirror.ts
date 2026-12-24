@@ -7,7 +7,7 @@ import { ESCALATION_OPTIONS, lastFailure, type Change, type Hub, type Tx } from 
 import { follow } from "./upstream";
 
 /** vein-server only lists these. The hub asks for the others one by one, until they are done. */
-const DONE: readonly ChangeState[] = ["verified", "abandoned", "rejected"];
+const DONE: readonly ChangeState[] = ["verified", "abandoned", "rejected", "proposed", "approved"];
 
 const FOLLOW_EVERY_MS = 30_000;
 
@@ -184,10 +184,12 @@ export class Mirror {
       repo,
       domain: bundle.domain,
       title: context.intent.split("\n")[0]!.trim() || "No description",
+      body: context.intent.split("\n").slice(1).join("\n").trim(),
       state,
       agent: this.hub.keys.landedBy(repo, bundle.id) ?? context.agent,
       author: context.author,
-      taskId: task?.repo === repo ? task.id : "",
+      // A person can also link one later.
+      taskId: task?.repo === repo ? task.id : (this.hub.row("changes", bundle.id)?.taskId ?? ""),
       commitSha: bundle.commit_sha,
       irreversible: bundle.irreversible,
       entangled: bundle.entangled,
@@ -225,7 +227,7 @@ export class Mirror {
         ? `It is still on trunk, because it can't be taken out cleanly. Releases of ${change.domain} wait until this is settled.`
         : "It is already off trunk, so nothing else is blocked.",
       `${change.attempts} of ${change.maxAttempts} automatic fixes were tried.`,
-      failure && `${failure.name} still fails:\n\`\`\`\n${failure.log.trim().split("\n").slice(-6).join("\n")}\n\`\`\``,
+      failure && `${failure.name} still fails:\n\`\`\`\n${failure.log.trim().split("\n").slice(-12).join("\n")}\n\`\`\``,
     ];
     this.hub.ask(
       tx,

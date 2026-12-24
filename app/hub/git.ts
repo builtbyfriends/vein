@@ -7,6 +7,9 @@ import { createHash } from "node:crypto";
 const MAX_PATHS = 5000;
 const MAX_FILE_BYTES = 200_000;
 const MAX_DIFF_BYTES = 60_000;
+/** For a change that a person has to read before it lands. */
+const MAX_REVIEW_BYTES = 400_000;
+const MAX_COMMITS = 50;
 
 // Nothing from the environment or from someone's own Git settings changes what these commands print.
 const env = { PATH: process.env.PATH ?? "", HOME: tmpdir(), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", LC_ALL: "C" };
@@ -64,19 +67,23 @@ export interface Patch {
 }
 
 /** Ends at a whole line, unless the first line alone is too long. */
-export function clip(diff: string): string {
-  if (diff.length <= MAX_DIFF_BYTES) return diff;
-  const end = diff.lastIndexOf("\n", MAX_DIFF_BYTES);
-  return `${diff.slice(0, end > 0 ? end : MAX_DIFF_BYTES)}\n… the rest is too long to show here`;
+export function clip(diff: string, most = MAX_DIFF_BYTES): string {
+  if (diff.length <= most) return diff;
+  const end = diff.lastIndexOf("\n", most);
+  return `${diff.slice(0, end > 0 ? end : most)}\n… the rest is too long to show here`;
 }
 
 export async function patchOf(repo: string, sha: string): Promise<Patch> {
   if (!/^[0-9a-f]{7,64}$/.test(sha)) return { diff: "", added: 0, removed: 0, files: 0 };
   const show = (format: string) => git(repo, ["show", "--format=", "--no-color", "--no-ext-diff", format, sha]);
   const [diff, stat] = await Promise.all([show("--patch"), show("--numstat")]);
+  return { diff: clip(diff), ...totals(stat) };
+}
+
+function totals(stat: string): Omit<Patch, "diff"> {
   const rows = stat.split("\n").filter(Boolean).map((row) => row.split("\t"));
   const sum = (column: number) => rows.reduce((total, row) => total + (Number(row[column]) || 0), 0);
-  return { diff: clip(diff), added: sum(0), removed: sum(1), files: rows.length };
+  return { added: sum(0), removed: sum(1), files: rows.length };
 }
 
 /** The conversation that a change came from. */
@@ -101,7 +108,28 @@ export interface Candidate {
   /** The same for the same edit, also after a rebase. */
   fingerprint: string;
   /** For people to read, and cut when it is long. */
-  diff: string;
+  patch: Patch;
+  commits: { sha: string; title: string; at: number; diff: string }[];
+}
+
+async function patchBetween(dir: string, args: string[]): Promise<Patch> {
+  // With more lines around each edit, so that people can unfold them.
+  const [diff, stat] = await Promise.all([git(dir, ["diff", "--no-color", "-U20", ...args]), git(dir, ["diff", "--numstat", ...args])]);
+  return { diff, ...totals(stat) };
+}
+
+async function commitsIn(dir: string, base: string): Promise<Candidate["commits"]> {
+  const log = await git(dir, ["log", "--reverse", "--no-merges", "--format=%H%x09%ct%x09%s", `${base}..candidate`]);
+  const rows = log.split("\n").filter(Boolean).slice(-MAX_COMMITS);
+  let left = MAX_REVIEW_BYTES;
+  const commits: Candidate["commits"] = [];
+  for (const row of rows) {
+    const [sha, seconds, ...title] = row.split("\t") as [string, string, ...string[]];
+    const diff = clip(await git(dir, ["show", "--format=", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", sha]), Math.max(0, left));
+    left -= diff.length;
+    commits.push({ sha, title: title.join("\t"), at: Number(seconds) * 1000, diff });
+  }
+  return commits;
 }
 
 /** What a submitted Git bundle would change on trunk. This never writes to the repository. */
@@ -123,8 +151,8 @@ export async function inspectBundle(repo: string, trunk: string, bundleBase64: s
     // Line numbers and object names change when others land first. Every line that the change adds or removes counts,
     // and so does the mode of each file.
     const edit = patch.replace(/^@@ .*$/gm, "@@").replace(/^index [0-9a-f]+\.\.[0-9a-f]+/gm, "index");
-    const diff = clip(await git(dir, ["diff", "--no-color", ...range]));
-    return { paths, diff, fingerprint: createHash("sha256").update(edit).digest("hex").slice(0, 32) };
+    const changed = await patchBetween(dir, range);
+    return { paths, patch: { ...changed, diff: clip(changed.diff, MAX_REVIEW_BYTES) }, commits: await commitsIn(dir, base), fingerprint: createHash("sha256").update(edit).digest("hex").slice(0, 32) };
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

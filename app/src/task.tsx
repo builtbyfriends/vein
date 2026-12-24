@@ -64,7 +64,7 @@ export const Task = feature("task", {
             </Stack>
             {asking && (
               <Surface color="warning" border="none" label="Waiting for you">
-                <Stack direction="row" align="center" start={<Text>This task waits for your answer.</Text>} end={<Press label="Answer in the inbox" color="accent" compact onPress={go("/")} />} />
+                <Stack direction="row" align="center" start={<Text size="sm">This task waits for your answer.</Text>} end={<Press label="Answer in the inbox" color="accent" compact onPress={go("/")} />} />
               </Surface>
             )}
             {changes.length > 0 && (
@@ -90,12 +90,12 @@ export const Task = feature("task", {
             <Fact label="Status">
               <Stack direction="row" gap="sm" align="center">
                 <Mark look={look} />
-                <Text>{look.label}</Text>
+                <Text size="sm">{look.label}</Text>
               </Stack>
             </Fact>
-            <Fact label="Agent">{task.agent ? <Who name={task.agent} muted={false} /> : <Text color="muted">Nobody yet</Text>}</Fact>
+            <Fact label="Agent">{task.agent ? <Who name={task.agent} muted={false} /> : <Text size="sm" color="muted">Nobody yet</Text>}</Fact>
             <Fact label="Opened by"><Who name={task.createdBy} muted={false} /></Fact>
-            <Fact label="Repository"><Text>{task.repo}</Text></Fact>
+            <Fact label="Repository"><Text size="sm">{task.repo}</Text></Fact>
           </Rail>
         </Stack>
       </Page>

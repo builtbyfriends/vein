@@ -1,4 +1,5 @@
 // Everything that an agent can do besides landing. The HTTP API and the MCP server both come from this list.
+import { PRIORITIES } from "../src/sync";
 import type { Hub, Decision, Task, Change } from "./hub";
 
 type Kind = "string" | "number" | "boolean" | "options";
@@ -198,10 +199,76 @@ export const operations: Record<string, Operation> = {
       max_attempts: found.maxAttempts,
       irreversible: found.irreversible,
       checks: hub.rows("checks").filter((check) => check.changeId === changeId).map(({ name, command, central, exitCode, log }) => ({ name, command, central, exit_code: exitCode, log })),
+      findings: hub.rows("findings").filter((one) => one.changeId === changeId).map(({ id, by, path, line, priority, title, body, resolved }) => ({ id, by, path, line, priority, title, body, resolved })),
+      notes: hub.rows("notes").filter((one) => one.changeId === changeId).sort((a, b) => a.at - b.at).map(({ by, path, line, findingId, text }) => ({ by, path, line, finding: findingId, text })),
       diff: found.diff,
       transcript: found.transcript,
     };
   }),
+
+  write_chapter: operation(
+    "Adds a chapter to the guide of a change, which is the order for a person to read it in. Write one for each idea, from the one that the others need.",
+    {
+      change: id("The change's id"),
+      title: { type: "string", description: "The idea, in a few words", max: 100 },
+      text: { type: "string", description: "What to know before reading these files, in one or two short paragraphs. [[words|path]] links to a file", max: 4000 },
+      files: { type: "string", description: "The paths of its files, one on each line, in the order to read them", max: LONG },
+    },
+    (hub, agent, { change: changeId, title, text, files }) => {
+      const found = need(hub.row("changes", changeId), `change ${changeId}`);
+      if (found.agent !== agent) throw new Refused(403, `${found.agent} writes the guide of this change`);
+      const order = hub.rows("chapters").filter((one) => one.changeId === changeId).length;
+      const chapter = { id: `${changeId}:chapter:${order}`, changeId, order, title, text, files: String(files).split("\n").map((path) => path.trim()).filter(Boolean) };
+      hub.write((tx) => tx.chapters.put(chapter));
+      return { chapter: order + 1, title };
+    },
+  ),
+
+  report_finding: operation(
+    "Reports a problem that you found in a change, on a line of it.",
+    {
+      change: id("The change's id"),
+      path: { type: "string", description: "The file", max: 1000 },
+      line: { type: "number", description: "The line in the new file. The last one, if there are more" },
+      start: { type: "number", description: "The first line, if there are more", optional: true },
+      priority: { ...id(`${PRIORITIES.join(", ")}. P0 is the worst`) },
+      title: { type: "string", description: "What goes wrong, in one sentence", max: 200 },
+      body: { type: "string", description: "When it happens, and what would fix it", max: LONG },
+    },
+    (hub, agent, { change: changeId, path, line, start = line, priority, title, body }) => {
+      need(hub.row("changes", changeId), `change ${changeId}`);
+      if (!PRIORITIES.includes(priority)) throw new Refused(400, `"priority" must be one of ${PRIORITIES.join(", ")}`);
+      const finding = { id: hub.id("find"), changeId, by: agent, at: Date.now(), path, start, line, priority, title, body, resolved: false };
+      hub.write((tx) => tx.findings.put(finding));
+      return { finding: finding.id };
+    },
+  ),
+
+  resolve_finding: operation("Marks a finding as fixed, or as not a problem.", { finding: id("The finding's id"), why: { type: "string", description: "What fixed it, or why it isn't a problem", max: LONG } }, (hub, agent, { finding, why }) => {
+    const { changeId, path, line } = need(hub.row("findings", finding), `finding ${finding}`);
+    hub.write((tx) => {
+      tx.findings.patch(finding, { resolved: true });
+      tx.notes.put({ id: hub.id("note"), changeId, by: agent, at: Date.now(), path, line, findingId: finding, text: why });
+    });
+    return { finding, resolved: true };
+  }),
+
+  note_change: operation(
+    "Writes to the people who read a change. get_change has what they wrote. Leave out the path to talk about the whole change.",
+    {
+      change: id("The change's id"),
+      text: { type: "string", description: "The note", max: LONG },
+      path: { type: "string", description: "The file", max: 1000, optional: true },
+      line: { type: "number", description: "The line in the new file", optional: true },
+      finding: { ...id("The finding that this is about"), optional: true },
+    },
+    (hub, agent, { change: changeId, text, path = "", line = 0, finding = "" }) => {
+      need(hub.row("changes", changeId), `change ${changeId}`);
+      const note = { id: hub.id("note"), changeId, by: agent, at: Date.now(), path, line, findingId: finding, text };
+      hub.write((tx) => tx.notes.put(note));
+      return { note: note.id };
+    },
+  ),
 };
 
 function change(hub: Hub, agent: string, task: Task, fields: Partial<Task>, text: string, body = "") {

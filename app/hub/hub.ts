@@ -176,6 +176,23 @@ export class Hub {
     return row;
   }
 
+  /** A change that a person approved is now one of its vein-server's. All that was said about it goes with it. */
+  landed(proposed: string, bundleId: string): void {
+    this.write((tx) => {
+      if (!tx.changes.has(proposed)) return;
+      tx.changes.delete(proposed);
+      for (const { id } of tx.commits.by("byChange", proposed)) tx.commits.delete(id);
+      for (const { id } of tx.findings.by("byChange", proposed)) tx.findings.patch(id, { changeId: bundleId });
+      for (const { id } of tx.notes.by("byChange", proposed)) tx.notes.patch(id, { changeId: bundleId });
+      for (const { id } of tx.chapters.by("byChange", proposed)) tx.chapters.patch(id, { changeId: bundleId });
+      for (const { id, what } of tx.reads.by("byChange", proposed)) {
+        tx.reads.delete(id);
+        tx.reads.put({ id: `${bundleId}:${what}`, changeId: bundleId, what });
+      }
+      for (const { id } of tx.decisions.by("byChange", proposed)) tx.decisions.patch(id, { changeId: bundleId });
+    });
+  }
+
   /** Resolves when someone answers, or after `ms`. */
   answered(decisionId: string, ms: number): Promise<void> {
     if (ms <= 0 || this.row("decisions", decisionId)?.status !== "open") return Promise.resolve();

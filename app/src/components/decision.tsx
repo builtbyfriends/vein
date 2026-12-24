@@ -42,7 +42,7 @@ export function DecisionDetail({ decision, now, note, diff, about, onNote, onAns
         <Stack direction="row" gap="md" align="center">
           <Tag label={kindLook[kind].label} tone={kindLook[kind].tone} />
           <Who name={decision.agent || "Vein"} />
-          <Text color="muted">{line(decision.repo, ago(now, decision.askedAt))}</Text>
+          <Text size="sm" color="muted">{line(decision.repo, ago(now, decision.askedAt))}</Text>
         </Stack>
         <Text size="xl" role="heading">{decision.question}</Text>
         {decision.context && <Prose>{decision.context}</Prose>}
@@ -50,9 +50,9 @@ export function DecisionDetail({ decision, now, note, diff, about, onNote, onAns
       {decision.status === "answered" ? (
         <Surface color="surfaceHigh" border="none" label="Your answer">
           <Stack gap="xs">
-            <Text size="sm" color="muted">{line("You answered", ago(now, decision.answeredAt))}</Text>
-            <Text weight="medium">{decision.answer}</Text>
-            {decision.note && decision.note !== decision.answer && <Text>{decision.note}</Text>}
+            <Text size="xs" color="muted">{line("You answered", ago(now, decision.answeredAt))}</Text>
+            <Text size="sm" weight="medium">{decision.answer}</Text>
+            {decision.note && decision.note !== decision.answer && <Text size="sm">{decision.note}</Text>}
           </Stack>
         </Surface>
       ) : (
@@ -61,8 +61,8 @@ export function DecisionDetail({ decision, now, note, diff, about, onNote, onAns
             <Press key={index} label={option.label} variant="outline" radius="md" width="fill" onPress={() => onAnswer(index)}>
               <Stack direction="row" gap="sm">
                 <Stack gap="xs" width="fill">
-                  <Text weight="medium">{option.label}</Text>
-                  {option.consequence && <Text color="muted">{option.consequence}</Text>}
+                  <Text size="sm" weight="medium">{option.label}</Text>
+                  {option.consequence && <Text size="sm" color="muted">{option.consequence}</Text>}
                 </Stack>
                 {index === decision.recommended && <Tag label="Recommended" tone="muted" />}
                 <Icon name="chevronRight" color="muted" />

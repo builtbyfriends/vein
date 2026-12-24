@@ -37,7 +37,7 @@ export const Agents = feature("agents", {
     const landed = new Map<string, number>();
     for (const { agent } of db.changes.all()) landed.set(agent, (landed.get(agent) ?? 0) + 1);
     return (
-      <Page title="Agents" action={<Text color="muted">{count(agents.length, "agent")}</Text>}>
+      <Page title="Agents" action={<Text size="sm" color="muted">{count(agents.length, "agent")}</Text>}>
         <Column label="Agents" width={820}>
           {s.error && <Banner title="That didn't go through" message={s.error} color="danger" />}
           <Stack gap="sm" label="Agent list">
@@ -49,14 +49,14 @@ export const Agents = feature("agents", {
                     <Stack direction="row" gap="md">
                       <Stack gap="xs" width="fill">
                         <Who name={agent.id} muted={false} />
-                        <Text size="sm" color="muted">{line(!task && "Idle", `${count(landed.get(agent.id) ?? 0, "change")} landed`, agent.lastSeenAt ? `seen ${ago(now, agent.lastSeenAt)}` : "never seen")}</Text>
+                        <Text size="xs" color="muted">{line(!task && "Idle", `${count(landed.get(agent.id) ?? 0, "change")} landed`, agent.lastSeenAt ? `seen ${ago(now, agent.lastSeenAt)}` : "never seen")}</Text>
                       </Stack>
                       {s.revoking !== agent.id && <Press label="Revoke key" variant="ghost" compact onPress={() => a.ask({ name: agent.id })} />}
                     </Stack>
                     {task && <Row label={task.title} look={taskLook[task.status]} detail={task.repo} onPress={() => Router.actions.push({ path: `/tasks/${task.id}` })} />}
                     {s.revoking === agent.id && (
                       <Stack gap="sm">
-                        <Text>{`${agent.id} loses access at once, and its tasks open up again. What it landed stays.`}</Text>
+                        <Text size="sm">{`${agent.id} loses access at once, and its tasks open up again. What it landed stays.`}</Text>
                         <Stack direction="row" gap="sm">
                           <Press label={`Revoke ${agent.id}`} color="danger" onPress={() => a.revoke({ name: agent.id })} />
                           <Press label="Keep" variant="ghost" onPress={() => a.ask({ name: null })} />

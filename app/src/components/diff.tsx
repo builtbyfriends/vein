@@ -1,4 +1,5 @@
 import { Divider, Stack, Surface, Text } from "doomed";
+import { Count } from "./bits";
 
 export const MAX_LINES = 400;
 
@@ -50,12 +51,12 @@ export function Diff({ text }: { text: string }) {
         <Surface key={file.path} label={file.path} padding="none" radius="md">
           <Stack gap="none">
             <Surface color="surface" padding="sm" radius="md" border="none">
-              <Stack direction="row" start={<Text size="sm" mono weight="medium">{file.path}</Text>} end={<Count added={file.added} removed={file.removed} />} />
+              <Stack direction="row" start={<Text size="xs" mono weight="medium">{file.path}</Text>} end={<Count added={file.added} removed={file.removed} />} />
             </Surface>
             <Divider />
             {file.parts.map((part, index) => (
               <Surface key={index} color={part.kind ?? "surface"} padding="xs" radius="none" border="none">
-                <Text size="sm" mono color={part.kind ? "text" : "muted"}>{part.lines.join("\n")}</Text>
+                <Text size="xs" mono color={part.kind ? "text" : "muted"}>{part.lines.join("\n")}</Text>
               </Surface>
             ))}
             {/* Keeps the last block clear of the round corners. */}
@@ -63,16 +64,7 @@ export function Diff({ text }: { text: string }) {
           </Stack>
         </Surface>
       ))}
-      {lines.length > MAX_LINES && <Text color="muted">{`${lines.length - MAX_LINES} more lines. Clone the repo to read them.`}</Text>}
-    </Stack>
-  );
-}
-
-export function Count({ added, removed }: { added: number; removed: number }) {
-  return (
-    <Stack direction="row" gap="xs">
-      <Text size="sm" mono color="success">{`+${added}`}</Text>
-      <Text size="sm" mono color="danger">{`−${removed}`}</Text>
+      {lines.length > MAX_LINES && <Text size="sm" color="muted">{`${lines.length - MAX_LINES} more lines. Clone the repo to read them.`}</Text>}
     </Stack>
   );
 }

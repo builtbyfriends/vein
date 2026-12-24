@@ -109,7 +109,7 @@ export const Tasks = feature("tasks", {
                       onPress={() => Router.actions.push({ path: `/tasks/${task.id}` })}
                     />
                   ))}
-                  {held.length > MOST && <Text color="muted">{`These are the newest ${MOST}.`}</Text>}
+                  {held.length > MOST && <Text size="sm" color="muted">{`These are the newest ${MOST}.`}</Text>}
                 </Group>
               )
             );

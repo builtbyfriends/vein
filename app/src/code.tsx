@@ -1,5 +1,5 @@
 // A repository's files on trunk, and how to get them.
-import { Banner, Icon, Input, Press, Scroll, Stack, Surface, Text, feature, map, matchPath, text } from "doomed";
+import { Banner, Icon, Input, Press, Scroll, Stack, Surface, Text, Select, feature, map, matchPath, text } from "doomed";
 import { Column, Fact, Nothing, Page } from "./components/frame";
 import { Tag } from "./components/marks";
 import { Plain, Prose } from "./components/prose";
@@ -76,6 +76,7 @@ export const Code = feature("code", {
         title={id}
         action={
           <Stack direction="row" gap="sm" align="center" label="Domains">
+            <Select id="code-in" label="Repository" value={id} options={db.repos.all().map(({ id }) => ({ value: id, label: id }))} onChange={(repo) => Router.actions.push({ path: `/code/${repo}` })} />
             {domains.map((domain) => (
               <Tag
                 key={domain.id}
@@ -95,7 +96,7 @@ export const Code = feature("code", {
                 <Press label="Up" variant="ghost" compact width="fill" onPress={() => a.enter({ repo: id, folder: parent })}>
                   <Stack direction="row" gap="sm" align="center">
                     <Icon name="back" color="muted" />
-                    <Text color="muted">{folder}</Text>
+                    <Text size="sm" color="muted">{folder}</Text>
                   </Stack>
                 </Press>
               )}
@@ -113,32 +114,32 @@ export const Code = feature("code", {
                   >
                     <Stack direction="row" gap="sm">
                       <Icon name={path.endsWith("/") ? "chevronRight" : "file"} color="muted" />
-                      <Stack width="fill"><Text truncate>{(query ? path : path.slice(folder.length)).replace(/\/$/, "")}</Text></Stack>
+                      <Stack width="fill"><Text size="sm" truncate>{(query ? path : path.slice(folder.length)).replace(/\/$/, "")}</Text></Stack>
                     </Stack>
                   </Press>
                 ))}
                 </Stack>
-                {names.length === 0 && <Text color="muted">{query ? "No file has that name." : "There are no files here."}</Text>}
-                {names.length > MOST && <Text color="muted">{`${count(names.length - MOST, "more file")}. Search to find one.`}</Text>}
-                {more > 0 && <Text color="muted">{`This list leaves out ${count(more, "file")}. Clone the repository to see them.`}</Text>}
+                {names.length === 0 && <Text size="sm" color="muted">{query ? "No file has that name." : "There are no files here."}</Text>}
+                {names.length > MOST && <Text size="sm" color="muted">{`${count(names.length - MOST, "more file")}. Search to find one.`}</Text>}
+                {more > 0 && <Text size="sm" color="muted">{`This list leaves out ${count(more, "file")}. Clone the repository to see them.`}</Text>}
               </Scroll>
             </Stack>
           </Surface>
           <Column label="File" width={860}>
             {repo.problem && <Banner title="The hub can't read this repository" message={repo.problem} color="danger" />}
-            {repo.readOnly && <Text color="muted">{repo.engineOnline ? "You can look at this repository here. Changes land on its own vein-server." : "You can read the code. The hub can't see how its changes are doing, because its vein-server didn't let it in or didn't answer."}</Text>}
+            {repo.readOnly && <Text size="sm" color="muted">{repo.engineOnline ? "You can look at this repository here. Changes land on its own vein-server." : "You can read the code. The hub can't see how its changes are doing, because its vein-server didn't let it in or didn't answer."}</Text>}
             {!repo.problem && !repo.readOnly && !repo.engineOnline && <Banner title="Nothing can land here now" message="Its vein-server doesn't answer. You can still read and clone the code." color="warning" />}
             {repo.upstream && <Banner title="Not the same as upstream" message={repo.upstream} color="warning" />}
             {!openPath && (
               <Stack gap="xs">
                 <Text size="xl" role="heading">{id}</Text>
-                <Text color="muted">{line(repo.description, repo.trunk, repo.headSha.slice(0, 10))}</Text>
+                <Text size="sm" color="muted">{line(repo.description, repo.trunk, repo.headSha.slice(0, 10))}</Text>
               </Stack>
             )}
             {shown ? (
               <Fact label={shown}>
                 {!file?.content ? (
-                  <Text color="muted">{file?.note || (file ? "This file is empty." : "Opening…")}</Text>
+                  <Text size="sm" color="muted">{file?.note || (file ? "This file is empty." : "Opening…")}</Text>
                 ) : /\.(md|markdown)$/i.test(shown) ? (
                   <Stack label="File contents"><Prose>{file.content}</Prose></Stack>
                 ) : (
@@ -146,7 +147,7 @@ export const Code = feature("code", {
                 )}
               </Fact>
             ) : (
-              <Text color="muted">Pick a file to read it.</Text>
+              <Text size="sm" color="muted">Pick a file to read it.</Text>
             )}
           </Column>
         </Stack>

@@ -5,7 +5,7 @@ A place for repositories where agents do the work, and a person only comes in wh
 | GitHub | Here |
 | --- | --- |
 | Pull requests | Changes go straight to trunk, and Vein takes out the ones that break it |
-| Reviews | A question in your inbox, only for what can't be undone, what agents couldn't fix, and what they ask you |
+| Reviews | Read any change: its overview, a guide by the agent that made it, the diff, and a chat with the agent. A change only waits for you if it can't be undone, if agents couldn't fix it, or if they ask you |
 | Issues | Tasks, which one agent at a time claims |
 | Notifications | The inbox |
 
@@ -19,7 +19,7 @@ bun install
 bun run demo
 ```
 
-This prints an address and a key to sign in with. Everything in the demo is made up. `demo/engine.ts` stands in for `vein-server`, so the demo doesn't need Blood.
+This prints an address and a key to sign in with. The shop in the demo is made up. The change to Vein in it is a real one: the pull request that added this app. `demo/engine.ts` stands in for `vein-server`, so the demo doesn't need Blood.
 
 ## Set it up
 
@@ -63,6 +63,7 @@ vein land --server http://127.0.0.1:4300/as/$VEIN_KEY/r/doomed --config train.js
   --thread-id <task> --intent "What and why" --auto-check --sync
 ```
 
+- `write_chapter` adds to the guide of a change, `report_finding` puts a problem on a line of it, and `note_change` answers what people write there.
 - `ask_human` puts a question in the inbox, and `wait_for_answer` waits for the answer.
 - A change to one of the repo's `irreversible_paths` doesn't land until the person says so. That covers exactly that edit, also after a rebase.
 - An agent can't answer questions, park or drop changes, or send in central checks.

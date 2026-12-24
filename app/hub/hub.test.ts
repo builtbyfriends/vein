@@ -211,6 +211,63 @@ test("a person can say no to a change", async () => {
   expect(result.reason).toContain("We need those");
 });
 
+test("people read a change before it lands, and what they said goes with it when it does", async () => {
+  const work = await edit(join(dir, "migration"), clone(ada), { "infra/migrations/002.sql": "DROP TABLE orders;\n" });
+  const landing = { intent: "Drop orders\n\nNobody reads them.", domain: "infra" };
+  expect((await landHead(work, at(ada), landing)).admitted).toBe(false);
+  const id = decisions()[0]!.changeId;
+  expect(change(id)).toMatchObject({ state: "proposed", agent: "ada", title: "Drop orders", body: "Nobody reads them.", files: 1, added: 1 });
+  expect(running.hub.rows("commits").filter((one) => one.changeId === id)).toHaveLength(1);
+
+  const path = "infra/migrations/002.sql";
+  await call(ada, "write_chapter", { change: id, title: "The table", text: "It goes.", files: path });
+  await call(bob, "report_finding", { change: id, path, line: 1, priority: "P0", title: "Orders are gone", body: "For good." });
+  await press(person, "note", { id: "note_1", changeId: id, path, line: 1, findingId: "", text: " Fine by me. " });
+  await press(person, "setRead", { changeId: id, what: path, on: true });
+  await press(person, "answer", { decisionId: decisions()[0]!.id, choice: 0, note: "" });
+  expect(change(id).state).toBe("approved");
+
+  const { bundle_id: landed } = await landHead(work, at(ada), landing);
+  await settled(() => Boolean(change(landed)));
+  expect(change(id)).toBeUndefined();
+  for (const table of ["chapters", "findings", "notes", "reads"] as const) {
+    expect(running.hub.rows(table).filter((one) => one.changeId === landed)).toHaveLength(1);
+  }
+  expect(running.hub.rows("notes")[0]).toMatchObject({ by: "Zack", text: "Fine by me." });
+  expect(decisions()[0]!.changeId).toBe(landed);
+});
+
+test("agents write the guide of their own change, and talk about each other's", async () => {
+  const { bundle_id: id } = await land(ada, { "api/new.ts": "export {};\n" }, "Add a file", { domain: "api" });
+  await settled(() => Boolean(change(id)));
+  const chapter = { change: id, title: "All of it", text: "One file.", files: "api/new.ts\n\n" };
+  expect((await call(bob, "write_chapter", chapter)).status).toBe(403);
+  expect((await call(ada, "write_chapter", chapter)).body.chapter).toBe(1);
+  expect(running.hub.rows("chapters")[0]!.files).toEqual(["api/new.ts"]);
+
+  const finding = { change: id, path: "api/new.ts", line: 1, title: "It is empty", body: "Remove it." };
+  expect((await call(bob, "report_finding", { ...finding, priority: "bad" })).status).toBe(400);
+  const { body } = await call(bob, "report_finding", { ...finding, priority: "P2" });
+  await call(ada, "resolve_finding", { finding: body.finding, why: "It is for later." });
+  await call(ada, "note_change", { change: id, text: "Ready to read." });
+  const seen = (await call(bob, "get_change", { change: id })).body;
+  expect(seen.findings).toMatchObject([{ by: "bob", priority: "P2", resolved: true }]);
+  expect(seen.notes.map(({ text }: any) => text).sort()).toEqual(["It is for later.", "Ready to read."]);
+  expect((await call(ada, "note_change", { change: "no", text: "Hello" })).status).toBe(404);
+});
+
+test("a person links a change to a task of the same repo, and it stays linked", async () => {
+  const { bundle_id: id } = await land(ada, { "api/new.ts": "export {};\n" }, "Add a file", { domain: "api" });
+  await settled(() => Boolean(change(id)));
+  const { body: task } = await call(ada, "create_task", { repo: "shop", title: "Add files" });
+  await press(person, "linkTask", { changeId: id, taskId: "no" });
+  expect(change(id).taskId).toBe("");
+  await press(person, "linkTask", { changeId: id, taskId: task.id });
+  await shop.engine.tick();
+  await running.mirror.readAll();
+  expect(change(id)).toMatchObject({ state: "verified", taskId: task.id });
+});
+
 test("commits that the hub can't read don't get past it", async () => {
   const response = await post("/r/shop/bundles/land", ada, { bundle: { id: "bnd_x", context: {} }, receipts: [], git_bundle_b64: "bm90IGEgYnVuZGxl" });
   expect(response.status).toBe(409);
