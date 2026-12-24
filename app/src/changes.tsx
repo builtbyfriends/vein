@@ -1,7 +1,7 @@
 // The list beside a change: what waits for a review, and what came of the others.
-import { Divider, Icon, Press, Scroll, Stack, Text, choice, feature } from "doomed";
+import { Divider, Press, Scroll, Stack, Text, choice, feature } from "doomed";
 import { Clock } from "./clock";
-import { Caret, Pill, Rest, Room, Tool } from "./components/bits";
+import { Caret, ChangeIcon, Pill, Rest, Room, Tool } from "./components/bits";
 import { ago, changeLook, SECTIONS, sectionOf, type Section } from "./components/words";
 import { openChange, Review } from "./review";
 import { Router } from "./router";
@@ -51,7 +51,7 @@ export const Changes = feature("changes", {
             held.slice(0, MOST).map((change) => (
               <Press key={change.id} label={change.title} variant="ghost" compact width="fill" selected={change.id === current} onPress={() => Router.actions.push({ path: `/changes/${change.id}` })}>
                 <Stack direction="row" gap="none" align="center" end={<Text size="sm" color="muted" truncate>{ago(Clock.state.now, change.landedAt)}</Text>}>
-                  <Icon name="change" label={changeLook[change.state].label} color={changeLook[change.state].tone} />
+                  <ChangeIcon label={changeLook[change.state].label} tone={changeLook[change.state].tone} />
                   <Room width={8} height={26} />
                   <Stack width="fill"><Text size="sm" truncate>{change.title}</Text></Stack>
                 </Stack>

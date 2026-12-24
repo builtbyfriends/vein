@@ -58,13 +58,16 @@ export function Files(props: Props) {
         return (
           some.length > 0 && (
             <Stack key={name} gap="none">
-              <Press label={name} variant="ghost" compact width="fill" a11y={{ role: "button", expanded: isOpen(id) }} onPress={() => onToggle(id, !isOpen(id))}>
-                <Stack direction="row" gap="sm" align="center" end={<Count {...sumOf(some)} />}>
-                  <Text size="sm" color="muted" truncate>{name}</Text>
-                  <Text size="sm" color="muted" truncate>{String(some.length)}</Text>
-                  <Caret open={isOpen(id)} />
-                </Stack>
-              </Press>
+              <Surface color="surfaceLow" border="none" radius="sm" padding="none">
+                <Press label={name} variant="ghost" compact width="fill" a11y={{ role: "button", expanded: isOpen(id) }} onPress={() => onToggle(id, !isOpen(id))}>
+                  <Stack direction="row" gap="sm" align="center" end={<Count {...sumOf(some)} />}>
+                    <Text size="sm" color="muted" truncate>{name}</Text>
+                    <Text size="sm" color="muted" truncate>{String(some.length)}</Text>
+                    <Caret open={isOpen(id)} />
+                  </Stack>
+                </Press>
+              </Surface>
+              <Room height={4} />
               {isOpen(id) && (props.flat ? some.map((file) => <Row key={file.path} file={file} props={props} folder />) : <Level folder={treeOf(some)} depth={0} props={props} />)}
             </Stack>
           )
@@ -90,7 +93,7 @@ function Level({ folder, depth, props }: { folder: Folder; depth: number; props:
             <Press label={at} variant="ghost" compact width="fill" a11y={{ role: "button", expanded: props.isOpen(id) }} onPress={() => props.onToggle(id, !props.isOpen(id))}>
               <Stack direction="row" gap="none" align="center">
                 {depth > 0 && <Room width={depth * 18} />}
-                <Icon name="folder" size={12} color="muted" />
+                <Icon name={props.isOpen(id) ? "folderOpen" : "folder"} color="muted" />
                 <Room width={8} />
                 <Text size="sm" color="muted" truncate>{child!.name}</Text>
                 <Room width={8} />

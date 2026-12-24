@@ -20,6 +20,8 @@ interface State {
   mode: Mode;
   /** For each `${` that is open, how many braces are open in it. */
   depths: number[];
+  /** Whether these are the names between `import` and `from`. */
+  imports?: boolean;
 }
 
 /** Reads one line, and leaves `state` as the next one needs it. */
@@ -65,7 +67,11 @@ function script(text: string, state: State, params: ReadonlySet<string>, out: To
       put(1, INK.keyword);
       continue;
     }
-    put(word.length, colorOf(word, before, text.slice(at + word.length), params));
+    const after = text.slice(at + word.length);
+    if (word === "import" && before !== "." && !/^\s*[(.]/.test(after)) state.imports = true;
+    else if (word === "from" || /^["';]/.test(word)) state.imports = false;
+    const color = colorOf(word, before, after, params);
+    put(word.length, state.imports && color === INK.text && /^[\w$]/.test(word) ? INK.property : color);
     if (word.trim()) before = word;
   }
 }
@@ -128,7 +134,7 @@ export function colorsOf(file: FilePatch): Map<Line, Token[]> {
       const out: Token[] = [];
       if (isScript) {
         script(line.text, line.kind === "drop" ? sides.old : sides.now, params, out);
-        if (line.kind === "same") sides.old = { mode: sides.now.mode, depths: [...sides.now.depths] };
+        if (line.kind === "same") sides.old = { ...sides.now, depths: [...sides.now.depths] };
       } else other(file.path, line.text, out);
       colors.set(line, out);
     }

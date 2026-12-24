@@ -1,7 +1,7 @@
 // The first page of a change: what its agent wrote, how it stands, and which files it touches.
 import { Icon, Press, Scroll, Stack, Surface, Text, feature, type Node } from "doomed";
 import { Clock } from "./clock";
-import { Caret, Count, Face, FileRow, Room } from "./components/bits";
+import { ChangeIcon, Caret, Count, Face, FileRow, Room } from "./components/bits";
 import { Title } from "./components/head";
 import { Mark } from "./components/marks";
 import { GROUPS, groupOf, sumOf } from "./components/patch";
@@ -82,7 +82,7 @@ export const Overview = feature("overview", {
               </Stack>
               <Room width={50} />
               <Stack width="fill" maxWidth={300} gap="lg" label="Facts">
-                <Stack gap="sm"><Heading>Status</Heading><Fact inset={<Icon name="change" color={facts.status.tone} />} label={facts.status.label} /></Stack>
+                <Stack gap="sm"><Heading>Status</Heading><Fact inset={<ChangeIcon tone={facts.status.tone} />} label={facts.status.label} /></Stack>
                 <Stack gap="sm">
                   <Heading>Reviewers</Heading>
                   <Fact look={facts.person} label="You" end={facts.person.label} />

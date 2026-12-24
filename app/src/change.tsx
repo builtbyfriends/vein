@@ -1,7 +1,7 @@
 // The frame of a change: where it is, its three pages, and what someone can do with it.
 import { Banner, Icon, Press, Stack, Text, feature } from "doomed";
 import { Talk } from "./agent";
-import { Count, Pill, Rest, Room, Tool } from "./components/bits";
+import { ChangeIcon, Count, Pill, Rest, Room, Tool } from "./components/bits";
 import { Column, Nothing, Page } from "./components/frame";
 import { changeLook } from "./components/words";
 import { Diff } from "./diff";
@@ -37,9 +37,9 @@ export const Change = feature("change", {
           </Stack>
           <Icon name="chevronRight" size={12} color="muted" />
           <Room width={8} />
-          <Icon name="change" color="success" />
+          <ChangeIcon />
           <Room width={8} />
-          <Text size="sm" weight="medium" truncate>{change.title}</Text>
+          <Text size="sm" truncate>{change.title}</Text>
           <Room width={8} />
           <Count added={change.added} removed={change.removed} />
           <Tool label={starred ? "Remove from favorites" : "Favorite"} icon="star" color={starred ? "warning" : "muted"} onPress={() => a.star({ id })} />

@@ -1,5 +1,6 @@
 // The small drawings: how something is doing, who did it, and Vein's own mark.
 import { Canvas, Stack, Surface, Text, type Drawing } from "doomed";
+import { MARKS } from "./bits";
 import type { Look, Tone } from "./words";
 
 const SIZE = 18;
@@ -17,14 +18,14 @@ const HALF = half();
 
 /** As tall as a line of text, so that it sits level with one. */
 export function Mark({ look: { label, tone, shape } }: { look: Look }) {
-  const ring: Drawing = { circle: true, x: MID, y: MID, radius: 6, color: "surface", border: tone, borderWidth: 1.6 };
-  const disc: Drawing = { circle: true, x: MID, y: MID, radius: 6.8, color: tone };
+  const ring: Drawing = { circle: true, x: MID, y: MID, radius: 6, color: "surface", border: MARKS[tone], borderWidth: 1.6 };
+  const disc: Drawing = { circle: true, x: MID, y: MID, radius: 6.8, color: MARKS[tone] };
   const shapes: Record<Look["shape"], Drawing[]> = {
     ring: [ring],
-    half: [ring, { points: HALF, fill: tone, stroke: 0, color: tone }],
+    half: [ring, { points: HALF, fill: MARKS[tone], stroke: 0, color: MARKS[tone] }],
     done: [disc, { points: [6, 9.2, 8.2, 11.4, 12.2, 6.8], stroke: 1.7, color: "background" }],
     alert: [disc, { points: [9, 5.4, 9, 9.6], stroke: 1.8, color: "background" }, { circle: true, x: 9, y: 12.3, radius: 1.1, color: "background" }],
-    off: [ring, { points: [6.8, 6.8, 11.2, 11.2], stroke: 1.6, color: tone }, { points: [11.2, 6.8, 6.8, 11.2], stroke: 1.6, color: tone }],
+    off: [ring, { points: [6.8, 6.8, 11.2, 11.2], stroke: 1.6, color: MARKS[tone] }, { points: [11.2, 6.8, 6.8, 11.2], stroke: 1.6, color: MARKS[tone] }],
   };
   return <Canvas plain label={label} width={SIZE} height={SIZE} shapes={shapes[shape]} />;
 }

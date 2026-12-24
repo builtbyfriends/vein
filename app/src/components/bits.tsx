@@ -1,10 +1,17 @@
 // The small parts that the review page is made of.
-import { Canvas, Icon, Press, Stack, Surface, Text, type Drawing, type Node, type Signal } from "doomed";
-import { iconOf } from "./icons";
+import { Canvas, Icon, Press, Stack, Surface, Text, type CanvasColor, type Drawing, type Node, type Signal } from "doomed";
+import { CHANGE, iconOf } from "./icons";
 import { nameOf, folderOf, type FilePatch } from "./patch";
+import type { Tone } from "./words";
 
 /** Room of an exact size, for where no gap is right. */
 export const Room = ({ width = 1, height = 1 }: { key?: string | number; width?: number; height?: number }) => <Canvas plain label="" width={width} height={height} shapes={[]} />;
+
+// Linear draws marks in fuller colors than text.
+export const MARKS: Record<Tone, CanvasColor> = { success: 0x27a644, info: 0x5e6ad2, warning: 0xd29a00, danger: 0xe5484d, muted: "muted" };
+export const ChangeIcon = ({ label = "", tone = "success" }: { label?: string; tone?: Tone }) => (
+  <Canvas plain label={label} width={16} height={16} shapes={CHANGE.map((points) => ({ points, stroke: 1.5, color: MARKS[tone] }))} />
+);
 
 /** Takes what is left in a row or a column. */
 export const Rest = () => <Stack width="fill" height="fill" />;
@@ -81,8 +88,8 @@ export const Caret = ({ open }: { open: boolean }) => (
 export function FileName({ file, folder = true }: { file: FilePatch; folder?: boolean }) {
   return (
     <Stack direction="row" gap="sm" align="center">
-      <Icon name={iconOf(file.path)} color="muted" size={12} />
-      <Text size="sm" color={file.isNew ? "success" : file.isGone ? "danger" : undefined} truncate>{nameOf(file.path)}</Text>
+      <Icon name={iconOf(file.path)} color="muted" />
+      <Text size="sm" color={file.isNew ? "function" : file.isGone ? "danger" : undefined} truncate>{nameOf(file.path)}</Text>
       <Stack width="fill">{folder && <Text size="sm" color="muted" truncate>{folderOf(file.path)}</Text>}</Stack>
     </Stack>
   );

@@ -4,7 +4,7 @@ import { Agents } from "./agents";
 import { Change } from "./change";
 import { Changes } from "./changes";
 import { Code } from "./code";
-import { Rest, Room, Tool } from "./components/bits";
+import { ChangeIcon, Rest, Room, Tool } from "./components/bits";
 import { Logo } from "./components/marks";
 import { Nothing } from "./components/frame";
 import { sectionOf } from "./components/words";
@@ -122,7 +122,7 @@ export const Shell = feature("shell", {
               <Stack key={change.id} width="fill" maxWidth={220}>
                 <Press label={`Tab: ${change.title}`} variant={change.id === here ? "default" : "ghost"} compact width="fill" onPress={go(`/changes/${change.id}`)}>
                   <Stack direction="row" gap="sm" align="center">
-                    <Icon name="change" color="success" />
+                    <ChangeIcon />
                     <Stack width="fill"><Text size="sm" color={change.id === here ? undefined : "muted"} truncate>{change.title}</Text></Stack>
                   </Stack>
                 </Press>

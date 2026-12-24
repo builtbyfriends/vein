@@ -91,7 +91,7 @@ export function Words({ children, size = "md", color, bold, onFile }: Look & { k
     ) : style === "link" ? (
       <Stack key={index} direction="row" gap="none">
         {onFile && !/^\w+:/.test(to) ? (
-          <Press label={text} variant="ghost" compact onPress={() => onFile(to)}><Text size={size} color="info">{text}</Text></Press>
+          <Press label={text} variant="ghost" flush onPress={() => onFile(to)}><Text size={size} line="under">{text}</Text></Press>
         ) : (
           <Link label={text} href={to}>{text}</Link>
         )}

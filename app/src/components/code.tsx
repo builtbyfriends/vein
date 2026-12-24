@@ -9,7 +9,7 @@ import { Room } from "./bits";
 const BEHIND = { add: "surfaceHigh", drop: "control", same: "surfaceLow" } as const;
 const AIMED = "background";
 const NONE = "surface";
-const NUMBER = { add: "success", drop: "danger", same: "muted" } as const;
+const NUMBER = { add: "success", drop: "danger", same: "borderStrong" } as const;
 const GUTTER = 60;
 /** Of one character. Fonts differ by a few percent, so a press goes to the nearest name. */
 const CHARACTER = 7.22;

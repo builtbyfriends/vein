@@ -44,7 +44,7 @@ export const Diff = feature("diff", {
         {s.files ? <Room width={14} /> : <Ticks names={wanted.slice(first, first + TICKS).map(({ path }) => path)} now={now - first} onPick={(index) => hands.goTo({ path: wanted[first + index]!.path, line: 0 })} />}
         <Stack gap="none" height="fill" width="fill">
           <Stack direction="row" gap="none">
-            <Surface color="surface" radius="md" padding="none" width="fill" label="Diff tools">
+            <Surface color="surfaceLow" radius="md" padding="none" width="fill" label="Diff tools">
               <Stack direction="row" gap="none" align="center">
                 <Room width={10} height={34} />
                 <Pill label="Files" icon="tree" count={wanted.length === files.length ? files.length : `${wanted.length} of ${files.length}`} on={s.files} bare onPress={() => a.flip({ what: "files" })} />

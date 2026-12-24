@@ -1,5 +1,5 @@
 // One changed file: its name, its code, and what people and agents said between the lines.
-import { Divider, Icon, Input, Press, Stack, Surface, Text } from "doomed";
+import { Divider, Icon, Input, Press, Stack, Surface, Text, type Drawing } from "doomed";
 import { heightOf, TOP, type Band, type Thread } from "./bands";
 import { Check, Count, Face, FileName, Priority, Room, Tool } from "./bits";
 import { Code } from "./code";
@@ -47,12 +47,19 @@ export interface CardProps {
   hands: Hands;
 }
 
+/** Behind the name of a file. It is square at the bottom, where the code starts. */
+const header = (folded: boolean) => ({ width, height }: { width: number; height: number }): Drawing[] => {
+  const round: Drawing = { box: true, x: 0, y: 0, width, height, radius: 9, color: "surfaceHigh" };
+  const square: Drawing = { box: true, x: 0, y: height / 2, width, height: height / 2, color: "surfaceHigh" };
+  return folded ? [round] : [round, square];
+};
+
 export function FileCard(props: CardProps) {
   const { id, file, folded, isRead, look, hands, tests } = props;
   return (
     <Surface label={file.path} color="surfaceLow" padding="none" radius="md">
       <Stack gap="none">
-        <Stack direction="row" gap="none" align="center">
+        <Stack direction="row" gap="none" align="center" backdrop={header(folded)}>
           <Room width={8} height={TOP - 1} />
           <Stack width="fill">
             <Stack>
