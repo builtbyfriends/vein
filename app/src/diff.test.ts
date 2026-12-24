@@ -203,3 +203,28 @@ test("how someone reads diffs stays after the app restarts", (t) => {
   t.relaunch();
   t.equal([t.engine.state.review!.split, t.engine.state.review!.wrap], [true, true]);
 });
+
+test("removed lines hide between the others until someone opens them", (t) => {
+  openChange(t, "Delete old orders", "Diff");
+  t.seesNo("-   return 1;");
+  t.click("Show: Removed return 1;");
+  t.sees("-   return 1;");
+  t.click("Hide: Removed return 1;");
+  t.seesNo("-   return 1;");
+});
+
+test("an edited line shows once, and what it was over it", (t) => {
+  openChange(t, "Delete old orders", "Diff");
+  t.do("review.menu", { id: "edit:api/total.ts:26" });
+  t.sees("Rounds down", "What changed in this line");
+  t.sees("Rounds up", "What changed in this line");
+  t.key("Escape");
+  t.seesNo("What changed in this line");
+});
+
+test("both sides can show beside each other", (t) => {
+  openChange(t, "Delete old orders", "Diff");
+  setting(t, "Split");
+  t.sees("-   return 1;");
+  t.seesNo("Show: Removed return 1;");
+});

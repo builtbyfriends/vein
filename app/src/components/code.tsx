@@ -2,6 +2,7 @@
 import { Canvas, Scroll, Stack, Surface, type CanvasColor, type Drawing } from "doomed";
 import { pairs, ROW, rowsOf, WRAP_AT } from "./bands";
 import { colorsOf, type Token } from "./highlight";
+import { blended, type Edit } from "./edits";
 import { definitionOf, placeIn, type FilePatch, type Line, type Place } from "./patch";
 import { Room } from "./bits";
 
@@ -9,8 +10,13 @@ import { Room } from "./bits";
 const BEHIND = { add: "surfaceHigh", drop: "control", same: "surfaceLow" } as const;
 const AIMED = "background";
 const NONE = "surface";
-const NUMBER = { add: "success", drop: "danger", same: "borderStrong" } as const;
-const GUTTER = 60;
+const NUMBER = { add: "success", edit: "info", drop: "danger", same: "borderStrong" } as const;
+const SIGN = { add: "+", edit: "~", drop: "−", same: "" } as const;
+/** In the gutter: where numbers end, the bar of a line that isn't the same, and the middle of its sign. */
+const [NUMBERS, BAR, SIGNS] = [38, 46, 58];
+const GUTTER = 72;
+/** Behind words, on light and dark. */
+const [NEW, GONE] = [0x2fbf55, 0xf0524f];
 /** Of one character. Fonts differ by a few percent, so a press goes to the nearest name. */
 const CHARACTER = 7.22;
 /** At least as wide as a big window, because a drawing can't stretch. */
@@ -18,11 +24,15 @@ const widthOf = ({ widest }: FilePatch) => Math.min(8000, Math.max(2000, Math.ce
 /** Rows in one drawing. */
 const PIECE = 40;
 
+/** `blended` shows the lines as they are now, `split` both sides, and `regular` puts a color behind whole lines. */
+export type Style = "blended" | "split" | "regular";
 interface Props {
   file: FilePatch;
   files: FilePatch[];
   lines: readonly Line[];
-  split: boolean;
+  style: Style;
+  /** The edit whose old line shows. */
+  open: string;
   wrap: boolean;
   names: boolean;
   target: number;
@@ -30,6 +40,7 @@ interface Props {
   near: (from: number, to: number) => boolean;
   onName: (place: Place, from: number) => void;
   onLine: (line: number) => void;
+  onEdit: (id: string) => void;
 }
 interface RowOf {
   line?: Line;
@@ -38,7 +49,12 @@ interface RowOf {
   to: number;
 }
 
-const colorOf = (line: Line | undefined, target: number): CanvasColor => (!line ? NONE : target > 0 && line.now === target ? AIMED : BEHIND[line.kind]);
+export const editId = ({ path }: FilePatch, line: number | string) => `edit:${path}:${line}`;
+export const widthOfText = (characters: number) => GUTTER + Math.ceil(characters * CHARACTER) + 16;
+const colorOf = (line: Line | undefined, { target, style }: Props): CanvasColor => (!line ? NONE : target > 0 && line.now === target ? AIMED : style === "regular" ? BEHIND[line.kind] : BEHIND.same);
+/** Whether this line shows what it was edited from. */
+const editOf = (line: Line | undefined, { file, style }: Props): Edit | undefined => (line && style === "blended" && line.kind === "add" ? blended(file).edits.get(line) : undefined);
+const kindOf = (line: Line, props: Props) => (editOf(line, props) ? "edit" : line.kind);
 
 function rowsFrom(lines: readonly (Line | undefined)[], heights: readonly number[], columns: number): RowOf[] {
   return lines.flatMap((line, index) => Array.from({ length: heights[index]! }, (_, row) => ({ line, from: columns ? row * columns : 0, to: columns ? (row + 1) * columns : Infinity })));
@@ -55,13 +71,27 @@ function cut(tokens: readonly Token[], { from, to }: RowOf): Token[] {
 
 const isName = (text: string) => text.length > 1 && /^[A-Za-z_$][\w$]*$/.test(text);
 
-function codeShapes(rows: readonly RowOf[], { file, files, names, target }: Props): Drawing[] {
+/** Boxes behind words, and bars where words are gone. */
+function wordShapes({ line, from, to }: RowOf, y: number, props: Props): Drawing[] {
+  const edit = line && blended(props.file).edits.get(line);
+  if (!edit) return [];
+  const isOld = line === edit.old;
+  const behind = (isOld ? edit.removed : edit.added)
+    .filter(([start, end]) => end > from && start < to)
+    .map(([start, end]): Drawing => ({ box: true, x: (Math.max(start, from) - from) * CHARACTER - 1, y: y + 1, width: (Math.min(end, to) - Math.max(start, from)) * CHARACTER + 2, height: ROW - 2, radius: 4, color: isOld ? GONE : NEW, alpha: 0.28 }));
+  const bars = props.style === "blended" ? edit.gone.filter((at) => at >= from && at < to) : [];
+  return [...behind, ...bars.map((at): Drawing => ({ box: true, x: Math.max(0, (at - from) * CHARACTER - 1), y: y + 1, width: 2, height: ROW - 2, color: GONE }))];
+}
+
+function codeShapes(rows: readonly RowOf[], props: Props): Drawing[] {
+  const { file, files, names } = props;
   const colors = colorsOf(file);
   const shapes: Drawing[] = [];
   rows.forEach((row, index) => {
     const y = index * ROW;
-    shapes.push({ box: true, x: 0, y, width: widthOf(file), height: ROW, color: colorOf(row.line, target) });
+    shapes.push({ box: true, x: 0, y, width: widthOf(file), height: ROW, color: colorOf(row.line, props) });
     if (!row.line) return;
+    shapes.push(...wordShapes(row, y, props));
     const layers = new Map<Token[2], string>();
     let under = "";
     for (const [at, text, color] of cut(colors.get(row.line) ?? [], row)) {
@@ -76,16 +106,28 @@ function codeShapes(rows: readonly RowOf[], { file, files, names, target }: Prop
   return shapes;
 }
 
-function gutterShapes(rows: readonly RowOf[], side: "old" | "now" | "both", target: number): Drawing[] {
+function gutterShapes(rows: readonly RowOf[], side: "old" | "now" | "both", props: Props): Drawing[] {
   return rows.flatMap(({ line, from }, index): Drawing[] => {
     const y = index * ROW;
-    const shapes: Drawing[] = [{ box: true, x: 0, y, width: GUTTER, height: ROW, color: colorOf(line, target) }];
+    const shapes: Drawing[] = [{ box: true, x: 0, y, width: GUTTER, height: ROW, color: colorOf(line, props) }];
     if (!line) return shapes;
-    if (line.kind !== "same") shapes.push({ box: true, x: 0, y, width: 1, height: ROW, color: NUMBER[line.kind] });
+    const kind = kindOf(line, props);
+    const color = NUMBER[kind];
+    if (kind === "edit") for (let dash = 0; dash < ROW; dash += 4) shapes.push({ box: true, x: BAR, y: y + dash, width: 2, height: 2, color });
+    else if (kind !== "same") shapes.push({ box: true, x: BAR, y, width: 2, height: ROW, color });
+    if (from === 0 && SIGN[kind]) shapes.push({ x: SIGNS, y: y + 4, text: SIGN[kind], size: "xs", mono: true, align: "center", color });
     const number = side === "old" ? line.old : side === "now" ? line.now : line.now || line.old;
-    if (from === 0 && number) shapes.push({ x: 40, y: y + 4, text: String(number), size: "xs", mono: true, align: "end", color: NUMBER[line.kind] });
+    if (from === 0 && number) shapes.push({ x: NUMBERS, y: y + 4, text: String(number), size: "xs", mono: true, align: "end", color });
     return shapes;
   });
+}
+
+/** What agents and screen readers get: a regular diff, with the old line above the one that it became. */
+function labelOf({ line, from }: RowOf, props: Props): string {
+  if (!line || from > 0) return "";
+  const edit = editOf(line, props);
+  if (edit) return `- ${edit.old.text}\n+ ${line.text}`;
+  return `${line.kind === "add" ? "+" : line.kind === "drop" ? "-" : " "} ${line.text}`;
 }
 
 /** The name nearest to a press, if one is close. */
@@ -105,7 +147,14 @@ function nameAt(props: Props, row: RowOf | undefined, x: number): Place | undefi
 
 function Side({ rows, side, props }: { key?: string; rows: readonly RowOf[]; side: "old" | "now" | "both"; props: Props }) {
   const pieces: { rows: RowOf[]; at: number; shows: boolean }[] = [];
-  for (let at = 0; at < rows.length; at += PIECE) pieces.push({ rows: rows.slice(at, at + PIECE), at, shows: props.near(at * ROW, (at + PIECE) * ROW) });
+  const isOpen = (row: RowOf | undefined) => row?.from === 0 && !!props.open && editOf(row.line, props) !== undefined && editId(props.file, row.line!.now) === props.open;
+  // The old line shows over the start of a piece.
+  const opened = rows.findIndex(isOpen);
+  for (let at = 0; at < rows.length; ) {
+    const end = at < opened ? Math.min(at + PIECE, opened) : at + PIECE;
+    pieces.push({ rows: rows.slice(at, end), at, shows: props.near(at * ROW, end * ROW) });
+    at = end;
+  }
   /** Pieces far away are only as tall as they would be. */
   const each = (draw: (piece: RowOf[], at: number) => unknown) => pieces.map(({ rows: some, at, shows }) => (shows ? draw(some, at) : <Room key={`far${at}`} height={some.length * ROW} />)) as any;
   const press = (some: RowOf[], act: (row: RowOf | undefined, x: number) => void) => (event: { dx: number; dy: number; ratioX: number; ratioY: number; width: number; height: number; cancelled: boolean }) => {
@@ -117,8 +166,12 @@ function Side({ rows, side, props }: { key?: string; rows: readonly RowOf[]; sid
       <Surface palette="lines" color="surfaceLow" border="none" radius="none" padding="none">
         <Stack gap="none" label={`${props.file.path} line numbers`}>
           {each((some, at) => (
-            <Stack key={`numbers${at}`} gap="none" cursor="pointer" dragSlop={0} onDragEnd={press(some, (row) => row?.line?.now && props.onLine(row.line.now))}>
-              <Canvas plain label={`${side} numbers ${at}`} width={GUTTER} height={some.length * ROW} shapes={gutterShapes(some, side, props.target)} />
+            <Stack key={`numbers${at}`} gap="none" cursor="pointer" dragSlop={0} onDragEnd={press(some, (row, x) => {
+              if (!row?.line?.now) return;
+              if (x > BAR && editOf(row.line, props)) props.onEdit(editId(props.file, row.line.now));
+              else props.onLine(row.line.now);
+            })}>
+              <Canvas plain label={`${side} numbers ${at}`} width={GUTTER} height={some.length * ROW} shapes={gutterShapes(some, side, props)} />
             </Stack>
           ))}
         </Stack>
@@ -129,14 +182,17 @@ function Side({ rows, side, props }: { key?: string; rows: readonly RowOf[]; sid
             {each((some, at) => (
               <Stack
                 key={`code${at}`}
+                id={at === opened ? props.open : undefined}
                 direction="row"
                 gap="none"
                 end={
                   <Stack gap="none" dragSlop={0} onDragEnd={press(some, (row, x) => {
+                    const edit = editOf(row?.line, props);
+                    if (edit?.gone.some((column) => Math.abs((column - row!.from) * CHARACTER - x) < 6)) return props.onEdit(editId(props.file, edit.now.now));
                     const place = nameAt(props, row, x);
                     if (place) props.onName(place, placeIn(props.lines, row!.line!));
                   })}>
-                    <Canvas plain label={some.map(({ line }) => line?.text ?? "").join("\n")} width={widthOf(props.file)} height={some.length * ROW} shapes={codeShapes(some, props)} />
+                    <Canvas plain label={some.map((row) => labelOf(row, props)).join("\n")} width={widthOf(props.file)} height={some.length * ROW} shapes={codeShapes(some, props)} />
                   </Stack>
                 }
               />
@@ -149,8 +205,8 @@ function Side({ rows, side, props }: { key?: string; rows: readonly RowOf[]; sid
 }
 
 export function Code(props: Props) {
-  const { lines, split, wrap } = props;
-  if (!split) {
+  const { lines, style, wrap } = props;
+  if (style !== "split") {
     const columns = wrap ? WRAP_AT : 0;
     return <Side rows={rowsFrom(lines, lines.map((line) => rowsOf(line, columns)), columns)} side="both" props={props} />;
   }

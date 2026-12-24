@@ -1,4 +1,5 @@
 // Cuts a file into what shows below each other: code, folded lines, and what people and agents said.
+import { blended } from "./edits";
 import type { FilePatch, Line } from "./patch";
 
 export interface Said {
@@ -19,6 +20,8 @@ export type Band =
   | { kind: "code"; lines: Line[] }
   /** `id` is empty for lines that aren't in the diff, so that nobody can unfold those. */
   | { kind: "gap"; id: string; count: number; what: string }
+  /** Removed lines, which hide between the others until someone opens them. */
+  | { kind: "cut"; id: string; lines: Line[] }
   | { kind: "thread"; thread: Thread }
   | { kind: "back" };
 
@@ -29,16 +32,17 @@ export interface Cut {
   onlyThreads: boolean;
   /** The line that someone went to. */
   target: number;
+  split: boolean;
 }
 const AROUND = 3;
 const WORTH_FOLDING = 4;
 
-export function bandsOf(file: FilePatch, { threads, opened, onlyThreads, target }: Cut): Band[] {
+export function bandsOf(file: FilePatch, { threads, opened, onlyThreads, target, split }: Cut): Band[] {
   const bands: Band[] = [];
   const at = new Map(threads.map((thread) => [thread.line, thread]));
   const near = (line: Line) => threads.some((thread) => line.now >= (thread.finding?.start ?? thread.line) - 2 && line.now <= thread.line);
   const placed = new Set<Thread>();
-  for (const { skipped, lines } of file.hunks) {
+  for (const { skipped, lines } of split || file.isGone ? file.hunks : blended(file).hunks) {
     if (skipped > 0) bands.push({ kind: "gap", id: "", count: skipped, what: "unchanged" });
     const shown = lines.map((line, index) =>
       onlyThreads ? near(line) : line.kind !== "same" || line.now === target || lines.slice(Math.max(0, index - AROUND), index + AROUND + 1).some(({ kind }) => kind !== "same"),
@@ -54,7 +58,10 @@ export function bandsOf(file: FilePatch, { threads, opened, onlyThreads, target 
         for (const line of some) {
           if (target > 0 && line.now === target) bands.push({ kind: "back" });
           const last = bands.at(-1);
-          if (last?.kind === "code") last.lines.push(line);
+          if (line.kind === "drop" && !split && !file.isGone) {
+            if (last?.kind === "cut") last.lines.push(line);
+            else bands.push({ kind: "cut", id: `cut:${file.path}:${line.old}`, lines: [line] });
+          } else if (last?.kind === "code") last.lines.push(line);
           else bands.push({ kind: "code", lines: [line] });
           const thread = line.now > 0 ? at.get(line.now) : undefined;
           if (thread) {
@@ -95,6 +102,8 @@ export const rowsOf = (line: Line | undefined, columns: number): number => (colu
 export const ROW = 20;
 export const TOP = 36;
 export const GAP = 28;
+/** Between the lines that were around removed ones. */
+export const CUT = 16;
 const REPLY = 60;
 export const WRAP_AT = 100;
 
@@ -106,7 +115,9 @@ export function heightOf(band: Band, look: { split: boolean; wrap: boolean }, is
     if (!isOpen(thread.id)) return 54;
     return 60 + REPLY + thread.said.length * 60 + (thread.finding ? 80 + Math.ceil(thread.finding.body.length / 110) * 22 : 0);
   }
+  if (band.kind === "cut" && !isOpen(band.id)) return CUT;
+  const cut = band.kind === "cut" ? CUT : 0;
   const columns = look.wrap ? WRAP_AT : 0;
   if (look.split) return ROW * pairs(band.lines).reduce((sum, [old, now]) => sum + Math.max(rowsOf(old, columns / 2), rowsOf(now, columns / 2)), 0);
-  return ROW * band.lines.reduce((sum, line) => sum + rowsOf(line, columns), 0);
+  return cut + ROW * band.lines.reduce((sum, line) => sum + rowsOf(line, columns), 0);
 }

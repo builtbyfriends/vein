@@ -13,6 +13,8 @@ const lines = {
   surfaceHigh: color(0xe3eee5, 0x1d3823),
   control: color(0xf7e3e4, 0x40221f),
   background: color(0xe3f1ff, 0x263448),
+  /** The number of an edited line. */
+  info: color(0x1f5fbf, 0x6ea8ff),
   text: color(0x2f2f31, 0xe3e4e6),
   /** Linear's is 0x959597, which is hard to read on an added line. */
   muted: color(0x5b5c5e, 0x9c9c9e),

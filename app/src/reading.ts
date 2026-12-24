@@ -41,15 +41,18 @@ export function threadsOf(change: Change, db: Db, drafts: Readonly<Record<string
   return threads;
 }
 
+/** The files of these commits, or of the whole change if there are none. */
+export const filesIn = (change: Change, commits: readonly { diff: string }[]): FilePatch[] => (commits.length > 0 ? joined(commits.map(({ diff }) => diff)) : filesOf(change.diff));
+
 /** `at` is the address of the page that this is on. */
 export function readingOf(at: string, change: Change, db: Db, now: number, { state: s, actions: a }: ReviewNow, router: Used<typeof Router>, picked: readonly string[] = []) {
   const commits = db.commits.by("byChange", change.id).toSorted((one, other) => one.order - other.order);
   const some = commits.filter(({ id }) => picked.includes(id));
-  const files: FilePatch[] = some.length > 0 ? joined(some.map(({ diff }) => diff)) : filesOf(change.diff);
+  const files = filesIn(change, some);
   const threads = threadsOf(change, db, s.drafts);
   const read = new Set(db.reads.by("byChange", change.id).map(({ what }) => what));
   const top = s.where === at ? s.top : 0;
-  const isOpen = (id: string) => s.open[id] ?? (s.commented || ![...threads.values()].some((list) => list.some((one) => one.id === id && one.finding?.resolved)));
+  const isOpen = (id: string) => s.open[id] ?? (!id.startsWith("cut:") && (s.commented || ![...threads.values()].some((list) => list.some((one) => one.id === id && one.finding?.resolved))));
   const hands: Hands = {
     toggle: (id, open) => a.toggle({ id, open }),
     goTo: ({ path, line }, from) => {
@@ -67,11 +70,11 @@ export function readingOf(at: string, change: Change, db: Db, now: number, { sta
   /** A card, and how tall it is about to be. `y` is where it starts. */
   function card(file: FilePatch, y: number): { props: CardProps; height: number } {
     const { path } = file;
-    const folded = !(s.open[cardId(path)] ?? !(read.has(path) || (s.small && isGenerated(path))));
+    const folded = !(s.open[cardId(path)] ?? !(read.has(path) || (s.small && isGenerated(path)) || file.isGone));
     const tests = s.preview && groupOf(path) === "Tests" && !s.commented && !s.open[`source:${path}`] ? testsIn(file) : [];
-    const cut: Cut = { threads: threads.get(path) ?? [], opened: s.open, onlyThreads: s.commented, target: s.at === path ? s.line : 0 };
+    const cut: Cut = { threads: threads.get(path) ?? [], opened: s.open, onlyThreads: s.commented, target: s.at === path ? s.line : 0, split: s.split };
     const bands = folded || tests.length > 0 ? [] : bandsOf(file, cut);
-    const look = { now, split: s.split, wrap: s.wrap, names: s.names, counts: s.counts };
+    const look = { now, split: s.split, wrap: s.wrap, names: s.names, counts: s.counts, menu: s.menu };
     const inside = tests.length > 0 ? tests.length * 28 + 8 : bands.reduce((sum, band) => sum + heightOf(band, look, isOpen), 0);
     return {
       height: folded ? TOP + 2 : TOP + 8 + inside,

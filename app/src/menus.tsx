@@ -3,9 +3,11 @@ import { Divider, Overlay, Scroll, Stack, Text, feature, type Node, type Placeme
 import { Clock } from "./clock";
 import { Card, Room, Tool } from "./components/bits";
 import { CommitRow, Either, Entries, Setting, type Entry } from "./components/menu";
+import { EditCard, editAt } from "./components/edit";
 import { filesOf, groupOf } from "./components/patch";
 import { ago, changeLook, line } from "./components/words";
 import { factsOf } from "./facts";
+import { filesIn } from "./reading";
 import { cardId, openChange, Review } from "./review";
 import { Router } from "./router";
 import { sync } from "./sync";
@@ -25,8 +27,8 @@ export const Menus = feature("menus", {
       a.shut({});
       Router.actions.push({ path });
     };
-    const show = (anchor: string, label: string, children: Node, placement: Placement = "bottom-start") => (
-      <Overlay kind="popover" open label={label} anchor={anchor} placement={placement} onDismiss={() => a.menu({ id: menu })}>
+    const show = (anchor: string, label: string, children: Node, placement: Placement = "bottom-start", maxWidth?: number) => (
+      <Overlay kind="popover" open label={label} anchor={anchor} placement={placement} maxWidth={maxWidth} onDismiss={() => a.menu({ id: menu })}>
         <Card label={label}>{children}</Card>
       </Overlay>
     );
@@ -51,7 +53,7 @@ export const Menus = feature("menus", {
         "menu-settings",
         "View settings",
         <Stack gap="xs">
-          <Either label="Layout" choices={["Unified", "Split"]} on={s.split} onFlip={() => a.flip({ what: "split" })} />
+          <Either label="Layout" choices={["Blended", "Split"]} on={s.split} onFlip={() => a.flip({ what: "split" })} />
           <Divider />
           <Stack gap="none">
             <Setting label="Underline names from this change" on={s.names} onFlip={() => a.flip({ what: "names" })} />
@@ -76,6 +78,11 @@ export const Menus = feature("menus", {
       return show("menu-repos", "Repositories", <Entries groups={[[entry("", "All repositories")], db.repos.all().map(({ id }) => entry(id, id))]} />, "bottom-end");
     }
     if (!change) return null;
+    if (menu.startsWith("edit:")) {
+      const files = filesIn(change, db.commits.by("byChange", id).filter((commit) => s.commits.includes(commit.id)).toSorted((one, other) => one.order - other.order));
+      const found = editAt(files, menu);
+      return found ? show(menu, "What changed in this line", <EditCard {...found} />, "top-start", 900) : null;
+    }
 
     if (menu === "commits") {
       const commits = db.commits.by("byChange", id).toSorted((one, other) => (s.oldest ? one.order - other.order : other.order - one.order));
