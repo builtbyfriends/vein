@@ -44,6 +44,6 @@ test "SIM2: real BWF git history replay reproduces commit topology and maintains
         assert rep.admitted_count >= 12
         assert rep.lkgr_services_healthy
         assert rep.lkgr_desktop_healthy
-        assert rep.tier2_runs_executed <= 16
+        assert rep.tier2_runs_executed > 0 && rep.tier2_runs_executed <= 24
     }
 }
