@@ -3,11 +3,11 @@
  * Discovers all active `builtbyfriends/*` and `nvsd/*` repos (via Build With Friends GitHub App
  * `buildwf` + 1Password, with optional `gh` fallback), bootstraps read-only bare mirrors under
  * `deploy/runtime/repos/`, generates REAL per-repo `train.json` configs (zero fake/dummy checks),
- * marks empty or test-less repos `unconfigured`/`skipped`, enforces strict GitHub Shadow Mode
- * (`shadow_mode: true`, disarms `post-receive` hooks, disables git pushurl, never pre-seeds
- * unverified `refs/lkgr/*`), and writes `deploy/runtime/repos.json` for multi-repo `vein-server`.
+ * marks empty or test-less repos `unconfigured`/`skipped`, never pre-seeds unverified `refs/lkgr/*`,
+ * and starts new repos in strict GitHub Shadow Mode (`shadow_mode: true`, disarmed `post-receive`
+ * hooks, disabled git pushurl). A repo already in `repos.json` keeps the mode it has there. Writes `deploy/runtime/repos.json` for multi-repo `vein-server`.
  */
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const VEIN_DIR = process.env.VEIN_DIR ?? resolve(import.meta.dir, "../..");
@@ -15,7 +15,20 @@ const RUNTIME_DIR = process.env.VEIN_RUNTIME_DIR ?? join(VEIN_DIR, "deploy/runti
 const REPOS_DIR = join(RUNTIME_DIR, "repos");
 const CONFIGS_DIR = join(RUNTIME_DIR, "configs");
 const GH_HELPER = join(VEIN_DIR, "deploy/bwf/github-app.ts");
-const SHADOW_MODE = process.env.VEIN_SHADOW_MODE !== "0";
+const REGISTRY_PATH = join(RUNTIME_DIR, "repos.json");
+
+const currentModes = new Map<string, boolean>(
+  existsSync(REGISTRY_PATH)
+    ? (JSON.parse(readFileSync(REGISTRY_PATH, "utf8")) as { repos: { repo: string; shadow_mode: boolean }[] }).repos.map(
+        (r) => [r.repo.toLowerCase(), r.shadow_mode],
+      )
+    : [],
+);
+
+/** Which repos land through Vein is chosen per repo in `repos.json`; a repo that isn't there yet only watches GitHub. */
+function shadowMode(fullName: string): boolean {
+  return currentModes.get(fullName.toLowerCase()) ?? true;
+}
 
 mkdirSync(REPOS_DIR, { recursive: true });
 mkdirSync(CONFIGS_DIR, { recursive: true });
@@ -145,11 +158,11 @@ function listMirrorTopFiles(barePath: string, branch: string): Set<string> {
   return new Set(res.stdout.toString().split(/\r?\n/).filter(Boolean));
 }
 
-function enforceShadowSafety(barePath: string) {
+function enforceShadowSafety(barePath: string, shadow: boolean) {
   // Remove any post-receive hook that could mirror refs/heads/* back to GitHub
   const hook = join(barePath, "hooks/post-receive");
   if (existsSync(hook)) rmSync(hook);
-  if (SHADOW_MODE) {
+  if (shadow) {
     // Hard-block git push from inside the bare mirror
     Bun.spawnSync(["git", "--git-dir", barePath, "remote", "set-url", "--push", "origin", "DISABLED-SHADOW-MODE"]);
   }
@@ -172,7 +185,7 @@ function makeUnconfiguredConfig(repo: DiscoveredRepo, reason: string): TrainConf
         tier2_checks: [],
       },
     ],
-    shadow_mode: SHADOW_MODE,
+    shadow_mode: shadowMode(repo.full_name),
     unconfigured: true,
     unconfigured_reason: reason,
   };
@@ -206,7 +219,7 @@ function buildRepoTrainConfig(repo: DiscoveredRepo, barePath: string): TrainConf
           batch_max_commits: parsed.batch_max_commits ?? 6,
           irreversible_paths: parsed.irreversible_paths ?? [],
           domains,
-          shadow_mode: SHADOW_MODE,
+          shadow_mode: shadowMode(repo.full_name),
           unconfigured: false,
           unconfigured_reason: "",
         };
@@ -238,7 +251,7 @@ function buildRepoTrainConfig(repo: DiscoveredRepo, barePath: string): TrainConf
             ],
           },
         ],
-        shadow_mode: SHADOW_MODE,
+        shadow_mode: shadowMode(repo.full_name),
         unconfigured: false,
         unconfigured_reason: "",
       };
@@ -267,7 +280,7 @@ function buildRepoTrainConfig(repo: DiscoveredRepo, barePath: string): TrainConf
             ],
           },
         ],
-        shadow_mode: SHADOW_MODE,
+        shadow_mode: shadowMode(repo.full_name),
         unconfigured: false,
         unconfigured_reason: "",
       };
@@ -294,7 +307,7 @@ function buildRepoTrainConfig(repo: DiscoveredRepo, barePath: string): TrainConf
             ],
           },
         ],
-        shadow_mode: SHADOW_MODE,
+        shadow_mode: shadowMode(repo.full_name),
         unconfigured: false,
         unconfigured_reason: "",
       };
@@ -330,7 +343,7 @@ function buildRepoTrainConfig(repo: DiscoveredRepo, barePath: string): TrainConf
             ],
           },
         ],
-        shadow_mode: SHADOW_MODE,
+        shadow_mode: shadowMode(repo.full_name),
         unconfigured: false,
         unconfigured_reason: "",
       };
@@ -388,7 +401,7 @@ function buildRepoTrainConfig(repo: DiscoveredRepo, barePath: string): TrainConf
             ],
           },
         ],
-        shadow_mode: SHADOW_MODE,
+        shadow_mode: shadowMode(repo.full_name),
         unconfigured: false,
         unconfigured_reason: "",
       };
@@ -420,7 +433,7 @@ function buildRepoTrainConfig(repo: DiscoveredRepo, barePath: string): TrainConf
             ],
           },
         ],
-        shadow_mode: SHADOW_MODE,
+        shadow_mode: shadowMode(repo.full_name),
         unconfigured: false,
         unconfigured_reason: "",
       };
@@ -446,7 +459,7 @@ function buildRepoTrainConfig(repo: DiscoveredRepo, barePath: string): TrainConf
             ],
           },
         ],
-        shadow_mode: SHADOW_MODE,
+        shadow_mode: shadowMode(repo.full_name),
         unconfigured: false,
         unconfigured_reason: "",
       };
@@ -476,7 +489,7 @@ function buildRepoTrainConfig(repo: DiscoveredRepo, barePath: string): TrainConf
             ],
           },
         ],
-        shadow_mode: SHADOW_MODE,
+        shadow_mode: shadowMode(repo.full_name),
         unconfigured: false,
         unconfigured_reason: "",
       };
@@ -498,7 +511,7 @@ function buildRepoTrainConfig(repo: DiscoveredRepo, barePath: string): TrainConf
             tier2_checks: [{ name: "rebar:swift-test", command: "swift test" }],
           },
         ],
-        shadow_mode: SHADOW_MODE,
+        shadow_mode: shadowMode(repo.full_name),
         unconfigured: false,
         unconfigured_reason: "",
       };
@@ -523,7 +536,7 @@ function buildRepoTrainConfig(repo: DiscoveredRepo, barePath: string): TrainConf
             ],
           },
         ],
-        shadow_mode: SHADOW_MODE,
+        shadow_mode: shadowMode(repo.full_name),
         unconfigured: false,
         unconfigured_reason: "",
       };
@@ -545,7 +558,7 @@ function buildRepoTrainConfig(repo: DiscoveredRepo, barePath: string): TrainConf
             tier2_checks: [{ name: "uc-status:build", command: "zsh build.sh" }],
           },
         ],
-        shadow_mode: SHADOW_MODE,
+        shadow_mode: shadowMode(repo.full_name),
         unconfigured: false,
         unconfigured_reason: "",
       };
@@ -567,7 +580,7 @@ function buildRepoTrainConfig(repo: DiscoveredRepo, barePath: string): TrainConf
             tier2_checks: [{ name: "work:check", command: "([ -d node_modules ] || npm ci) && npm run check" }],
           },
         ],
-        shadow_mode: SHADOW_MODE,
+        shadow_mode: shadowMode(repo.full_name),
         unconfigured: false,
         unconfigured_reason: "",
       };
@@ -578,10 +591,29 @@ function buildRepoTrainConfig(repo: DiscoveredRepo, barePath: string): TrainConf
 
     case "nvsd/anti-sabotage-audit":
     case "nvsd/workflows":
-      return makeUnconfiguredConfig(repo, "docs/skills-only repository (no tests or build scripts)");
-
-    case "nvsd/worklog":
-      return makeUnconfiguredConfig(repo, "data-only repository (no tests or build scripts)");
+    case "nvsd/worklog": {
+      const check = { name: "content:check", command: 'bun "$HOME/Projects/vein/deploy/bwf/checks/content.ts"' };
+      return {
+        repo: repo.full_name,
+        trunk: repo.default_branch,
+        max_fix_attempts: 3,
+        batch_window_seconds: 300,
+        batch_max_commits: 6,
+        irreversible_paths: [],
+        domains: [
+          {
+            name: "content",
+            lkgr_ref: "refs/lkgr/content",
+            paths: ["**"],
+            tier1_checks: [check],
+            tier2_checks: [check],
+          },
+        ],
+        shadow_mode: shadowMode(repo.full_name),
+        unconfigured: false,
+        unconfigured_reason: "",
+      };
+    }
   }
 
   // 3. Auto-detect real checks for any newly added repo — NEVER fall back to fake git/file checks!
@@ -605,7 +637,7 @@ function buildRepoTrainConfig(repo: DiscoveredRepo, barePath: string): TrainConf
           ],
         },
       ],
-      shadow_mode: SHADOW_MODE,
+      shadow_mode: shadowMode(repo.full_name),
       unconfigured: false,
       unconfigured_reason: "",
     };
@@ -654,7 +686,7 @@ function buildRepoTrainConfig(repo: DiscoveredRepo, barePath: string): TrainConf
                 tier2_checks: t2,
               },
             ],
-            shadow_mode: SHADOW_MODE,
+            shadow_mode: shadowMode(repo.full_name),
             unconfigured: false,
             unconfigured_reason: "",
           };
@@ -682,7 +714,7 @@ function buildRepoTrainConfig(repo: DiscoveredRepo, barePath: string): TrainConf
           tier2_checks: [{ name: "cargo:test", command: "cargo test --workspace" }],
         },
       ],
-      shadow_mode: SHADOW_MODE,
+      shadow_mode: shadowMode(repo.full_name),
       unconfigured: false,
       unconfigured_reason: "",
     };
@@ -705,7 +737,7 @@ function buildRepoTrainConfig(repo: DiscoveredRepo, barePath: string): TrainConf
           tier2_checks: [{ name: "swift:test", command: "swift test" }],
         },
       ],
-      shadow_mode: SHADOW_MODE,
+      shadow_mode: shadowMode(repo.full_name),
       unconfigured: false,
       unconfigured_reason: "",
     };
@@ -729,12 +761,13 @@ for (const repo of sorted) {
       ? join(RUNTIME_DIR, "bwf.git")
       : join(REPOS_DIR, `${slug}.git`);
   const configPath = join(CONFIGS_DIR, `${slug}.train.json`);
+  const shadow = shadowMode(repo.full_name);
 
   const tok = mintToken(repo.full_name);
   let hasCommits = false;
   if (!existsSync(barePath)) {
     console.log(
-      `[sync-repos] cloning bare mirror: ${repo.full_name} (${repo.private ? "private" : "public"}, ${repo.default_branch}, shadow=${SHADOW_MODE})`,
+      `[sync-repos] cloning bare mirror: ${repo.full_name} (${repo.private ? "private" : "public"}, ${repo.default_branch}, shadow=${shadow})`,
     );
     const cloneRes = runGitAuth(
       ["clone", "--bare", "--single-branch", "--branch", repo.default_branch, repo.clone_url, barePath],
@@ -749,12 +782,15 @@ for (const repo of sorted) {
     }
   } else {
     Bun.spawnSync(["git", "--git-dir", barePath, "remote", "set-url", "origin", repo.clone_url]);
-    // Refresh mirror read-only from GitHub so config detection sees latest HEAD
-    runGitAuth(
-      ["fetch", "origin", `+refs/heads/${repo.default_branch}:refs/heads/${repo.default_branch}`],
-      tok,
-      barePath,
-    );
+    // Refresh a watch-only mirror from GitHub so config detection sees latest HEAD. In a live repo Vein's
+    // trunk can be ahead of GitHub, and this would drop what landed.
+    if (shadow) {
+      runGitAuth(
+        ["fetch", "origin", `+refs/heads/${repo.default_branch}:refs/heads/${repo.default_branch}`],
+        tok,
+        barePath,
+      );
+    }
     hasCommits =
       Bun.spawnSync(["git", "--git-dir", barePath, "rev-parse", "--verify", `refs/heads/${repo.default_branch}`])
         .exitCode === 0;
@@ -770,7 +806,7 @@ for (const repo of sorted) {
       upstream_remote: "origin",
       config_path: configPath,
       is_private: repo.private,
-      shadow_mode: SHADOW_MODE,
+      shadow_mode: shadow,
       unconfigured: true,
       unconfigured_reason: emptyCfg.unconfigured_reason,
       doomed_updates_url: "",
@@ -780,7 +816,7 @@ for (const repo of sorted) {
     continue;
   }
 
-  enforceShadowSafety(barePath);
+  enforceShadowSafety(barePath, shadow);
 
   const cfgObj = buildRepoTrainConfig(repo, barePath);
   writeFileSync(configPath, JSON.stringify(cfgObj, null, 2) + "\n");
@@ -800,22 +836,21 @@ for (const repo of sorted) {
     upstream_remote: "origin",
     config_path: configPath,
     is_private: repo.private,
-    shadow_mode: SHADOW_MODE,
+    shadow_mode: shadow,
     unconfigured: cfgObj.unconfigured,
     unconfigured_reason: cfgObj.unconfigured_reason,
-    doomed_updates_url: !SHADOW_MODE && repo.full_name === "builtbyfriends/buildwithfriends" ? "http://127.0.0.1:4000" : "",
+    doomed_updates_url: !shadow && repo.full_name === "builtbyfriends/buildwithfriends" ? "http://127.0.0.1:4000" : "",
     doomed_publish_token: "",
     quarantine_agent:
-      !SHADOW_MODE && repo.full_name === "builtbyfriends/buildwithfriends"
+      !shadow && repo.full_name === "builtbyfriends/buildwithfriends"
         ? join(VEIN_DIR, "deploy/bwf/quarantine-agent.sh")
         : "",
   });
 }
 
-const registryPath = join(RUNTIME_DIR, "repos.json");
-writeFileSync(registryPath, JSON.stringify({ repos: registryEntries }, null, 2) + "\n");
-console.log(`\nWrote ${registryEntries.length} repositories to ${registryPath} (shadow_mode=${SHADOW_MODE}):`);
+writeFileSync(REGISTRY_PATH, JSON.stringify({ repos: registryEntries }, null, 2) + "\n");
+console.log(`\nWrote ${registryEntries.length} repositories to ${REGISTRY_PATH}:`);
 for (const e of registryEntries) {
   const statusTag = e.unconfigured ? `SKIPPED/UNCONFIGURED (${e.unconfigured_reason})` : "CONFIGURED";
-  console.log(`  - ${e.repo} [${e.is_private ? "private" : "public"}] ${statusTag}`);
+  console.log(`  - ${e.repo} [${e.is_private ? "private" : "public"}] [${e.shadow_mode ? "watch only" : "live"}] ${statusTag}`);
 }
