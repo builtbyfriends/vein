@@ -35,7 +35,7 @@ bun run hub key                                      # signs you in
 
 `repo add` copies the repo, reads its scripts to find its checks, and says what it chose. Its settings are in `.vein-hub/trains/<name>.json`. The hub then runs a `vein-server` for it. For one that you run yourself, set its address as `engine` in `hub.json`.
 
-**A server that already runs.** One `vein-server` can have many repos, which it calls `owner/name`. The hub can show those, and never changes them:
+**A server that already runs.** With the changes in [pull request 4](https://github.com/builtbyfriends/vein/pull/4), which aren't on `main` yet, one `vein-server` can have many repos, which it calls `owner/name`. The hub can show those, and never changes them:
 
 ```json
 {

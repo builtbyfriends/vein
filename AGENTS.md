@@ -5,15 +5,15 @@ Optimistic branchless trunk, trustless cryptographic receipt verification, and c
 ## Boundaries & Invariants
 - **`core/` (`vein_core`)** MUST keep `caps: []` — pure types, admission/divergence/extraction policy, and `pkg/verify` formal invariants only (zero ambient I/O).
 - **`server/` (`vein_server`)** implements `@derive(http.Api)` + `bsqlite`, tested in-memory via `http.Call.Loopback` + `sql.sqlite.Memory`.
-- **`cli/` (`vein_cli`)** owns `check`, `land`, `status`, `tick`, `incident`, `quarantine`, `hil`, and self-teaching `guide`.
-- **`harness/` (`vein_harness`)** holds E2E Git/SSH/Doomed/Blood specs (`S1`–`S17`) and `vein-sim`.
+- **`cli/` (`vein_cli`)** owns `check`, `land`, `status`, `tick`, `incident`, `release`, `quarantine`, `hil`, and self-teaching `guide`.
+- **`harness/` (`vein_harness`)** holds E2E Git/SSH/Doomed/Blood specs (`S1`–`S21`) and `vein-sim`.
 - Never relax Ed25519 `SSHSIG` verification (`allow_unsigned_dev: false` in production) or auto-revert `irreversible_paths`.
 - Export `VEIN_BUNDLE_ID`, `VEIN_CHECK_NAME`, `VEIN_TREE_SHA`, `VEIN_TEST_SUITE_SHA`, `VEIN_RUNNER_ID` whenever `execute_check` runs a command.
 
 ## Dev Loop (Do-Confirm Before Shipping)
 Ensure `export PATH="$HOME/.blood/bin:$PATH"`:
 1. `blood check` — fast `k2`-cached typecheck (`ok: check`).
-2. `blood test` — run unit, formal `pkg/verify`, loopback HTTP+SQLite, and `S1`–`S17` specs (note: `SIM2` replays live `bwf/opencode` commits).
+2. `blood test` — run unit, formal `pkg/verify`, loopback HTTP+SQLite, and `S1`–`S21` specs (note: `SIM2` replays live `bwf/opencode` commits).
 3. Rebuild standalone binaries when `cli/` or `server/` changes:
    - `blood build vein_cli.main -o bin/vein`
    - `blood build vein_server.main -o bin/vein-server`
