@@ -20,6 +20,17 @@ Ensure `export PATH="$HOME/.blood/bin:$PATH"`:
    - `blood build vein_harness.main -o bin/vein-sim`
 4. Verify self-teaching CLI JSON contract: `./bin/vein guide --json`.
 
+## Landing Changes
+Changes to this repo land through Vein, not pull requests. Commit on `main`, then:
+
+```sh
+vein land --server https://vein.buildwithfriends.dev --config <this repo's train.json> --domain blood --intent "<what and why>" --sign-key ~/.ssh/id_ed25519 --auto-check --sync
+```
+
+- Vein pushes the landed commit to GitHub `main`, then runs the full tests. A change that fails them can be reverted automatically.
+- The signing key must be in the server's `allowed_signers`.
+- The transcript is pushed to GitHub as `refs/context/<bundle>`, and this repo is public. Never put secrets or private conversations in `--transcript`.
+
 ## Topic Index (Self-Teaching CLI)
 Run `vein guide <topic> --json` (or `blood guide` for Blood language docs) instead of guessing:
 
