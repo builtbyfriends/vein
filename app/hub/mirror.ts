@@ -3,11 +3,12 @@ import type { ChangeState } from "../src/sync";
 import { loadTrain, type RepoConfig } from "./config";
 import { stateOf, type EngineBundle, type EngineReceipt } from "./engine";
 import { contextsOf, fileAt, headOf, landings, pathsAt, patchOf, timeOf, transcriptOf, type Patch } from "./git";
+import { pastOf, refsOf, type Past } from "./history";
 import { ESCALATION_OPTIONS, lastFailure, type Change, type Hub, type Tx } from "./hub";
 import { follow } from "./upstream";
 
 /** vein-server only lists these. The hub asks for the others one by one, until they are done. */
-const DONE: readonly ChangeState[] = ["verified", "abandoned", "rejected", "proposed", "approved"];
+const DONE: readonly ChangeState[] = ["verified", "abandoned", "rejected", "proposed", "approved", "merged", "branch"];
 
 const FOLLOW_EVERY_MS = 30_000;
 
@@ -34,6 +35,8 @@ interface Fresh {
 export class Mirror {
   private readonly running = new Map<string, Promise<void>>();
   private readonly again = new Set<string>();
+  /** The branches of each repo when the hub last read its history, and what was known from its vein-server. */
+  private readonly histories = new Map<string, string>();
   private readonly followed = new Map<string, { at: number; said: string }>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private stopped = false;
@@ -117,14 +120,14 @@ export class Mirror {
     const answers = await Promise.all([engine.status(), engine.quarantine()]).catch((error: unknown) => error as Error);
     if (answers instanceof Error) {
       if (before?.engineOnline !== false || before.headSha !== head || before.upstream !== upstream) hub.write((tx) => tx.repos.put({ ...row, engineOnline: false }));
-      return;
+      return this.readHistory(repo, trunk);
     }
     const [status, open] = answers;
     if (status.problem) row.upstream = `Its vein-server says: ${status.problem}`;
 
     const landed = new Map<string, number>();
     for (const landing of await landings(repo.git, trunk)) if (!landed.has(landing.bundleId)) landed.set(landing.bundleId, landing.at);
-    const known = new Map(hub.rows("changes").filter((change) => change.repo === name).map((change) => [change.id, change]));
+    const known = new Map(hub.rows("changes").filter((change) => change.repo === name && !isFromGit(change)).map((change) => [change.id, change]));
     const wanted = new Set(open.map(({ id }) => id));
     for (const id of [...landed.keys(), ...(await contextsOf(repo.git))]) if (!known.has(id)) wanted.add(id);
     for (const change of known.values()) if (!DONE.includes(change.state)) wanted.add(change.id);
@@ -159,7 +162,7 @@ export class Mirror {
     const newChanges = changes.filter(({ row }) => differs("changes", row));
     const newChecks = checks.filter((check) => differs("checks", check));
     const newDomains = domains.filter((domain) => differs("domains", domain));
-    if (!newChanges.length && !newChecks.length && !newDomains.length && !differs("repos", row)) return;
+    if (!newChanges.length && !newChecks.length && !newDomains.length && !differs("repos", row)) return this.readHistory(repo, trunk);
 
     // The history of a repo that was just added isn't news.
     const firstTime = !before || known.size === 0 && changes.length > 5;
@@ -174,10 +177,63 @@ export class Mirror {
         this.escalate(tx, change);
       }
     });
+    await this.readHistory(repo, trunk);
+  }
+
+  /** Adds what only Git knows. A landing that its vein-server knows too stays that one, and gets the branch that it came from. */
+  private async readHistory({ name, git }: RepoConfig, trunk: string): Promise<void> {
+    const { hub } = this;
+    const all = hub.rows("changes").filter((change) => change.repo === name);
+    const bundles = all.filter((change) => !isFromGit(change));
+    const state = `${await refsOf(git)}${bundles.map(({ id, commitSha }) => `${id} ${commitSha}`).join("\n")}`;
+    if (this.histories.get(name) === state) return;
+    const past = await pastOf(git, trunk);
+    const bySha = new Map(bundles.map((change) => [change.commitSha, change]));
+    const byId = new Map(bundles.map((change) => [change.id, change]));
+    const kept = new Set(past.map((one) => idOf(name, one)));
+    const steps = new Map(past.flatMap((one) => one.steps.map(({ sha }) => [sha, one] as const)));
+    hub.write((tx) => {
+      for (const one of past) {
+        const id = idOf(name, one);
+        // Its vein-server already said that it took the change out.
+        if (bundles.length > 0 && one.title.startsWith("revert(quarantine):")) continue;
+        const bundle = byId.get(one.bundleId) ?? bySha.get(one.sha);
+        const startedAt = one.steps[0]?.at ?? 0;
+        if (bundle) {
+          hub.replace(tx, id, bundle.id);
+          if (one.steps.length > 0 && tx.commits.by("byChange", bundle.id).length === 0) {
+            tx.changes.patch(bundle.id, { branch: one.branch, startedAt, unread: true });
+            putSteps(tx, bundle.id, one);
+          }
+          continue;
+        }
+        const old = tx.changes.get(id);
+        if (old?.commitSha === one.sha) continue;
+        for (const commit of tx.commits.by("byChange", id)) tx.commits.delete(commit.id);
+        tx.changes.put({
+          id, repo: name, domain: "", title: one.title || one.branch || "No description", body: one.body, state: one.isOpen ? "branch" : "merged", agent: one.by, author: one.by, taskId: old?.taskId ?? "",
+          commitSha: one.sha, irreversible: false, entangled: false, diverged: false, attempts: 0, maxAttempts: 0, landedAt: one.at, branch: one.branch, startedAt, unread: true,
+          added: one.added, removed: one.removed, files: one.files, diff: "", transcript: "",
+        });
+        putSteps(tx, id, one);
+      }
+      // A branch that is gone. If it got to trunk, what was said about it goes there too.
+      for (const { id, state, commitSha } of all) {
+        if (state !== "branch" || kept.has(id)) continue;
+        const into = steps.get(commitSha);
+        if (into) hub.replace(tx, id, byId.get(into.bundleId)?.id ?? bySha.get(into.sha)?.id ?? idOf(name, into));
+        else {
+          for (const commit of tx.commits.by("byChange", id)) tx.commits.delete(commit.id);
+          tx.changes.delete(id);
+        }
+      }
+    });
+    this.histories.set(name, state);
   }
 
   private changeOf(repo: string, { bundle, state, landedAt, patch, transcript }: Fresh): Change {
     const { context } = bundle;
+    const { branch = "", startedAt = 0, unread = false } = this.hub.row("changes", bundle.id) ?? {};
     const task = this.hub.row("tasks", context.thread_id);
     return {
       id: bundle.id,
@@ -197,6 +253,9 @@ export class Mirror {
       attempts: bundle.fix_attempts,
       maxAttempts: bundle.max_fix_attempts,
       landedAt,
+      branch,
+      startedAt,
+      unread,
       ...patch,
       transcript,
     };
@@ -262,4 +321,12 @@ function checkOf(changeId: string, receipt: EngineReceipt, order: number) {
     runner: receipt.runner_id,
     log: receipt.log_tail.slice(0, 20_000),
   };
+}
+
+const isFromGit = ({ state }: Change) => state === "merged" || state === "branch";
+/** Without characters that mean something in an address. */
+const idOf = (repo: string, { isOpen, branch, sha }: Past) => (isOpen ? `branch_${repo}_${branch.replace(/[^\w.-]/g, "-")}` : `git_${repo}_${sha.slice(0, 12)}`);
+
+function putSteps(tx: Tx, changeId: string, { steps }: Past): void {
+  steps.forEach(({ sha, title, at }, order) => tx.commits.put({ id: `${changeId}:${order}`, changeId, order, sha, title, at, diff: "" }));
 }

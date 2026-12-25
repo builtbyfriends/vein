@@ -82,7 +82,7 @@ export const Guide = feature("guide", {
           <Surface key="title" color="surface" border="none" radius="none" padding={{ x: "md", y: 18 }}>
             <Stack gap={18}>
               <Stack direction="row" gap="none">
-                <Stack width="fill" padding={{ x: "sm", y: "none" }}><Title title={change.title} agent={change.agent} trunk={db.repos.get(change.repo)?.trunk ?? "main"} from={change.commitSha.slice(0, 7)} /></Stack>
+                <Stack width="fill" padding={{ x: "sm", y: "none" }}><Title title={change.title} agent={change.agent} trunk={db.repos.get(change.repo)?.trunk ?? "main"} from={change.branch || change.commitSha.slice(0, 7)} /></Stack>
                 <MenuTool id="menu-guide" label="Guide actions" icon="more" items={guideItems(id, Review)} />
                 <Tool id="menu-settings" label="View settings" icon="display" onPress={() => a.show({ panel: "settings" })} />
               </Stack>

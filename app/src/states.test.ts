@@ -8,7 +8,7 @@ const change = (t: AppTest, table: string, fields: Record<string, unknown>, id?:
 };
 
 test("nothing says that it went wrong until it does", (t) => {
-  for (const page of ["Inbox", "Tasks", "Agents", "Code", "Reviews", "Delete old orders"]) {
+  for (const page of ["Timeline", "Inbox", "Tasks", "Agents", "Code", "Tab: Delete old orders"]) {
     t.click(page);
     for (const banner of ["didn't go through", "wasn't saved", "Nothing can land", "Not the same as upstream"]) t.seesNo(banner);
   }
@@ -102,13 +102,4 @@ test("the guide leads from its summary to the first finding", (t) => {
   openChange(t, "Delete old orders", "Guide");
   t.click("Agents: 1 open");
   t.sees("Leap years have 366 days.", "infra/purge.ts");
-});
-
-test("the filter of the review list shows which repository it is on", (t) => {
-  t.click("Reviews");
-  t.click("Show one repository");
-  t.click("shop");
-  t.click("Show one repository");
-  t.click("All repositories");
-  t.sees("Delete old orders", "Change list");
 });

@@ -35,7 +35,7 @@ function blocksOf(lines: readonly Line[]): Block[] {
       blocks.push({ same: line });
       continue;
     }
-    let last = blocks.at(-1);
+    let last = blocks[blocks.length - 1];
     if (!last || "same" in last) blocks.push((last = { drops: [], adds: [] }));
     (line.kind === "drop" ? last.drops : last.adds).push(line);
   }
@@ -46,11 +46,11 @@ function blocksOf(lines: readonly Line[]): Block[] {
 function blockOf(drops: readonly Line[], adds: readonly Line[], edits: Map<Line, Edit>): Line[] {
   const lines: Line[] = [];
   let [dropped, added] = [0, 0];
-  for (const { before, after, ...changed } of editsOf(drops.map(({ text }) => text), adds.map(({ text }) => text))) {
+  for (const { before, after, added: fresh, gone, removed } of editsOf(drops.map(({ text }) => text), adds.map(({ text }) => text))) {
     const [old, now] = [drops[before]!, adds[after]!];
     lines.push(...drops.slice(dropped, before), ...adds.slice(added, after), now);
     [dropped, added] = [before + 1, after + 1];
-    const edit = { old, now, ...changed };
+    const edit: Edit = { old, now, added: fresh, gone, removed };
     edits.set(old, edit).set(now, edit);
   }
   return [...lines, ...drops.slice(dropped), ...adds.slice(added)];

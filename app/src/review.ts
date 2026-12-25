@@ -35,7 +35,7 @@ export const Review = feature("review", {
     files: flag(true),
     agent: flag(false),
     commented: flag(false),
-    /** The list of reviews beside the page. */
+    /** The names beside the lines of the narrow timeline. */
     side: flag(true),
     /** The commits to show, or none for all of them. */
     commits: list(text()),
@@ -43,7 +43,7 @@ export const Review = feature("review", {
     open: map(flag()),
     drafts: map(text()),
     find: text(),
-    /** Only lists the changes of this repository. */
+    /** The repository that the timeline shows, or none for the one where something happened last. */
     repo: text(),
     /** How far the page is scrolled, and which page that is. */
     top: number(0),

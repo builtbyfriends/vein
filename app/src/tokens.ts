@@ -18,7 +18,7 @@ export const ink = defineColors({
   editedNumber: color(0x1f5fbf, 0x6ea8ff),
   removedNumber: color(0xb8172d, 0xf08a85),
   /** These matter less. Linear has them at 0x575759, which is too dark to read. */
-  sameNumber: color(0x707072, 0x88888a),
+  sameNumber: color(0x707072, 0x9c9c9e),
 
   codeText: color(0x2f2f31, 0xe3e4e6),
   /** Linear's is 0x959597, which is hard to read on an added line. */
@@ -34,6 +34,14 @@ export const ink = defineColors({
 
   /** What is off, or not the one that shows: a switch, a check, a mark. */
   off: color(0x626366, 0x626366),
+
+  // The lines of the timeline, one color for each piece of work. Initials are drawn on them in `surface`.
+  lane1: color(0x2459bd, 0x6ea8ff),
+  lane2: color(0x146c30, 0x4cc26a),
+  lane3: color(0x9e2b7c, 0xf08ad4),
+  lane4: color(0x8f4700, 0xf2a35e),
+  lane5: color(0x6a2fc0, 0xb794fa),
+  lane6: color(0x07656a, 0x5fd0cf),
 
   /** Names of new files, which are quieter than the counts next to them. */
   newFile: color(0x18732b, 0x38b24f),
@@ -51,7 +59,8 @@ export const design: Design = {
     border: color(0xdedede, 0x232325),
     borderStrong: color(0xd2d2d2, 0x3f4042),
     text: color(0x2f2f31, 0xe2e3e5),
-    muted: color(0x5b5c5e, 0x949597),
+    // The dark one is 0x949597 in Linear, which is hard to read when it is small and on a selected row.
+    muted: color(0x5b5c5e, 0x9c9d9f),
     contrast: color(0x1b1b1b, 0xffffff),
     // Linear's own light accent is 0x6d78d5. White isn't readable on it, so this one is darker.
     accent: color(0x5e69c1, 0x5e69d1),

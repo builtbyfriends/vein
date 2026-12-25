@@ -23,11 +23,12 @@ export const changeLook: Record<ChangeState, Look & { detail: string }> = {
   proposed: { label: "Open", tone: "success", shape: "ring", detail: "It can't be undone, so it waits for you before it reaches trunk." },
   approved: { label: "Ready to merge", tone: "success", shape: "half", detail: "You approved it. Its agent merges it now." },
   rejected: { label: "Refused", tone: "danger", shape: "off", detail: "It never reached trunk." },
+  merged: { label: "Merged", tone: "success", shape: "done", detail: "It is on trunk. It didn't land through Vein, so there are no checks of it here." },
+  branch: { label: "On a branch", tone: "info", shape: "half", detail: "Someone works on it, and it isn't on trunk yet." },
 };
 
-/** The parts of the review list. */
-export const SECTIONS = ["Needs you", "Ready to merge", "Open", "Merged", "Closed"] as const;
-export type Section = (typeof SECTIONS)[number];
+/** What has to happen with a change. */
+export type Section = "Needs you" | "Ready to merge" | "Open" | "Merged" | "Closed";
 export const sectionOf: Record<ChangeState, Section> = {
   needs_hil: "Needs you",
   fix_forward: "Needs you",
@@ -38,7 +39,9 @@ export const sectionOf: Record<ChangeState, Section> = {
   quarantined: "Open",
   fixing: "Open",
   waiting: "Open",
+  branch: "Open",
   verified: "Merged",
+  merged: "Merged",
   abandoned: "Closed",
   rejected: "Closed",
 };

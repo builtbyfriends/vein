@@ -12,6 +12,8 @@ const tabTo = (t: AppTest, label: string) => {
 };
 
 test("someone can answer a question without a mouse", (t) => {
+  tabTo(t, "Inbox");
+  t.key("Enter");
   tabTo(t, "On top");
   t.key("Enter");
   t.sees("2 decisions for you");
@@ -37,6 +39,7 @@ test("Escape closes a menu", (t) => {
 });
 
 test("Backspace takes back the last letter", (t) => {
+  t.click("Inbox");
   write(t, "Your own answer", "Left!");
   t.key("Backspace");
   t.key("Enter");
@@ -49,7 +52,7 @@ for (const [width, theme] of [[1440, "dark"], [1240, "dark"], [1160, "dark"], [1
   test(`nothing overlaps, gets cut off or is hard to read at ${width} wide in ${theme} mode`, (t) => {
     const look = () => void t.audit({ width, height: 900, design, isDark: theme === "dark" });
     look();
-    for (const page of ["Tasks", "Agents", "Code", "Reviews"]) {
+    for (const page of ["Timeline", "Inbox", "Tasks", "Agents", "Code"]) {
       t.click(page);
       look();
     }

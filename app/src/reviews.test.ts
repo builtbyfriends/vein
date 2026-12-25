@@ -1,50 +1,6 @@
 import { test } from "doomed/test";
 import { openChange } from "../test/person";
 
-test("reviews are grouped by what has to happen", (t) => {
-  t.click("Reviews");
-  t.sees("Add tax to the total", "Needs you");
-  t.sees("Delete old orders", "Open");
-  t.sees("Change the font", "Open");
-});
-
-test("merged changes stay out of the way until someone wants them", (t) => {
-  t.click("Reviews");
-  t.seesNo("Add a menu", "Merged");
-  t.click("Merged (1)");
-  t.sees("Add a menu", "Merged");
-});
-
-test("the list can show only what waits for a review", (t) => {
-  t.click("Reviews");
-  t.click("Merged (1)");
-  t.click("To review");
-  t.sees("Delete old orders", "Change list");
-  t.seesNo("Add a menu", "Reviews");
-});
-
-test("a section of the list folds", (t) => {
-  t.click("Reviews");
-  t.click("Open (2)");
-  t.seesNo("Change the font", "Change list");
-});
-
-test("the list can show one repository", (t) => {
-  t.click("Reviews");
-  t.click("Show one repository");
-  t.click("shop");
-  t.sees("shop", "Reviews");
-  t.sees("Delete old orders", "Change list");
-});
-
-test("the list hides to leave room for the code", (t) => {
-  openChange(t, "Delete old orders");
-  t.click("Full width");
-  t.seesNo("Change the font");
-  t.click("Show the list");
-  t.sees("Change the font", "Change list");
-});
-
 test("back and forward go through the pages", (t) => {
   t.click("Tasks");
   t.click("Agents");
@@ -62,9 +18,7 @@ test("changes that wait have a tab, and it opens them", (t) => {
 });
 
 test("a change that merged loses its tab once someone leaves it", (t) => {
-  t.click("Reviews");
-  t.click("Merged (1)");
-  t.click("Add a menu");
+  t.click("Merged: Add a menu");
   t.sees("Add a menu", "Open changes");
   t.click("Agents");
   t.seesNo("Add a menu", "Open changes");

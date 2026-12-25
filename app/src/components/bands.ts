@@ -57,7 +57,7 @@ export function bandsOf(file: FilePatch, { threads, opened, onlyThreads, target,
       else {
         for (const line of some) {
           if (target > 0 && line.now === target) bands.push({ kind: "back" });
-          const last = bands.at(-1);
+          const last = bands[bands.length - 1];
           if (line.kind === "drop" && !split && !file.isGone) {
             if (last?.kind === "cut") last.lines.push(line);
             else bands.push({ kind: "cut", id: `cut:${file.path}:${line.old}`, lines: [line] });

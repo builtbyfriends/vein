@@ -16,6 +16,9 @@ export const CHANGE_STATES = [
   // These two never got to a vein-server. The hub holds them until a person decides.
   "proposed",
   "approved",
+  // Only Git knows these: what got to trunk without Vein, and a branch that didn't yet.
+  "merged",
+  "branch",
 ] as const;
 export type ChangeState = (typeof CHANGE_STATES)[number];
 
@@ -70,6 +73,12 @@ export const Change = collection(
     attempts: number(0),
     maxAttempts: number(3),
     landedAt: number(0),
+    /** The Git branch that it was made on, if there was one. */
+    branch: text(),
+    /** When the work on it began, or 0 if nobody knows. */
+    startedAt: number(0),
+    /** The hub only reads its code from Git once someone opens it. */
+    unread: flag(false),
     added: number(0),
     removed: number(0),
     files: number(0),
@@ -79,7 +88,7 @@ export const Change = collection(
   { indexes: { byRepo: ["repo"], byTask: ["taskId"] } },
 );
 
-/** What a proposed change is made of. One that landed is a single commit. */
+/** What a proposed change or a branch is made of. One that landed through Vein is a single commit. */
 export const Commit = collection(
   "commits",
   { changeId: text(), order: number(0), sha: text(), title: text(), at: number(0), diff: text() },

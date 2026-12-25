@@ -64,7 +64,7 @@ afterEach(async () => {
 });
 
 test("a shared server's repo shows its own changes, and nothing of the others", () => {
-  expect(running.hub.rows("changes").map((change) => change.title)).toEqual(["Rename the cart"]);
+  expect(running.hub.rows("changes").map((change) => change.title)).toEqual(["Rename the cart", "Start shop"]);
   expect(running.hub.rows("domains").map(({ name }) => name)).not.toContain("other");
   const repo = running.hub.row("repos", "shop")!;
   expect(repo).toMatchObject({ engineOnline: true, readOnly: true });

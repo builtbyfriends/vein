@@ -71,6 +71,9 @@ export function joined(diffs: readonly string[]): FilePatch[] {
   return last.files;
 }
 
+/** What two commits change in the same file. */
+const both = (before: FilePatch, file: FilePatch): FilePatch => ({ ...file, isNew: before.isNew, added: before.added + file.added, removed: before.removed + file.removed, widest: Math.max(before.widest, file.widest), hunks: [...before.hunks, ...file.hunks] });
+
 function join(diffs: readonly string[]): FilePatch[] {
   const files = new Map<string, FilePatch>();
   for (const file of diffs.flatMap(filesOf)) {
@@ -78,7 +81,7 @@ function join(diffs: readonly string[]): FilePatch[] {
     files.set(
       file.path,
       before
-        ? { ...file, isNew: before.isNew, added: before.added + file.added, removed: before.removed + file.removed, widest: Math.max(before.widest, file.widest), hunks: [...before.hunks, ...file.hunks] }
+        ? both(before, file)
         : file,
     );
   }

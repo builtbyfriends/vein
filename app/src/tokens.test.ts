@@ -11,3 +11,10 @@ test("code and line numbers are readable on every line", (t) => {
   );
   t.equal(hard, []);
 });
+
+test("the names of branches are readable in the color of their line", (t) => {
+  const { control, surface } = design.color!;
+  const lanes = Object.values(ink).filter(({ name }) => name.startsWith("lane"));
+  const hard = lanes.flatMap((lane) => [control!, surface!].flatMap((behind) => (["light", "dark"] as const).filter((theme) => contrast(lane[theme], behind[theme]) < 4.5).map((theme) => `${lane.name} (${theme})`)));
+  t.equal(hard, []);
+});

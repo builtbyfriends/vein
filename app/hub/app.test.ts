@@ -66,6 +66,7 @@ test("a task that a person opens gets to an agent, and the agent's work gets bac
 test("letting a change land in the inbox puts its commits on trunk", async () => {
   const work = await edit(join(dir, "work"), `${at()}.git`, { "infra/migrations/002.sql": "DROP TABLE orders;\n" });
   expect((await landHead(work, at(), { intent: "Drop orders", domain: "infra" })).admitted).toBe(false);
+  t.click("Inbox");
   await shows(() => t.sees("1 decision for you"));
   t.sees("DROP TABLE orders;");
 
@@ -75,15 +76,15 @@ test("letting a change land in the inbox puts its commits on trunk", async () =>
   await shop.engine.tick();
   await running.mirror.readAll();
   await shows(() => t.sees("Nothing needs you"));
-  t.click("Reviews");
-  t.click("Merged (1)");
-  t.sees("Drop orders", "Merged");
+  t.click("Timeline");
+  await shows(() => t.sees("Merged: Drop orders", "Home"));
   expect(await ok(dir, "git", "--git-dir", shop.git, "show", "main:infra/migrations/002.sql")).toBe("DROP TABLE orders;");
 });
 
 test("refusing in the inbox keeps the commits out", async () => {
   const work = await edit(join(dir, "work"), `${at()}.git`, { "infra/migrations/002.sql": "DROP TABLE orders;\n" });
   await landHead(work, at(), { intent: "Drop orders", domain: "infra" });
+  t.click("Inbox");
   await shows(() => t.sees("1 decision for you"));
   t.click("Don't land it");
   t.flushSync();

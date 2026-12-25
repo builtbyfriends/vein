@@ -8,7 +8,8 @@ const remoteEnv = () => ({ ...Bun.env, GIT_TERMINAL_PROMPT: "0", GIT_SSH_COMMAND
 /** Returns what someone should know, or nothing when both sides are the same. */
 export async function follow(repo: RepoConfig, trunk: string): Promise<string> {
   const ref = `refs/upstream/${trunk}`;
-  await git(repo.git, ["fetch", "-q", "--no-tags", repo.upstream!, `+refs/heads/${trunk}:${ref}`], remoteEnv());
+  // All branches, because the timeline shows who works on what.
+  await git(repo.git, ["fetch", "-q", "--no-tags", "--prune", repo.upstream!, "+refs/heads/*:refs/upstream/*"], remoteEnv());
   const [here, there] = await Promise.all([headOf(repo.git, trunk), git(repo.git, ["rev-parse", ref]).then((sha) => sha.trim())]);
   if (here === there) return "";
   const base = (await git(repo.git, ["merge-base", here, there]).catch(() => "")).trim();

@@ -5,6 +5,7 @@ import { Access } from "./access";
 import type { HubConfig, RepoConfig } from "./config";
 import { Engine } from "./engine";
 import { fileAt } from "./git";
+import { codeOf } from "./history";
 import { Keys } from "./keys";
 import { SharedEngine, SharedServer } from "./shared";
 import { join } from "./files";
@@ -122,6 +123,9 @@ export class Hub {
           for (const old of files.slice(0, Math.max(0, files.length - MAX_FILES))) tx.files.delete(old.id);
           tx.files.put({ id: `${repo}:${path}`, repo, path, sha, ...fileAt(found.git, sha, path) });
         },
+        openChange: (tx, { id }) => {
+          this.readCode(tx, id);
+        },
         revokeAgent: (tx, input, context) => {
           this.keys.revokeAgent(input.name);
           run.revokeAgent.run(tx, input, context);
@@ -181,21 +185,42 @@ export class Hub {
     return row;
   }
 
-  /** A change that a person approved is now one of its vein-server's. All that was said about it goes with it. */
+  /** Gets the code of a change that is only in Git, the first time that someone wants it. */
+  readCode(tx: Tx, id: string): void {
+    const change = tx.changes.get(id);
+    const repo = change?.unread && this.repo(change.repo);
+    if (!repo) return;
+    const commits = [...tx.commits.by("byChange", id)].sort((a, b) => a.order - b.order);
+    const code = codeOf(repo.git, tx.repos.get(repo.name)?.trunk ?? "", change.commitSha, change.state === "branch", commits.map(({ sha }) => sha));
+    tx.changes.patch(id, { diff: code.diff, unread: false });
+    commits.forEach((commit, index) => tx.commits.patch(commit.id, { diff: code.steps[index]! }));
+  }
+
+  /** The same, for an agent. */
+  codeIsRead(id: string): void {
+    if (this.row("changes", id)?.unread) this.write((tx) => this.readCode(tx, id));
+  }
+
+  /** A change that a person approved is now one of its vein-server's. */
   landed(proposed: string, bundleId: string): void {
     this.write((tx) => {
-      if (!tx.changes.has(proposed)) return;
-      tx.changes.delete(proposed);
-      for (const { id } of tx.commits.by("byChange", proposed)) tx.commits.delete(id);
-      for (const { id } of tx.findings.by("byChange", proposed)) tx.findings.patch(id, { changeId: bundleId });
-      for (const { id } of tx.notes.by("byChange", proposed)) tx.notes.patch(id, { changeId: bundleId });
-      for (const { id } of tx.chapters.by("byChange", proposed)) tx.chapters.patch(id, { changeId: bundleId });
-      for (const { id, what } of tx.reads.by("byChange", proposed)) {
-        tx.reads.delete(id);
-        tx.reads.put({ id: `${bundleId}:${what}`, changeId: bundleId, what });
-      }
-      for (const { id } of tx.decisions.by("byChange", proposed)) tx.decisions.patch(id, { changeId: bundleId });
+      this.replace(tx, proposed, bundleId);
     });
+  }
+
+  /** All that was said about a change goes to the one that takes its place. */
+  replace(tx: Tx, proposed: string, bundleId: string): void {
+    if (!tx.changes.has(proposed)) return;
+    tx.changes.delete(proposed);
+    for (const { id } of tx.commits.by("byChange", proposed)) tx.commits.delete(id);
+    for (const { id } of tx.findings.by("byChange", proposed)) tx.findings.patch(id, { changeId: bundleId });
+    for (const { id } of tx.notes.by("byChange", proposed)) tx.notes.patch(id, { changeId: bundleId });
+    for (const { id } of tx.chapters.by("byChange", proposed)) tx.chapters.patch(id, { changeId: bundleId });
+    for (const { id, what } of tx.reads.by("byChange", proposed)) {
+      tx.reads.delete(id);
+      tx.reads.put({ id: `${bundleId}:${what}`, changeId: bundleId, what });
+    }
+    for (const { id } of tx.decisions.by("byChange", proposed)) tx.decisions.patch(id, { changeId: bundleId });
   }
 
   /** Resolves when someone answers, or after `ms`. */

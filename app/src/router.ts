@@ -5,10 +5,10 @@ const page = (path: string, title: string) => screen(path, { path, title: `${tit
 
 export const Router = createRouter({
   screens: [
-    page("/", "Inbox"),
+    page("/", "Timeline"),
+    page("/inbox", "Inbox"),
     page("/tasks", "Tasks"),
     page("/tasks/:id", "Task"),
-    page("/changes", "Reviews"),
     page("/changes/:id", "Review"),
     page("/changes/:id/guide", "Review"),
     page("/changes/:id/diff", "Review"),
