@@ -273,6 +273,15 @@ pub fn sync_repo_bidirectional(
         }
     }
 
+    // The app draws open branches from these refs. They are only shown, never pushed, so a failure here doesn't stop the sync.
+    let _ = try {
+        let _ = gh_run_git(
+            rt,
+            ["fetch", "--no-tags", "--prune", target.clone(), "+refs/heads/*:refs/remotes/vein-upstream/*"],
+            rt.origin_bare,
+        )?
+    } catch { _ => () }
+
     let up_sha = eng_git_optional(["rev-parse", "--verify", tracking_ref.clone()], rt.origin_bare)?
     let local_sha = eng_git_optional(["rev-parse", "--verify", local_ref.clone()], rt.origin_bare)?
 

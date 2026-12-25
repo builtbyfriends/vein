@@ -108,6 +108,48 @@ test "S22: bidirectional Vein <-> GitHub sync pushes outbound, ingests direct Gi
 }
 
 /// S23 TDD Spec: Concurrent Vein + GitHub Divergence Reconciliation (zero split-brain) + HMAC-SHA256 Webhook
+test "S22b: sync fetches GitHub's open branches, drops deleted ones, never pushes them, and survives a failed branch fetch" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        vein_server.init_schema()?
+        let w = spawn_world("s22b_branches")?
+        defer { close_world(move w) }
+        let gh_bare = attach_github_upstream(w)?
+        let rt = vein_server.ServerRuntime {
+            origin_bare: w.origin_bare.clone(),
+            config: w.config.clone(),
+            allowed_signers: w.allowed_signers.clone(),
+            scratch_dir: w.scratch_dir.clone(),
+            quarantine_agent: "",
+            central_runner_id: "central-s22b",
+            allow_unsigned_dev: false,
+            upstream_remote: "origin",
+            upstream_url: gh_bare.clone(),
+        }
+        let gh_ws = clone_direct_github_ws(w.root, gh_bare, "human1", "dev")?
+        let _ = gh_run_ok("git", ["push", "origin", "HEAD:refs/heads/work/topic"], gh_ws)?
+        let heads = gh_run_ok("git", ["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"], gh_bare)?
+
+        assert vein_server.sync_repo_bidirectional(rt)?.fetched
+        assert vein_server.push_refs_to_upstream(rt)?
+        let topic = "refs/remotes/vein-upstream/work/topic"
+        assert origin_ref(w, topic)? == gh_run_ok("git", ["rev-parse", "refs/heads/work/topic"], gh_bare)?
+        assert gh_run_ok("git", ["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"], gh_bare)? == heads
+
+        let _ = gh_run_ok("git", ["push", "origin", ":refs/heads/work/topic"], gh_ws)?
+        assert vein_server.sync_repo_bidirectional(rt)?.fetched
+        assert gh_run_ok("git", ["for-each-ref", "--format=%(refname)", topic], w.origin_bare)?.trim() == ""
+
+        // A stale lock makes the branch fetch fail while the trunk still syncs
+        let _ = gh_run_ok("git", ["push", "origin", "HEAD:refs/heads/locked"], gh_ws)?
+        std.sys.write_text("${w.origin_bare}/refs/remotes/vein-upstream/locked.lock", "")?
+        let _ = commit_edit(gh_ws, "services/cli-runner/after_lock.txt", "ok\n", "feat(services): direct commit")?
+        let _ = gh_run_ok("git", ["push", "origin", "HEAD:refs/heads/dev"], gh_ws)?
+        assert vein_server.sync_repo_bidirectional(rt)?.fetched
+        assert gh_run_ok("git", ["for-each-ref", "--format=%(refname)", "refs/remotes/vein-upstream/locked"], w.origin_bare)?.trim() == ""
+        assert origin_ref(w, "refs/heads/dev")? == gh_run_ok("git", ["rev-parse", "refs/heads/dev"], gh_bare)?
+    }
+}
+
 test "S23: concurrent Vein + GitHub push reconciles cleanly without split-brain and HMAC-SHA256 webhook verifies signature" {
     provide { std.sys.Host } {
         let w = spawn_world("s23_diverge_hook")?
