@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * Discovers all active `builtbyfriends/*` and `nvsd/*` repos (via Build With Friends GitHub App
+ * Discovers all active `builtbyfriends/*` and `nvsd/*` repos and the listed ManyAve repos (via Build With Friends GitHub App
  * `buildwf` + 1Password, with optional `gh` fallback), bootstraps read-only bare mirrors under
  * `deploy/runtime/repos/`, generates REAL per-repo `train.json` configs (zero fake/dummy checks),
  * marks empty or test-less repos `unconfigured`/`skipped`, enforces strict GitHub Shadow Mode
@@ -60,6 +60,9 @@ function isExcludedRepo(fullName: string): boolean {
   return EXCLUDED_REPOS.has(lower) || lower.endsWith("/archive");
 }
 
+/** The ManyAve repos in Vein; its other repos stay out. */
+const MANYAVE_REPOS = new Set(["manyave/manyave", "manyave/v1", "manyave/avenues"]);
+
 const byName = new Map<string, DiscoveredRepo>();
 
 // 1. Primary discovery: Build With Friends GitHub App (`buildwf`) via 1Password env
@@ -86,7 +89,7 @@ if (appDisc.exitCode === 0) {
 }
 
 // 2. Supplement with `gh` for any active repos not yet returned by `buildwf` (including empty repos so they show as skipped)
-for (const owner of ["builtbyfriends", "nvsd"]) {
+for (const owner of ["builtbyfriends", "nvsd", "ManyAve"]) {
   const ghRes = Bun.spawnSync([
     "gh",
     "repo",
@@ -108,6 +111,7 @@ for (const owner of ["builtbyfriends", "nvsd"]) {
     if (r.isArchived) continue;
     if (isExcludedRepo(r.nameWithOwner)) continue;
     const key = r.nameWithOwner.toLowerCase();
+    if (owner === "ManyAve" && !MANYAVE_REPOS.has(key)) continue;
     if (!byName.has(key)) {
       byName.set(key, {
         full_name: r.nameWithOwner,
@@ -571,6 +575,33 @@ function buildRepoTrainConfig(repo: DiscoveredRepo, barePath: string): TrainConf
         unconfigured: false,
         unconfigured_reason: "",
       };
+
+    case "ManyAve/manyave":
+    case "ManyAve/v1":
+    case "ManyAve/Avenues": {
+      // `--ignore-scripts` as in their CI: the `prepare` script changes the checkout's Git hooks.
+      const install = "([ -d node_modules ] || bun install --frozen-lockfile --ignore-scripts) && ";
+      return {
+        repo: repo.full_name,
+        trunk: repo.default_branch,
+        max_fix_attempts: 3,
+        batch_window_seconds: 300,
+        batch_max_commits: 6,
+        irreversible_paths: ["infra/cloud/migrations/**"],
+        domains: [
+          {
+            name: "app",
+            lkgr_ref: "refs/lkgr/app",
+            paths: ["**"],
+            tier1_checks: [{ name: "app:typecheck", command: `${install}bun run typecheck` }],
+            tier2_checks: [{ name: "app:check", command: `${install}bun run check` }],
+          },
+        ],
+        shadow_mode: shadowMode(repo.full_name),
+        unconfigured: false,
+        unconfigured_reason: "",
+      };
+    }
 
     case "builtbyfriends/archive":
     case "nvsd/archive":
