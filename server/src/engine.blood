@@ -786,6 +786,11 @@ priv fn eng_probe_tier2_at(
 ) -> CheckRunSummary needs { std.sys.Process } fails { EngineError } {
     let _ = eng_git_ok(["checkout", "--force", "--detach", sha.clone()], probe_dir)?
     let _ = eng_git_ok(["clean", "-fdx"], probe_dir)?
+    let first = eng_run_checks(dom.tier2_checks, probe_dir)?
+    if first.passed { return first }
+    // A failure here can revert a commit on GitHub, so it must fail twice: a busy machine can time a test out.
+    let _ = eng_git_ok(["checkout", "--force", "--detach", sha.clone()], probe_dir)?
+    let _ = eng_git_ok(["clean", "-fdx"], probe_dir)?
     eng_run_checks(dom.tier2_checks, probe_dir)?
 }
 

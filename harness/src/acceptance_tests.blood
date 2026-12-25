@@ -156,6 +156,33 @@ test "S4: clean auto-revert pulls culprit out of origin/dev so trunk heals and r
     }
 }
 
+test "S4b: a Tier-2 check that fails once and passes when rerun doesn't revert the change" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        vein_server.init_schema()?
+        let w = spawn_world("s4b")?
+        defer close_world(move w)
+        let ws = clone_agent_ws(w, "agent-a")?
+        let _ = commit_edit(ws, "services/cli-runner/f_flaky.txt", "keep me\n", "feat(services): good work")?
+        let req = prepare_land_request(w, ws, "services", "good work", "t_flaky", "chat", w.agent_a_key, "agent-a")?
+        assert vein_server.land_to_remote(w.origin_bare, ws, w.config, req, w.allowed_signers, "chat")?.admitted
+        let landed = origin_ref(w, "refs/heads/dev")?
+
+        let marker = "${w.scratch_dir}/failed_once"
+        let cfg = bwf_mini_config()
+        cfg.domains[0].tier2_checks = [
+            vein_core.CheckSpec {
+                name: "services:tier2",
+                command: "test -f '$marker' || { mkdir -p '${w.scratch_dir}'; touch '$marker'; exit 1; }",
+            },
+        ]
+        let out = vein_server.run_tier2_batch(w.origin_bare, w.scratch_dir, cfg, "services", "blacksmith-1")?
+        assert out.passed
+        assert out.extraction_action == "lkgr_advanced"
+        assert origin_ref(w, "refs/heads/dev")? == landed
+        assert origin_ref(w, "refs/lkgr/services")? == landed
+    }
+}
+
 test "S5: entangled dependency and irreversible DB migration refuse auto-revert and transition to FixForward holding lkgr" {
     provide { std.sys.Host } {
         // 5a: Semantic entanglement — commit #1 adds helper_v2() + breaks Tier-2; commit #2 calls helper_v2()
