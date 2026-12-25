@@ -75,6 +75,36 @@ priv struct RepoSyncRow {
     last_error: str,
 }
 
+@derive(sql.Row)
+priv struct DomainCheckRow {
+    repo: str,
+    domain: str,
+    last_checked_sha: str,
+    checks_digest: str,
+    status: str,
+    last_action: str,
+    failing_bundle_id: str,
+    failing_commit_sha: str,
+    failing_check_name: str,
+    dry_run_revertable: i64,
+    failure_log_tail: str,
+}
+
+@derive(Eq, Show)
+pub struct DomainCheckState {
+    pub repo: str,
+    pub domain: str,
+    pub last_checked_sha: str,
+    pub checks_digest: str,
+    pub status: str,
+    pub last_action: str,
+    pub failing_bundle_id: str,
+    pub failing_commit_sha: str,
+    pub failing_check_name: str,
+    pub dry_run_revertable: bool,
+    pub failure_log_tail: str,
+}
+
 priv fn row_to_bundle(r: BundleRow) -> vein_core.ChangeBundle {
     let st = vein_core.bundle_state_from_str(r.state) ?? vein_core.BundleState.PendingAdmission
     vein_core.ChangeBundle {
@@ -192,6 +222,20 @@ CREATE TABLE IF NOT EXISTS repo_sync_state (
     local_sha TEXT NOT NULL,
     synced INTEGER NOT NULL,
     last_error TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS domain_check_state (
+    repo TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    last_checked_sha TEXT NOT NULL,
+    checks_digest TEXT NOT NULL,
+    status TEXT NOT NULL,
+    last_action TEXT NOT NULL,
+    failing_bundle_id TEXT NOT NULL,
+    failing_commit_sha TEXT NOT NULL,
+    failing_check_name TEXT NOT NULL,
+    dry_run_revertable INTEGER NOT NULL,
+    failure_log_tail TEXT NOT NULL,
+    PRIMARY KEY (repo, domain)
 );
 """)?
 }
@@ -357,6 +401,61 @@ WHERE id = $bundle_id
 """.exec()?
 }
 
+pub fn save_domain_check_state(st: DomainCheckState) needs { sql.Db } fails { sql.Error } {
+    let rev_i: i64 = if st.dry_run_revertable { 1 } else { 0 }
+    let _ = sql"""
+INSERT OR REPLACE INTO domain_check_state (
+    repo, domain, last_checked_sha, checks_digest, status, last_action,
+    failing_bundle_id, failing_commit_sha, failing_check_name, dry_run_revertable, failure_log_tail
+) VALUES (
+    ${st.repo}, ${st.domain}, ${st.last_checked_sha}, ${st.checks_digest}, ${st.status}, ${st.last_action},
+    ${st.failing_bundle_id}, ${st.failing_commit_sha}, ${st.failing_check_name}, $rev_i, ${st.failure_log_tail}
+)
+""".exec()?
+}
+
+priv fn row_to_domain_check_state(r: DomainCheckRow) -> DomainCheckState {
+    DomainCheckState {
+        repo: r.repo.clone(),
+        domain: r.domain.clone(),
+        last_checked_sha: r.last_checked_sha.clone(),
+        checks_digest: r.checks_digest.clone(),
+        status: r.status.clone(),
+        last_action: r.last_action.clone(),
+        failing_bundle_id: r.failing_bundle_id.clone(),
+        failing_commit_sha: r.failing_commit_sha.clone(),
+        failing_check_name: r.failing_check_name.clone(),
+        dry_run_revertable: r.dry_run_revertable != 0,
+        failure_log_tail: r.failure_log_tail.clone(),
+    }
+}
+
+pub fn load_domain_check_state(repo: str, domain: str) -> Option<DomainCheckState> needs { sql.Db } fails { sql.Error } {
+    let row = sql"""
+SELECT repo, domain, last_checked_sha, checks_digest, status, last_action,
+       failing_bundle_id, failing_commit_sha, failing_check_name, dry_run_revertable, failure_log_tail
+FROM domain_check_state WHERE repo = $repo AND domain = $domain
+""".query_opt<DomainCheckRow>()?
+    match row {
+        .Some(r) => .Some(row_to_domain_check_state(r)),
+        .None => .None,
+    }
+}
+
+pub fn load_latest_domain_check_state(domain: str) -> Option<DomainCheckState> needs { sql.Db } fails { sql.Error } {
+    let row = sql"""
+SELECT repo, domain, last_checked_sha, checks_digest, status, last_action,
+       failing_bundle_id, failing_commit_sha, failing_check_name, dry_run_revertable, failure_log_tail
+FROM domain_check_state WHERE domain = $domain
+ORDER BY CASE WHEN status = 'failing' THEN 0 ELSE 1 END ASC
+LIMIT 1
+""".query_opt<DomainCheckRow>()?
+    match row {
+        .Some(r) => .Some(row_to_domain_check_state(r)),
+        .None => .None,
+    }
+}
+
 pub fn set_repo_domain_lkgr(repo: str, domain: str, sha: str) needs { sql.Db } fails { sql.Error } {
     let key = "$repo::$domain"
     let _ = sql"INSERT OR REPLACE INTO domain_lkgr (domain, lkgr_sha) VALUES ($key, $sha)".exec()?
@@ -364,11 +463,14 @@ pub fn set_repo_domain_lkgr(repo: str, domain: str, sha: str) needs { sql.Db } f
 }
 
 pub fn get_repo_domain_lkgr(repo: str, domain: str) -> str needs { sql.Db } fails { sql.Error } {
+    if repo.trim().is_empty() {
+        return get_domain_lkgr(domain)?
+    }
     let key = "$repo::$domain"
     let row = sql"SELECT domain, lkgr_sha FROM domain_lkgr WHERE domain = $key".query_opt<DomainLkgrRow>()?
     match row {
         .Some(r) => r.lkgr_sha.clone(),
-        .None => get_domain_lkgr(domain)?,
+        .None => "",
     }
 }
 
@@ -378,12 +480,50 @@ pub fn build_repo_domain_statuses(
 ) -> Vec<vein_core.DomainStatus> needs { sql.Db } fails { sql.Error } {
     let out: Vec<vein_core.DomainStatus> = []
     for i in 0..cfg.domains.len() {
-        let d = cfg.domains[i].name
+        let dom_cfg = cfg.domains[i]
+        let d = dom_cfg.name
         let lkgr = get_repo_domain_lkgr(repo, d)?
         let pending = sql"SELECT count(*) FROM bundles WHERE repo = $repo AND domain = $d AND state IN ('admitted', 're_queued')".scalar<i64>()?
         let quar = sql"SELECT count(*) FROM bundles WHERE repo = $repo AND domain = $d AND state IN ('quarantined', 'fixing')".scalar<i64>()?
         let ff = sql"SELECT count(*) FROM bundles WHERE repo = $repo AND domain = $d AND state = 'fix_forward'".scalar<i64>()?
         let hil = sql"SELECT count(*) FROM bundles WHERE repo = $repo AND domain = $d AND state = 'needs_hil'".scalar<i64>()?
+
+        let configured = vein_core.is_domain_configured(cfg.unconfigured, dom_cfg.tier2_checks)
+        let saved_opt = load_domain_check_state(repo, d)?
+        let (st_label, last_act, fail_bid, fail_sha, fail_chk, rev_ok, fail_tail) = if !configured {
+            let reason = if !cfg.unconfigured_reason.trim().is_empty() {
+                cfg.unconfigured_reason.clone()
+            } else {
+                "no real checks configured"
+            }
+            let st = if reason.contains("empty") { "skipped" } else { "unconfigured" }
+            (st, "skipped_unconfigured", "", "", "", false, reason)
+        } else {
+            match saved_opt {
+                .Some(cs) => (
+                    cs.status.clone(),
+                    cs.last_action.clone(),
+                    cs.failing_bundle_id.clone(),
+                    cs.failing_commit_sha.clone(),
+                    cs.failing_check_name.clone(),
+                    cs.dry_run_revertable,
+                    cs.failure_log_tail.clone(),
+                ),
+                .None => {
+                    let derived = if quar > 0 || ff > 0 || hil > 0 {
+                        "failing"
+                    } else if pending > 0 {
+                        "pending"
+                    } else if !lkgr.is_empty() {
+                        "verified"
+                    } else {
+                        "idle"
+                    }
+                    (derived, "", "", "", "", false, "")
+                },
+            }
+        }
+
         out.push(vein_core.DomainStatus {
             domain: d.clone(),
             lkgr_sha: lkgr,
@@ -391,6 +531,13 @@ pub fn build_repo_domain_statuses(
             quarantined_count: quar.to_u64(),
             fix_forward_count: ff.to_u64(),
             needs_hil_count: hil.to_u64(),
+            status: st_label,
+            last_action: last_act,
+            failing_bundle_id: fail_bid,
+            failing_commit_sha: fail_sha,
+            failing_check_name: fail_chk,
+            dry_run_revertable: rev_ok,
+            failure_log_tail: fail_tail,
         })
     }
     out
@@ -478,7 +625,7 @@ UPDATE bundles SET state = 'verified'
 WHERE domain = $domain AND state IN ('admitted', 're_queued', 'fix_forward')
   AND seq <= (SELECT seq FROM bundles WHERE id = $up_to_bundle_id)
 """.exec()?
-    set_domain_lkgr(domain, tb.commit_sha)?
+    set_repo_domain_lkgr(tb.repo, domain, tb.commit_sha)?
     tb.commit_sha.clone()
 }
 
@@ -494,6 +641,30 @@ pub fn build_train_status() -> vein_core.TrainStatus needs { sql.Db } fails { sq
         let quar = sql"SELECT count(*) FROM bundles WHERE domain = $d AND state IN ('quarantined', 'fixing')".scalar<i64>()?
         let ff = sql"SELECT count(*) FROM bundles WHERE domain = $d AND state = 'fix_forward'".scalar<i64>()?
         let hil = sql"SELECT count(*) FROM bundles WHERE domain = $d AND state = 'needs_hil'".scalar<i64>()?
+        let saved_opt = load_latest_domain_check_state(d)?
+        let (st_label, last_act, fail_bid, fail_sha, fail_chk, rev_ok, fail_tail) = match saved_opt {
+            .Some(cs) => (
+                cs.status.clone(),
+                cs.last_action.clone(),
+                cs.failing_bundle_id.clone(),
+                cs.failing_commit_sha.clone(),
+                cs.failing_check_name.clone(),
+                cs.dry_run_revertable,
+                cs.failure_log_tail.clone(),
+            ),
+            .None => {
+                let derived = if quar > 0 || ff > 0 || hil > 0 {
+                    "failing"
+                } else if pending > 0 {
+                    "pending"
+                } else if !lkgr.is_empty() {
+                    "verified"
+                } else {
+                    "idle"
+                }
+                (derived, "", "", "", "", false, "")
+            },
+        }
         domains.push(vein_core.DomainStatus {
             domain: d.clone(),
             lkgr_sha: lkgr,
@@ -501,6 +672,13 @@ pub fn build_train_status() -> vein_core.TrainStatus needs { sql.Db } fails { sq
             quarantined_count: quar.to_u64(),
             fix_forward_count: ff.to_u64(),
             needs_hil_count: hil.to_u64(),
+            status: st_label,
+            last_action: last_act,
+            failing_bundle_id: fail_bid,
+            failing_commit_sha: fail_sha,
+            failing_check_name: fail_chk,
+            dry_run_revertable: rev_ok,
+            failure_log_tail: fail_tail,
         })
     }
     vein_core.TrainStatus {

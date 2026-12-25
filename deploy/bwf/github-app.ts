@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 /**
  * Zero-dependency Build With Friends GitHub App (`buildwf`, ID 6035693) helper for Vein.
- * Reads credentials directly from 1Password's locally mounted Environment file (`/Users/zacknovosad/Projects/bwf/env`
- * or `VEIN_ENV_FILE`) without writing any secrets to disk or git.
+ * Reads credentials directly from 1Password's locally mounted Environment file (`$VEIN_ENV_FILE`,
+ * `$HOME/Projects/bwf/env`, or `<vein>/deploy/runtime/env`) without writing any secrets to git.
  *
  * Subcommands:
  *   discover                            Print JSON array of all non-archived repos across buildwf installations
@@ -12,8 +12,16 @@
  */
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 
-const ENV_FILE = process.env.VEIN_ENV_FILE ?? "/Users/zacknovosad/Projects/bwf/env";
+const VEIN_DIR = process.env.VEIN_DIR ?? resolve(import.meta.dir, "../..");
+const DEFAULT_ENV_CANDIDATES = [
+  process.env.VEIN_ENV_FILE,
+  join(homedir(), "Projects/bwf/env"),
+  join(VEIN_DIR, "deploy/runtime/env"),
+].filter((p): p is string => Boolean(p));
+const ENV_FILE = DEFAULT_ENV_CANDIDATES.find((p) => existsSync(p)) ?? DEFAULT_ENV_CANDIDATES[0]!;
 const API = "https://api.github.com";
 
 function loadEnvFile(path: string): Record<string, string> {

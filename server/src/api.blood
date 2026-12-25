@@ -97,6 +97,7 @@ priv fn db_err(e: sql.Error) -> ApiError {
 priv fn engine_err(e: EngineError) -> ApiError {
     match e {
         EngineError.SignatureInvalid { detail } => ApiError.Forbidden { detail: detail.clone() },
+        EngineError.ShadowModeReadOnly { detail } => ApiError.Forbidden { detail: detail.clone() },
         EngineError.TestTampered { detail } => ApiError.BadRequest { detail: detail.clone() },
         EngineError.GitFailed { detail } => ApiError.Conflict { detail: detail.clone() },
         EngineError.CheckFailed { detail } => ApiError.BadRequest { detail: detail.clone() },
@@ -521,17 +522,53 @@ pub layer VeinEngineLive(rt: ServerRuntime): VeinApi needs { sql.Db, std.sys.Pro
 priv fn build_repo_summary(
     rt: ServerRuntime,
 ) -> vein_core.RepoStatusSummary needs { sql.Db, std.sys.Process } fails { ApiError } {
-    let domains = try { build_repo_domain_statuses(rt.config.repo, rt.config)? } catch { e => fail db_err(e) }
-    let local_sha = try { eng_git_optional(["rev-parse", "--verify", "refs/heads/${rt.config.trunk}"], rt.origin_bare)? } catch { _ => "" }
+    let eff_cfg = vein_core.TrainConfig {
+        repo: rt.config.repo.clone(),
+        trunk: rt.config.trunk.clone(),
+        max_fix_attempts: rt.config.max_fix_attempts,
+        batch_window_seconds: rt.config.batch_window_seconds,
+        batch_max_commits: rt.config.batch_max_commits,
+        irreversible_paths: rt.config.irreversible_paths.clone(),
+        domains: rt.config.domains.clone(),
+        shadow_mode: rt.shadow_mode,
+        unconfigured: rt.unconfigured || rt.config.unconfigured,
+        unconfigured_reason: if !rt.unconfigured_reason.trim().is_empty() {
+            rt.unconfigured_reason.clone()
+        } else {
+            rt.config.unconfigured_reason.clone()
+        },
+    }
+    let domains = try { build_repo_domain_statuses(rt.config.repo, eff_cfg)? } catch { e => fail db_err(e) }
+    let local_sha = if rt.origin_bare.trim().is_empty() {
+        ""
+    } else {
+        try { eng_git_optional(["rev-parse", "--verify", "refs/heads/${rt.config.trunk}"], rt.origin_bare)? } catch { _ => "" }
+    }
     let sync_opt = try { load_repo_sync_state(rt.config.repo)? } catch { _ => .None }
     let (up_sha, synced, last_err) = match sync_opt {
         .Some((u, _, s, err)) => (u, s, err),
         .None => ("", false, ""),
     }
+    let any_configured = false
+    for i in 0..rt.config.domains.len() {
+        if vein_core.is_domain_configured(eff_cfg.unconfigured, rt.config.domains[i].tier2_checks) {
+            any_configured = true
+        }
+    }
+    let check_status = if any_configured {
+        "configured"
+    } else if eff_cfg.unconfigured_reason.contains("empty") {
+        "skipped"
+    } else {
+        "unconfigured"
+    }
     vein_core.RepoStatusSummary {
         repo: rt.config.repo.clone(),
         trunk: rt.config.trunk.clone(),
         is_private: rt.is_private,
+        shadow_mode: rt.shadow_mode,
+        check_status,
+        check_status_reason: eff_cfg.unconfigured_reason,
         upstream_sha: up_sha,
         local_sha,
         upstream_synced: synced,

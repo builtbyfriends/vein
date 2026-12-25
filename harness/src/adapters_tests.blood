@@ -6,6 +6,22 @@ priv fn adapters_run_ok(program: str, args: Vec<str>, cwd: str) -> str needs { s
     r.stdout.trim()
 }
 
+priv fn resolve_doomed_pkg() -> str needs { std.sys.Env } {
+    let from_env = (std.sys.Env.var("DOOMED_PKG") ?? "").trim()
+    if !from_env.is_empty() { return from_env }
+    let home = (std.sys.Env.var("HOME") ?? "").trim()
+    if !home.is_empty() { return "$home/Projects/doomed/packages/doomed" }
+    "../doomed/packages/doomed"
+}
+
+priv fn resolve_blood_bin() -> str needs { std.sys.Env } {
+    let from_env = (std.sys.Env.var("BLOOD_BIN") ?? "").trim()
+    if !from_env.is_empty() { return from_env }
+    let home = (std.sys.Env.var("HOME") ?? "").trim()
+    if !home.is_empty() { return "$home/.blood/bin/blood" }
+    "blood"
+}
+
 test "S15: Vein natively accepts Doomed Ed25519/SSHSIG check receipts, rejects rogue Doomed keys, and quarantines live crash incidents with deterministic replay" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("vein-doomed-s15-")?
@@ -16,8 +32,8 @@ test "S15: Vein natively accepts Doomed Ed25519/SSHSIG check receipts, rejects r
         let seed_dir = "$root/seed"
         let scratch_dir = "$root/scratch"
         let signers_path = "$root/allowed_signers"
-        let doomed_cli = "/Users/zacknovosad/Projects/doomed/packages/doomed/cli/index.ts"
-        let doomed_pkg = "/Users/zacknovosad/Projects/doomed/packages/doomed"
+        let doomed_pkg = resolve_doomed_pkg()
+        let doomed_cli = "$doomed_pkg/cli/index.ts"
 
         std.sys.Fs.make_dir_all(origin_bare)?
         std.sys.Fs.make_dir_all(seed_dir)?
@@ -330,7 +346,7 @@ test "S16: Vein natively accepts Blood k2 store verdicts (blood --json check / t
         let scratch_dir = "$root/scratch"
         let key_path = "$root/agent_ed25519"
         let signers_path = "$root/allowed_signers"
-        let blood_bin = "/Users/zacknovosad/.blood/bin/blood"
+        let blood_bin = resolve_blood_bin()
 
         std.sys.Fs.make_dir_all(origin_bare)?
         std.sys.Fs.make_dir_all("$seed_dir/src")?

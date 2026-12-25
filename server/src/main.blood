@@ -22,6 +22,7 @@ struct ServerArgs {
     static_token: str = "",
     require_auth: bool = false,
     is_private: bool = false,
+    shadow_mode: bool = false,
     manual: bool = false,
     allow_unsigned_dev: bool = false,
     worker_once: bool = false,
@@ -35,9 +36,9 @@ priv fn log_tick_summary(rep: vein_core.TrainTickResponse) needs { std.sys.Stdio
     }
     for i in 0..rep.domains.len() {
         let d = rep.domains[i]
-        if d.ran {
+        if d.ran || d.action == "skipped_unconfigured" {
             std.sys.Stdio.eprintln(
-                "[vein-server tick] domain=${d.domain} passed=${d.passed} action=${d.action} runs=${d.tier2_runs} lkgr=${d.lkgr_sha} culprit=${d.culprit_bundle_id}"
+                "[vein-server tick] repo=${d.repo} domain=${d.domain} passed=${d.passed} action=${d.action} runs=${d.tier2_runs} lkgr=${d.lkgr_sha} culprit=${d.culprit_bundle_id} commit=${d.culprit_commit_sha} revertable=${d.dry_run_revertable}"
             )
         }
     }
@@ -62,20 +63,13 @@ priv fn default_train_config(repo_name: str, trunk: str) -> vein_core.TrainConfi
                 name: "default",
                 lkgr_ref: "refs/lkgr/default",
                 paths: ["**"],
-                tier1_checks: [
-                    vein_core.CheckSpec {
-                        name: "git:diff-check",
-                        command: "git diff --check HEAD^..HEAD || true",
-                    },
-                ],
-                tier2_checks: [
-                    vein_core.CheckSpec {
-                        name: "git:fsck-head",
-                        command: "git rev-parse --verify HEAD >/dev/null",
-                    },
-                ],
+                tier1_checks: [],
+                tier2_checks: [],
             },
         ],
+        shadow_mode: false,
+        unconfigured: true,
+        unconfigured_reason: "no train.json or real checks configured",
     }
 }
 
@@ -91,6 +85,31 @@ priv fn load_entry_train_config(entry: vein_core.RepoConfigEntry) -> vein_core.T
             batch_max_commits: decoded.batch_max_commits,
             irreversible_paths: decoded.irreversible_paths,
             domains: decoded.domains,
+            shadow_mode: entry.shadow_mode || decoded.shadow_mode,
+            unconfigured: entry.unconfigured || decoded.unconfigured,
+            unconfigured_reason: if !entry.unconfigured_reason.trim().is_empty() {
+                entry.unconfigured_reason.clone()
+            } else {
+                decoded.unconfigured_reason.clone()
+            },
+        }
+    }
+    if entry.bare_repo.trim().is_empty() {
+        return vein_core.TrainConfig {
+            repo: entry.repo.clone(),
+            trunk: "main",
+            max_fix_attempts: 3,
+            batch_window_seconds: 300,
+            batch_max_commits: 6,
+            irreversible_paths: [],
+            domains: [],
+            shadow_mode: entry.shadow_mode,
+            unconfigured: true,
+            unconfigured_reason: if !entry.unconfigured_reason.trim().is_empty() {
+                entry.unconfigured_reason.clone()
+            } else {
+                "empty repository (no commits yet)"
+            },
         }
     }
     // Try reading `train.json` directly from the bare mirror's HEAD if the repo ships one
@@ -106,12 +125,35 @@ priv fn load_entry_train_config(entry: vein_core.RepoConfigEntry) -> vein_core.T
                 batch_max_commits: c.batch_max_commits,
                 irreversible_paths: c.irreversible_paths,
                 domains: c.domains,
+                shadow_mode: entry.shadow_mode || c.shadow_mode,
+                unconfigured: entry.unconfigured || c.unconfigured,
+                unconfigured_reason: if !entry.unconfigured_reason.trim().is_empty() {
+                    entry.unconfigured_reason.clone()
+                } else {
+                    c.unconfigured_reason.clone()
+                },
             },
             .None => (),
         }
     }
     let head_ref = try { eng_git_optional(["symbolic-ref", "--short", "HEAD"], entry.bare_repo)? } catch { _ => "main" }
-    default_train_config(entry.repo, head_ref)
+    let def_cfg = default_train_config(entry.repo, head_ref)
+    vein_core.TrainConfig {
+        repo: def_cfg.repo,
+        trunk: def_cfg.trunk,
+        max_fix_attempts: def_cfg.max_fix_attempts,
+        batch_window_seconds: def_cfg.batch_window_seconds,
+        batch_max_commits: def_cfg.batch_max_commits,
+        irreversible_paths: def_cfg.irreversible_paths,
+        domains: def_cfg.domains,
+        shadow_mode: entry.shadow_mode,
+        unconfigured: true,
+        unconfigured_reason: if !entry.unconfigured_reason.trim().is_empty() {
+            entry.unconfigured_reason.clone()
+        } else {
+            def_cfg.unconfigured_reason
+        },
+    }
 }
 
 priv fn build_worker_args(parsed: ServerArgs, cfg_path: str, scratch_dir: str) -> Vec<str> {
@@ -164,6 +206,9 @@ priv fn build_worker_args(parsed: ServerArgs, cfg_path: str, scratch_dir: str) -
     if parsed.allow_unsigned_dev {
         args.push("--allow-unsigned-dev")
     }
+    if parsed.shadow_mode {
+        args.push("--shadow-mode")
+    }
     args
 }
 
@@ -189,7 +234,20 @@ priv fn build_multi_runtime(parsed: ServerArgs, scratch_dir: str) -> Option<(Mul
                 }
             }
             if e.is_private { any_private = true }
-            let q_agent = if !e.quarantine_agent.is_empty() { e.quarantine_agent.clone() } else { parsed.quarantine_agent.clone() }
+            let eff_shadow = parsed.shadow_mode || e.shadow_mode || cfg.shadow_mode
+            let eff_uncfg = e.unconfigured || cfg.unconfigured
+            let eff_reason = if !e.unconfigured_reason.trim().is_empty() {
+                e.unconfigured_reason.clone()
+            } else {
+                cfg.unconfigured_reason.clone()
+            }
+            let q_agent = if eff_shadow {
+                ""
+            } else if !e.quarantine_agent.is_empty() {
+                e.quarantine_agent.clone()
+            } else {
+                parsed.quarantine_agent.clone()
+            }
             rts.push(ServerRuntime {
                 origin_bare: e.bare_repo.clone(),
                 config: cfg,
@@ -198,12 +256,15 @@ priv fn build_multi_runtime(parsed: ServerArgs, scratch_dir: str) -> Option<(Mul
                 quarantine_agent: q_agent,
                 central_runner_id: parsed.runner_id.clone(),
                 allow_unsigned_dev: parsed.allow_unsigned_dev,
-                doomed_updates_url: e.doomed_updates_url.clone(),
-                doomed_publish_token: e.doomed_publish_token.clone(),
+                doomed_updates_url: if eff_shadow { "" } else { e.doomed_updates_url.clone() },
+                doomed_publish_token: if eff_shadow { "" } else { e.doomed_publish_token.clone() },
                 upstream_remote: e.upstream_remote.clone(),
                 upstream_url: e.upstream_url.clone(),
                 github_app_helper: parsed.github_app_helper.clone(),
                 is_private: e.is_private,
+                shadow_mode: eff_shadow,
+                unconfigured: eff_uncfg,
+                unconfigured_reason: eff_reason,
             })
         }
         let eff_interval = if parsed.interval > 0 { parsed.interval } else { 60u64 }
@@ -230,20 +291,26 @@ priv fn build_multi_runtime(parsed: ServerArgs, scratch_dir: str) -> Option<(Mul
         }
     }
     let eff_interval = if parsed.interval > 0 { parsed.interval } else { cfg.batch_window_seconds }
+    let eff_shadow = parsed.shadow_mode || cfg.shadow_mode
+    let eff_uncfg = cfg.unconfigured
+    let eff_reason = cfg.unconfigured_reason.clone()
     let rt = ServerRuntime {
         origin_bare: parsed.repo.clone(),
         config: cfg,
         allowed_signers: parsed.allowed_signers.clone(),
         scratch_dir: scratch_dir.clone(),
-        quarantine_agent: parsed.quarantine_agent.clone(),
+        quarantine_agent: if eff_shadow { "" } else { parsed.quarantine_agent.clone() },
         central_runner_id: parsed.runner_id.clone(),
         allow_unsigned_dev: parsed.allow_unsigned_dev,
-        doomed_updates_url: parsed.doomed_updates_url.clone(),
-        doomed_publish_token: parsed.doomed_publish_token.clone(),
+        doomed_updates_url: if eff_shadow { "" } else { parsed.doomed_updates_url.clone() },
+        doomed_publish_token: if eff_shadow { "" } else { parsed.doomed_publish_token.clone() },
         upstream_remote: parsed.upstream_remote.clone(),
         upstream_url: parsed.upstream_url.clone(),
         github_app_helper: parsed.github_app_helper.clone(),
         is_private: parsed.is_private,
+        shadow_mode: eff_shadow,
+        unconfigured: eff_uncfg,
+        unconfigured_reason: eff_reason,
     }
     .Some((
         MultiRepoRuntime {
@@ -281,8 +348,8 @@ priv fn run_live_daemon(parsed: ServerArgs, port16: u16) -> u8 needs { std.sys.H
                         log_tick_summary(rep)
                         true
                     } catch {
-                        _ => {
-                            std.sys.Stdio.eprintln("[vein-server worker] error ticking repo=${multi.repos[i].config.repo}")
+                        e => {
+                            std.sys.Stdio.eprintln("[vein-server worker] error ticking repo=${multi.repos[i].config.repo}: ${std.text.show(e)}")
                             false
                         }
                     }

@@ -534,3 +534,33 @@ test "admission gate enforces context, exact tree_sha, and test_suite_sha" {
     }
     assert detect_receipt_divergence(good_vec, central_fail)
 }
+
+test "strict shadow mode policy blocks upstream push, preserves irreversible paths, and gates unconfigured domains" {
+    assert !allow_upstream_push(true)
+    assert allow_upstream_push(false)
+
+    // Irreversible commits are NEVER revertable, even if a textual dry-run revert succeeded.
+    let (st_irr, act_irr, rev_irr) = shadow_failure_action(true, true)
+    assert st_irr == BundleState.FixForward
+    assert act_irr == "shadow_failure_irreversible"
+    assert !rev_irr
+
+    // Reversible clean dry-run revert stays FixForward on trunk (no mutation) while exposing revertability.
+    let (st_ok, act_ok, rev_ok) = shadow_failure_action(false, true)
+    assert st_ok == BundleState.FixForward
+    assert act_ok == "shadow_failure_revertable"
+    assert rev_ok
+
+    // Entangled / conflicted dry-run revert reports not revertable.
+    let (st_bad, act_bad, rev_bad) = shadow_failure_action(false, false)
+    assert st_bad == BundleState.FixForward
+    assert act_bad == "shadow_failure_not_revertable"
+    assert !rev_bad
+
+    // Empty check list or explicit unconfigured flag blocks false Verified status.
+    let empty_checks: Vec<CheckSpec> = []
+    let real_checks: Vec<CheckSpec> = [CheckSpec { name: "test", command: "bun test" }]
+    assert !is_domain_configured(false, empty_checks)
+    assert !is_domain_configured(true, real_checks.clone())
+    assert is_domain_configured(false, real_checks)
+}
