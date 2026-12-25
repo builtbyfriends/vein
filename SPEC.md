@@ -131,6 +131,9 @@ PendingAdmission
 | `POST /quarantine/{id}/transition` | Drive recovery transitions (`ClaimFix`, `FixPassed`, `FixFailed`, `EscalateHil`, `ParkWaiting`, `ResumeFromWait`, `Abandon`) |
 | `POST /incidents/doomed` | Report a crash of a Doomed release, so that the change behind it is quarantined, or fixed forward if it can't be taken out |
 | `POST /releases/link` | Link a Doomed release to the bundle that it was built from |
+| `GET /repos` | The repos that this server governs, with the status of each |
+| `POST /repos/sync` | Sync one repo, or all of them, with GitHub now |
+| `POST /webhooks/github` | Signed GitHub webhooks |
 
 ---
 
@@ -143,9 +146,10 @@ PendingAdmission
 * `vein quarantine list | show | handoff | claim | pass | fail | hil | park | resume | abandon [<id>]` — Inspect and work quarantined bundles with full context.
 * `vein hil show | approve | park | resume | abandon <id>` — Decide on a bundle that waits for a person.
 * `vein incident ingest` / `vein release link` — Connect Doomed crashes and releases to bundles.
+* `vein repos` / `vein sync [--repo OWNER/REPO]` — List the repos of a server, and sync them with GitHub now.
 * `vein guide [topic]` — Manuals for all of these, also as `--json`.
 
-The control plane is a binary of its own: `vein-server [--port 7420] [--db vein.sqlite]`.
+The control plane is a binary of its own: `vein-server [--port 7420] [--db vein.sqlite]`. With `--repos-config FILE` it governs many repos, and its sync with GitHub also writes to their trunks.
 
 ---
 
