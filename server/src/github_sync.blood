@@ -53,11 +53,32 @@ priv fn gh_has_ref_prefix(bare_repo: str, prefix: str) -> bool needs { std.sys.P
     !out.trim().is_empty()
 }
 
+/// Ensures a shadowed bare mirror CANNOT push refs back to GitHub:
+/// 1) Removes any `hooks/post-receive` hook that could mirror `refs/heads/*` upstream.
+/// 2) Sets `remote.origin.pushurl` to a disabled sentinel so even manual pushes from the mirror fail.
+pub fn ensure_shadow_mirror_safe(
+    bare_repo: str,
+) needs { std.sys.Process } fails { EngineError } {
+    if bare_repo.trim().is_empty() {
+        return
+    }
+    let hook_path = "$bare_repo/hooks/post-receive"
+    let _ = eng_run("rm", ["-f", hook_path], "")?
+    let has_origin = eng_run("git", ["remote", "get-url", "origin"], bare_repo)?
+    if has_origin.exit_code == 0 {
+        let _ = eng_run("git", ["remote", "set-url", "--push", "origin", "DISABLED-SHADOW-MODE"], bare_repo)?
+    }
+}
+
 /// Pushes `<trunk>`, all configured `refs/lkgr/*`, and any `refs/context/*` / `refs/replays/*`
 /// from `rt.origin_bare` to the upstream GitHub remote explicitly (never silently ignoring errors).
+/// In strict GitHub Shadow Mode (`shadow_mode: true`), upstream pushes are strictly forbidden.
 pub fn push_refs_to_upstream(
     rt: ServerRuntime,
 ) -> bool needs { std.sys.Process, std.sys.Fs } fails { EngineError } {
+    if !vein_core.allow_upstream_push(rt.shadow_mode) {
+        return false
+    }
     let target = gh_upstream_target(rt)
     if target.is_empty() {
         return false
@@ -194,6 +215,28 @@ pub fn sync_repo_bidirectional(
     rt: ServerRuntime,
 ) -> vein_core.GitHubSyncResult needs { sql.Db, std.sys.Process, std.sys.Fs } fails { EngineError } {
     let target = gh_upstream_target(rt)
+    if rt.shadow_mode {
+        ensure_shadow_mirror_safe(rt.origin_bare)?
+    }
+    if rt.origin_bare.trim().is_empty() {
+        let detail = if !rt.unconfigured_reason.trim().is_empty() {
+            rt.unconfigured_reason.clone()
+        } else {
+            "empty or unconfigured repository (no local bare mirror)"
+        }
+        let _ = try { save_repo_sync_state(rt.config.repo, "", "", true, "")? } catch { _ => () }
+        return vein_core.GitHubSyncResult {
+            repo: rt.config.repo.clone(),
+            fetched: false,
+            ingested_count: 0,
+            rebased_count: 0,
+            pushed: false,
+            upstream_sha: "",
+            local_sha: "",
+            action: "skipped_unconfigured",
+            detail,
+        }
+    }
     if target.is_empty() {
         return vein_core.GitHubSyncResult {
             repo: rt.config.repo.clone(),
@@ -232,6 +275,84 @@ pub fn sync_repo_bidirectional(
 
     let up_sha = eng_git_optional(["rev-parse", "--verify", tracking_ref.clone()], rt.origin_bare)?
     let local_sha = eng_git_optional(["rev-parse", "--verify", local_ref.clone()], rt.origin_bare)?
+
+    // STRICT SHADOW MODE: read-only against GitHub. Pull upstream commits into local mirror,
+    // NEVER push refs/heads/*, revert commits, or lkgr/context refs back to GitHub.
+    if rt.shadow_mode {
+        let skip_ingest = rt.unconfigured || rt.config.unconfigured
+        if !local_sha.is_empty() && local_sha == up_sha {
+            let ingested: u64 = 0
+            if !skip_ingest && ingest_upstream_commit(rt, up_sha)? {
+                ingested += 1
+            }
+            let _ = try { save_repo_sync_state(rt.config.repo, up_sha, local_sha, true, "")? } catch { _ => () }
+            return vein_core.GitHubSyncResult {
+                repo: rt.config.repo.clone(),
+                fetched: true,
+                ingested_count: ingested,
+                rebased_count: 0,
+                pushed: false,
+                upstream_sha: up_sha,
+                local_sha,
+                action: if ingested > 0 { "shadow_seeded" } else { "shadow_in_sync" },
+                detail: if ingested > 0 {
+                    "shadow mode: seeded HEAD commit for Tier-2 verification (read-only against GitHub)"
+                } else {
+                    "shadow mode: mirror in sync with upstream (read-only against GitHub)"
+                },
+            }
+        }
+
+        if local_sha.is_empty() || gh_is_ancestor(rt.origin_bare, local_sha, up_sha)? {
+            let rev_list_raw = if local_sha.is_empty() {
+                eng_git_optional(["rev-list", "--first-parent", "-n", "1", up_sha.clone()], rt.origin_bare)?
+            } else {
+                eng_git_optional(["rev-list", "--first-parent", "--reverse", "$local_sha..$up_sha"], rt.origin_bare)?
+            }
+            let _ = eng_git_ok(["update-ref", local_ref.clone(), up_sha.clone()], rt.origin_bare)?
+            let ingested: u64 = 0
+            if !skip_ingest {
+                let commits = rev_list_raw.lines()
+                for i in 0..commits.len() {
+                    let csha = commits[i].trim()
+                    if !csha.is_empty() && ingest_upstream_commit(rt, csha)? {
+                        ingested += 1
+                    }
+                }
+            }
+            let _ = try { save_repo_sync_state(rt.config.repo, up_sha, up_sha, true, "")? } catch { _ => () }
+            return vein_core.GitHubSyncResult {
+                repo: rt.config.repo.clone(),
+                fetched: true,
+                ingested_count: ingested,
+                rebased_count: 0,
+                pushed: false,
+                upstream_sha: up_sha.clone(),
+                local_sha: up_sha,
+                action: "shadow_fetched",
+                detail: "shadow mode: fetched $ingested upstream commit(s) (read-only against GitHub)",
+            }
+        }
+
+        // Local mirror diverged from GitHub (e.g. force-push upstream): mirror GitHub verbatim without pushing!
+        let _ = eng_git_ok(["update-ref", local_ref.clone(), up_sha.clone()], rt.origin_bare)?
+        let ingested: u64 = 0
+        if !skip_ingest && ingest_upstream_commit(rt, up_sha)? {
+            ingested += 1
+        }
+        let _ = try { save_repo_sync_state(rt.config.repo, up_sha, up_sha, true, "")? } catch { _ => () }
+        return vein_core.GitHubSyncResult {
+            repo: rt.config.repo.clone(),
+            fetched: true,
+            ingested_count: ingested,
+            rebased_count: 0,
+            pushed: false,
+            upstream_sha: up_sha.clone(),
+            local_sha: up_sha,
+            action: "shadow_reset_to_upstream",
+            detail: "shadow mode: aligned local mirror to upstream tip (read-only against GitHub)",
+        }
+    }
 
     // Case 1: Already equal — mirror LKGR/context/replays outbound
     if !local_sha.is_empty() && local_sha == up_sha {

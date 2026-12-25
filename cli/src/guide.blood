@@ -142,6 +142,8 @@ Schema fields:
 - `max_fix_attempts`: Quarantine auto-fix retries before escalating to HIL.
 - `batch_window_seconds` / `batch_max_commits`: Tier-2 batch verification window.
 - `irreversible_paths`: Globs (e.g. `releases/state.json`, `migrations/**`) that never auto-revert; failures hold LKGR and require FixForward or HIL.
+- `shadow_mode`: When `true`, Vein is strictly read-only against GitHub (pulls commits, advances local shadow `refs/lkgr/*`, bisects failures and records dry-run revertability without pushing `refs/heads/*` or revert commits).
+- `unconfigured`: When `true` (or when `tier2_checks` is empty), marks the repo `unconfigured`/`skipped` instead of running dummy checks.
 - `domains[]`: Each has `name`, `lkgr_ref` (`refs/lkgr/<domain>`), `paths[]`, `tier1_checks[]`, `tier2_checks[]`.
 
 Examples live in `examples/doomed.train.json`, `examples/blood.train.json`, and `examples/bwf.train.json`.

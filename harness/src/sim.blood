@@ -420,7 +420,7 @@ priv fn real_has_migration(files: Vec<str>) -> bool {
     false
 }
 
-/// Mode 2: Real Git Repository Traffic Replay (e.g., `/Users/zacknovosad/Projects/bwf/opencode`).
+/// Mode 2: Real Git Repository Traffic Replay (e.g., `$HOME/Projects/bwf/opencode` or `VEIN_SIM2_REPO`).
 /// Replays the exact commit order, domain mix, and file-overlap collisions from real git history!
 pub fn run_repo_replay(work_dir: str, cfg: ReplayConfig) -> SimReport needs { sql.Db, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, vein_server.EngineError } {
     std.sys.Fs.make_dir_all(work_dir)?

@@ -21,8 +21,8 @@ test "S18: standalone `doomed check --sign-receipt` lands via `--doomed-receipt`
         let seed_dir = "$root/seed"
         let scratch_dir = "$root/scratch"
         let signers_path = "$root/allowed_signers"
-        let doomed_cli = "/Users/zacknovosad/Projects/doomed/packages/doomed/cli/index.ts"
-        let doomed_pkg = "/Users/zacknovosad/Projects/doomed/packages/doomed"
+        let doomed_pkg = resolve_doomed_pkg()
+        let doomed_cli = "$doomed_pkg/cli/index.ts"
 
         std.sys.Fs.make_dir_all(origin_bare)?
         std.sys.Fs.make_dir_all("$seed_dir/src")?
@@ -278,10 +278,11 @@ test "S19: live bidirectional vein-server <-> Doomed update server bridge (auto-
         std.sys.Fs.make_dir_all(updates_dir)?
 
         // Spin up a REAL Doomed `startUpdateServer` on an ephemeral port using Doomed's actual source!
+        let doomed_pkg = resolve_doomed_pkg()
         std.sys.write_text(helper_script, """
 import { generateKeyPairSync } from "node:crypto";
 import { writeFileSync } from "node:fs";
-import { startUpdateServer } from "/Users/zacknovosad/Projects/doomed/packages/doomed/src/server.ts";
+import { startUpdateServer } from "$doomed_pkg/src/server.ts";
 
 const keys = generateKeyPairSync("ed25519");
 writeFileSync("${w.root}/upd_priv.pem", keys.privateKey.export({ type: "pkcs8", format: "pem" }).toString());
@@ -320,7 +321,7 @@ setInterval(() => {}, 60_000);
 import { createPrivateKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { zstdCompressSync } from "node:zlib";
-import { createRelease, TARGET } from "/Users/zacknovosad/Projects/doomed/packages/doomed/src/release.ts";
+import { createRelease, TARGET } from "$doomed_pkg/src/release.ts";
 
 const ver = Number(process.argv[2]);
 const priv = createPrivateKey(readFileSync("${w.root}/upd_priv.pem", "utf8"));
@@ -430,7 +431,8 @@ test "S20: deploy/bwf/quarantine-agent.sh materializes replay_artifact, heals cl
     provide { std.sys.Host } {
         let w = spawn_world("s20_qagent")?
         defer { close_world(move w) }
-        let agent_wrapper = "/Users/zacknovosad/Projects/vein/deploy/bwf/quarantine-agent.sh"
+        let repo_root = cl_run_ok("pwd", ["-P"], ".")?
+        let agent_wrapper = "$repo_root/deploy/bwf/quarantine-agent.sh"
 
         provide { sql.sqlite.Memory } {
             vein_server.init_schema()?

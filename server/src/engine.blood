@@ -5,6 +5,7 @@ namespace vein_server
 pub enum EngineError {
     NotImplemented { feature: str },
     SignatureInvalid { detail: str },
+    ShadowModeReadOnly { detail: str },
     TestTampered { detail: str },
     GitFailed { detail: str },
     CheckFailed { detail: str },
@@ -27,6 +28,9 @@ pub struct ServerRuntime {
     pub upstream_url: str = "",
     pub github_app_helper: str = "",
     pub is_private: bool = false,
+    pub shadow_mode: bool = false,
+    pub unconfigured: bool = false,
+    pub unconfigured_reason: str = "",
 }
 
 /// Multi-repo runtime holding one or more `ServerRuntime` entries plus shared GitHub App auth config.
@@ -50,6 +54,8 @@ pub struct BatchRunOutcome {
     pub culprit_commit_sha: str,
     pub extraction_action: str,
     pub receipt_diverged: bool,
+    pub dry_run_revertable: bool = false,
+    pub failure_log_tail: str = "",
 }
 
 /// Outcome of deciding and executing clean auto-revert vs fix-forward hold.
@@ -101,6 +107,11 @@ priv fn eng_hash(s: str) -> str {
     let bytes = std.bytes.of_str(s)
     h.update(bytes.view_of())
     "xxh64:${eng_u64_hex(h.finish())}"
+}
+
+/// Filesystem- and `$PATH`-safe hash slug (no `:` character that would split `PATH` in child shells).
+priv fn eng_hash_slug(s: str) -> str {
+    eng_hash(s).replace(":", "_")
 }
 
 priv fn eng_tail(s: str, max_bytes: u64) -> str {
@@ -480,6 +491,11 @@ pub fn land_git_bundle_to_remote(
     rt: ServerRuntime,
     req: vein_core.LandRequest,
 ) -> vein_core.LandResponse needs { sql.Db, std.sys.Process, std.sys.Fs } fails { EngineError } {
+    if rt.shadow_mode {
+        fail EngineError.ShadowModeReadOnly {
+            detail: "repository ${rt.config.repo} is in strict shadow_mode (read-only against GitHub; landings disabled)",
+        }
+    }
     // Round-trip 1 (check discovery): when no receipts are attached yet, return server-authoritative Tier-1 checks.
     if req.receipts.is_empty() {
         let dom = eng_resolve_domain(rt.config, [], req.bundle.domain)?
@@ -733,13 +749,19 @@ priv fn eng_run_checks(checks: Vec<vein_core.CheckSpec>, workdir: str) -> CheckR
             last_digest = vdig
         }
         if r.exit_code != 0 {
+            let raw_log = eng_tail("${r.stdout}\n${r.stderr}", 4096u64)
+            let eff_log = if raw_log.trim().is_empty() {
+                "check '${spec.name}' (${spec.command}) exited with code ${r.exit_code}"
+            } else {
+                raw_log
+            }
             return CheckRunSummary {
                 passed: false,
                 failed_name: spec.name.clone(),
                 failed_cmd: spec.command.clone(),
                 exit_code: r.exit_code,
                 total_ms,
-                combined_log: eng_tail("${r.stdout}\n${r.stderr}", 4096u64),
+                combined_log: eff_log,
                 provider: last_provider,
                 verdict_digest: last_digest,
             }
@@ -782,6 +804,168 @@ priv fn eng_has_edge_pass(receipts: Vec<vein_core.CheckReceipt>) -> bool {
     false
 }
 
+priv fn ensure_commit_bundle_for_domain(
+    origin_bare: str,
+    cfg: vein_core.TrainConfig,
+    domain_name: str,
+    sha: str,
+    initial_state: vein_core.BundleState,
+) -> vein_core.ChangeBundle needs { sql.Db, std.sys.Process, std.sys.Fs } fails { EngineError } {
+    let existing_opt = try { find_bundle_by_commit_sha(cfg.repo, sha)? } catch { _ => .None }
+    match existing_opt {
+        .Some(b) => {
+            if b.domain == domain_name {
+                return b
+            }
+        },
+        .None => (),
+    }
+
+    let short_sha = if sha.len() >= 12 { sha[0..12].clone() } else { sha.clone() }
+    let base_id = "gh_$short_sha"
+    let bid = match try { load_bundle(base_id)? } catch { _ => .None } {
+        .Some(b) => if b.repo == cfg.repo && b.domain == domain_name {
+            return b
+        } else {
+            "gh_${short_sha}_${domain_name}"
+        },
+        .None => base_id,
+    }
+    match try { load_bundle(bid)? } catch { _ => .None } {
+        .Some(b) => return b,
+        .None => (),
+    }
+
+    let body = eng_git_optional(["log", "-1", "--format=%B", sha.clone()], origin_bare)?
+    let author = eng_git_optional(["log", "-1", "--format=%an", sha.clone()], origin_bare)?
+    let subject = eng_git_optional(["log", "-1", "--format=%s", sha.clone()], origin_bare)?
+    let parent_sha = eng_git_optional(["rev-parse", "${sha}^"], origin_bare)?
+    let tree_sha = eng_git_ok(["rev-parse", "${sha}^{tree}"], origin_bare)?
+    let test_suite_sha = eng_tree_test_suite_sha_at(origin_bare, sha)?
+
+    let diff_raw = if parent_sha.is_empty() {
+        eng_git_ok(["ls-tree", "-r", "--name-only", sha.clone()], origin_bare)?
+    } else {
+        eng_git_ok(["diff", "--name-only", "$parent_sha..$sha"], origin_bare)?
+    }
+    let lines = diff_raw.lines()
+    let touched: Vec<str> = []
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if !t.is_empty() { touched.push(t) }
+    }
+    let irr = eng_any_irreversible(cfg, touched)
+
+    let tmp_dir = eng_mktemp_dir("vein-sh-ctx")?
+    defer { eng_rm_rf(tmp_dir) }
+    let ctx_file = "$tmp_dir/ctx.txt"
+    let ctx_text = "source: github-shadow\ncommit: $sha\nauthor: $author\n\n$body"
+    eng_write_file(ctx_file, ctx_text)?
+    let blob_sha = eng_git_ok(["hash-object", "-w", ctx_file], origin_bare)?
+    let _ = eng_git_ok(["update-ref", "refs/context/$bid", blob_sha], origin_bare)?
+
+    let bundle = vein_core.ChangeBundle {
+        id: bid,
+        repo: cfg.repo.clone(),
+        domain: domain_name.clone(),
+        commit_sha: sha.clone(),
+        parent_sha,
+        tree_sha,
+        test_suite_sha,
+        irreversible: irr,
+        entangled: false,
+        fix_attempts: 0,
+        max_fix_attempts: cfg.max_fix_attempts,
+        receipt_diverged: false,
+        context: vein_core.ContextBundle {
+            source: "github-shadow",
+            thread_id: "github:$short_sha",
+            intent: if subject.is_empty() { "github commit $short_sha" } else { subject },
+            transcript_digest: eng_hash(ctx_text),
+            transcript_preview: eng_tail(ctx_text, 2048u64),
+            author: if author.is_empty() { "github" } else { author },
+            agent: "github-direct",
+        },
+        state: initial_state,
+    }
+    try { save_bundle(bundle)? } catch {
+        e => fail EngineError.StoreFailed { detail: std.text.show(e) }
+    }
+    bundle
+}
+
+/// Shadow-mode culprit diagnosis: tests dry-run revertability in an ephemeral scratch clone
+/// WITHOUT mutating `origin_bare` or GitHub, and preserves `irreversible_paths`.
+pub fn diagnose_shadow_culprit(
+    origin_bare: str,
+    scratch_dir: str,
+    cfg: vein_core.TrainConfig,
+    culprit_bundle_id: str,
+    _failure_receipt: vein_core.CheckReceipt,
+) -> (ExtractionOutcome, bool) needs { sql.Db, std.sys.Process, std.sys.Fs } fails { EngineError } {
+    let maybe_c = try { load_bundle(culprit_bundle_id)? } catch {
+        e => fail EngineError.StoreFailed { detail: std.text.show(e) }
+    }
+    let .Some(c) = maybe_c else {
+        fail EngineError.StoreFailed { detail: "culprit bundle not found: $culprit_bundle_id" }
+    }
+    let dom = eng_find_domain(cfg, c.domain)?
+
+    let dry_run_ok = if c.irreversible || c.parent_sha.trim().is_empty() {
+        false
+    } else {
+        eng_mkdir_all(scratch_dir)?
+        let ext_dir = "$scratch_dir/shadow_dryrun_${eng_hash_slug("$origin_bare:${c.id}:${c.commit_sha}")}"
+        eng_rm_rf(ext_dir)
+        defer { eng_rm_rf(ext_dir) }
+
+        let _ = eng_git_ok(["clone", "-b", cfg.trunk.clone(), origin_bare.clone(), ext_dir.clone()], "")?
+        let _ = eng_git_ok(["config", "user.name", "Vein Shadow Dry-Run"], ext_dir)?
+        let _ = eng_git_ok(["config", "user.email", "shadow@vein.local"], ext_dir)?
+
+        let rev = eng_run("git", ["revert", "--no-commit", c.commit_sha.clone()], ext_dir)?
+        if rev.exit_code == 0 {
+            if !dom.tier1_checks.is_empty() {
+                eng_run_checks(dom.tier1_checks, ext_dir)?.passed
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+    }
+
+    let (next_state, action_label, is_revertable) = vein_core.shadow_failure_action(c.irreversible, dry_run_ok)
+    let updated = vein_core.ChangeBundle {
+        id: c.id.clone(),
+        repo: c.repo.clone(),
+        domain: c.domain.clone(),
+        commit_sha: c.commit_sha.clone(),
+        parent_sha: c.parent_sha.clone(),
+        tree_sha: c.tree_sha.clone(),
+        test_suite_sha: c.test_suite_sha.clone(),
+        irreversible: c.irreversible,
+        entangled: !is_revertable && !c.irreversible,
+        fix_attempts: c.fix_attempts,
+        max_fix_attempts: c.max_fix_attempts,
+        receipt_diverged: c.receipt_diverged,
+        context: c.context.clone(),
+        state: next_state,
+    }
+    try { save_bundle(updated)? } catch { e => fail EngineError.StoreFailed { detail: std.text.show(e) } }
+
+    (
+        ExtractionOutcome {
+            bundle_id: c.id.clone(),
+            reverted: false,
+            revert_commit_sha: "",
+            new_state: next_state,
+            reason: action_label,
+        },
+        is_revertable,
+    )
+}
+
 /// 3. Central Tier-2 Rolling Batch Verifier + Package-Filtered Culprit Bisector (Slice 2)
 pub fn run_tier2_batch(
     origin_bare: str,
@@ -790,12 +974,32 @@ pub fn run_tier2_batch(
     domain_name: str,
     central_runner_id: str,
 ) -> BatchRunOutcome needs { sql.Db, std.sys.Process, std.sys.Fs } fails { EngineError } {
+    run_tier2_batch_mode(origin_bare, scratch_dir, cfg, domain_name, central_runner_id, cfg.shadow_mode)?
+}
+
+pub fn run_tier2_batch_mode(
+    origin_bare: str,
+    scratch_dir: str,
+    cfg: vein_core.TrainConfig,
+    domain_name: str,
+    central_runner_id: str,
+    shadow_mode: bool,
+) -> BatchRunOutcome needs { sql.Db, std.sys.Process, std.sys.Fs } fails { EngineError } {
     let dom = eng_find_domain(cfg, domain_name)?
     let dev_sha = eng_git_ok(["rev-parse", "refs/heads/${cfg.trunk}"], origin_bare)?
-    let cur_lkgr = eng_git_optional(["rev-parse", "--verify", dom.lkgr_ref.clone()], origin_bare)?
+    let lkgr_db = try { get_repo_domain_lkgr(cfg.repo, domain_name)? } catch { _ => "" }
+    let lkgr_git = eng_git_optional(["rev-parse", "--verify", dom.lkgr_ref.clone()], origin_bare)?
+    let cur_lkgr = if !lkgr_db.is_empty() {
+        lkgr_db
+    } else if !shadow_mode {
+        lkgr_git
+    } else {
+        ""
+    }
+    let checks_digest = eng_hash(std.json.encode(dom.tier2_checks))
 
     eng_mkdir_all(scratch_dir)?
-    let probe_dir = "$scratch_dir/probe_${domain_name}_${eng_hash("$origin_bare:$dev_sha")}"
+    let probe_dir = "$scratch_dir/probe_${domain_name}_${eng_hash_slug("$origin_bare:$dev_sha")}"
     eng_rm_rf(probe_dir)
     defer { eng_rm_rf(probe_dir) }
 
@@ -809,6 +1013,10 @@ pub fn run_tier2_batch(
         // Advance refs/lkgr/<domain> in origin_bare and mark pending domain bundles Verified
         let pending = try { list_pending_repo_domain_bundles(cfg.repo, domain_name)? } catch {
             e => fail EngineError.StoreFailed { detail: std.text.show(e) }
+        }
+        if pending.is_empty() && shadow_mode {
+            let seeded = ensure_commit_bundle_for_domain(origin_bare, cfg, domain_name, dev_sha, .Verified)?
+            pending.push(seeded)
         }
         let _ = eng_git_ok(["update-ref", dom.lkgr_ref.clone(), dev_sha.clone()], origin_bare)?
         let any_verdict_diverged = false
@@ -882,6 +1090,19 @@ pub fn run_tier2_batch(
                 }
                 save_receipt(pass_rcp)?
             }
+            save_domain_check_state(DomainCheckState {
+                repo: cfg.repo.clone(),
+                domain: domain_name.clone(),
+                last_checked_sha: dev_sha.clone(),
+                checks_digest,
+                status: "verified",
+                last_action: "lkgr_advanced",
+                failing_bundle_id: "",
+                failing_commit_sha: "",
+                failing_check_name: "",
+                dry_run_revertable: false,
+                failure_log_tail: "",
+            })?
         } catch {
             e => fail EngineError.StoreFailed { detail: std.text.show(e) }
         }
@@ -895,6 +1116,8 @@ pub fn run_tier2_batch(
             culprit_commit_sha: "",
             extraction_action: "lkgr_advanced",
             receipt_diverged: any_verdict_diverged,
+            dry_run_revertable: false,
+            failure_log_tail: "",
         }
     }
 
@@ -902,26 +1125,56 @@ pub fn run_tier2_batch(
     let candidates = try { list_pending_repo_domain_bundles(cfg.repo, domain_name)? } catch {
         e => fail EngineError.StoreFailed { detail: std.text.show(e) }
     }
-    if candidates.is_empty() {
+    let culprit_res = tip_res
+    let culprit = if !candidates.is_empty() {
+        let lo: u64 = 0
+        let hi: u64 = candidates.len() - 1
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let mid_res = eng_probe_tier2_at(probe_dir, candidates[mid].commit_sha, dom)?
+            tier2_runs += 1
+            if !mid_res.passed {
+                hi = mid
+                culprit_res = mid_res
+            } else {
+                lo = mid + 1
+            }
+        }
+        candidates[lo].clone()
+    } else if shadow_mode {
+        // Shadow fallback when no pending domain bundles exist yet (initial check or cross-domain breakage):
+        // Bisect raw git history `cur_lkgr..dev_sha` if a verified ancestor exists, else blame `dev_sha`.
+        let culprit_sha = dev_sha.clone()
+        if !cur_lkgr.is_empty() && cur_lkgr != dev_sha && gh_is_ancestor(origin_bare, cur_lkgr, dev_sha)? {
+            let rev_raw = eng_git_optional(["rev-list", "--first-parent", "--reverse", "$cur_lkgr..$dev_sha"], origin_bare)?
+            let rev_lines = rev_raw.lines()
+            let shas: Vec<str> = []
+            for i in 0..rev_lines.len() {
+                let s = rev_lines[i].trim()
+                if !s.is_empty() { shas.push(s) }
+            }
+            if !shas.is_empty() {
+                let lo: u64 = 0
+                let hi: u64 = shas.len() - 1
+                while lo < hi {
+                    let mid = (lo + hi) / 2
+                    let mid_res = eng_probe_tier2_at(probe_dir, shas[mid], dom)?
+                    tier2_runs += 1
+                    if !mid_res.passed {
+                        hi = mid
+                        culprit_res = mid_res
+                    } else {
+                        lo = mid + 1
+                    }
+                }
+                culprit_sha = shas[lo].clone()
+            }
+        }
+        ensure_commit_bundle_for_domain(origin_bare, cfg, domain_name, culprit_sha, .Admitted)?
+    } else {
         fail EngineError.CheckFailed { detail: "Tier-2 failed on $domain_name with no pending candidate bundles" }
     }
 
-    let lo: u64 = 0
-    let hi: u64 = candidates.len() - 1
-    let culprit_res = tip_res
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        let mid_res = eng_probe_tier2_at(probe_dir, candidates[mid].commit_sha, dom)?
-        tier2_runs += 1
-        if !mid_res.passed {
-            hi = mid
-            culprit_res = mid_res
-        } else {
-            lo = mid + 1
-        }
-    }
-
-    let culprit = candidates[lo]
     let edge_receipts = try { load_receipts(culprit.id)? } catch {
         e => fail EngineError.StoreFailed { detail: std.text.show(e) }
     }
@@ -968,8 +1221,33 @@ pub fn run_tier2_batch(
         e => fail EngineError.StoreFailed { detail: std.text.show(e) }
     }
 
-    // Step 3: Dependency-aware extraction (auto-revert vs fix-forward)
-    let ext = extract_culprit(origin_bare, scratch_dir, cfg, culprit.id, fail_rcp)?
+    // Step 3: Dependency-aware extraction (strict shadow diagnosis vs live auto-revert/fix-forward)
+    let (ext, dry_run_rev) = if shadow_mode {
+        diagnose_shadow_culprit(origin_bare, scratch_dir, cfg, culprit.id, fail_rcp)?
+    } else {
+        let e_out = extract_culprit(origin_bare, scratch_dir, cfg, culprit.id, fail_rcp)?
+        let did_rev = e_out.reverted
+        (e_out, did_rev)
+    }
+
+    try {
+        save_domain_check_state(DomainCheckState {
+            repo: cfg.repo.clone(),
+            domain: domain_name.clone(),
+            last_checked_sha: dev_sha.clone(),
+            checks_digest,
+            status: "failing",
+            last_action: ext.reason.clone(),
+            failing_bundle_id: culprit.id.clone(),
+            failing_commit_sha: culprit.commit_sha.clone(),
+            failing_check_name: culprit_res.failed_name.clone(),
+            dry_run_revertable: dry_run_rev,
+            failure_log_tail: culprit_res.combined_log.clone(),
+        })?
+    } catch {
+        e => fail EngineError.StoreFailed { detail: std.text.show(e) }
+    }
+
     BatchRunOutcome {
         domain: domain_name.clone(),
         passed: false,
@@ -980,6 +1258,8 @@ pub fn run_tier2_batch(
         culprit_commit_sha: culprit.commit_sha.clone(),
         extraction_action: ext.reason,
         receipt_diverged: diverged,
+        dry_run_revertable: dry_run_rev,
+        failure_log_tail: culprit_res.combined_log,
     }
 }
 
@@ -1030,7 +1310,7 @@ pub fn extract_culprit(
 
     // Guard 2: Dry-run git revert + Tier-1 semantic entanglement verification on latest trunk
     eng_mkdir_all(scratch_dir)?
-    let ext_dir = "$scratch_dir/extract_${eng_hash("$origin_bare:${c.id}:${c.commit_sha}")}"
+    let ext_dir = "$scratch_dir/extract_${eng_hash_slug("$origin_bare:${c.id}:${c.commit_sha}")}"
     eng_rm_rf(ext_dir)
     defer { eng_rm_rf(ext_dir) }
 
@@ -1472,57 +1752,224 @@ pub fn run_train_tick(
     let domain_results: Vec<vein_core.TrainTickDomainResult> = []
     let recovery_results: Vec<vein_core.TrainTickRecoveryResult> = []
 
-    // Step -1 (Bidirectional GitHub Inbound Sync): Fetch & ingest direct GitHub pushes BEFORE Tier-2!
+    // Step -1 (GitHub Inbound Sync): Fetch & ingest direct GitHub pushes BEFORE Tier-2!
+    // In strict shadow_mode, sync_repo_bidirectional is strictly read-only against GitHub.
+    if rt.shadow_mode {
+        ensure_shadow_mirror_safe(rt.origin_bare)?
+    }
     if !rt.upstream_remote.trim().is_empty() || !rt.upstream_url.trim().is_empty() {
         let _ = sync_repo_bidirectional(rt)?
     }
 
-    // Step 0 (Reverse Bridge): Poll Doomed update server for any open live crash rollback incidents
-    // BEFORE advancing LKGR so crashing releases are immediately quarantined & auto-reverted!
-    let incidents_synced = sync_doomed_open_incidents(rt)?
+    // Unconfigured / empty repos NEVER run dummy checks or advance LKGR.
+    let repo_unconfigured = rt.unconfigured || rt.config.unconfigured
+    let uncfg_reason = if !rt.unconfigured_reason.trim().is_empty() {
+        rt.unconfigured_reason.clone()
+    } else if !rt.config.unconfigured_reason.trim().is_empty() {
+        rt.config.unconfigured_reason.clone()
+    } else {
+        "no real checks configured"
+    }
+    if repo_unconfigured {
+        let st_label = if uncfg_reason.contains("empty") { "skipped" } else { "unconfigured" }
+        if rt.config.domains.is_empty() {
+            let _ = try {
+                save_domain_check_state(DomainCheckState {
+                    repo: rt.config.repo.clone(),
+                    domain: "default",
+                    last_checked_sha: "",
+                    checks_digest: "",
+                    status: st_label.clone(),
+                    last_action: "skipped_unconfigured",
+                    failing_bundle_id: "",
+                    failing_commit_sha: "",
+                    failing_check_name: "",
+                    dry_run_revertable: false,
+                    failure_log_tail: uncfg_reason.clone(),
+                })?
+            } catch { _ => () }
+            domain_results.push(vein_core.TrainTickDomainResult {
+                repo: rt.config.repo.clone(),
+                domain: "default",
+                ran: false,
+                passed: false,
+                lkgr_sha: "",
+                tier2_runs: 0,
+                culprit_bundle_id: "",
+                culprit_commit_sha: "",
+                action: "skipped_unconfigured",
+                receipt_diverged: false,
+                dry_run_revertable: false,
+                failure_log_tail: uncfg_reason,
+            })
+        } else {
+            for i in 0..rt.config.domains.len() {
+                let dname = rt.config.domains[i].name
+                let _ = try {
+                    save_domain_check_state(DomainCheckState {
+                        repo: rt.config.repo.clone(),
+                        domain: dname.clone(),
+                        last_checked_sha: "",
+                        checks_digest: "",
+                        status: st_label.clone(),
+                        last_action: "skipped_unconfigured",
+                        failing_bundle_id: "",
+                        failing_commit_sha: "",
+                        failing_check_name: "",
+                        dry_run_revertable: false,
+                        failure_log_tail: uncfg_reason.clone(),
+                    })?
+                } catch { _ => () }
+                domain_results.push(vein_core.TrainTickDomainResult {
+                    repo: rt.config.repo.clone(),
+                    domain: dname.clone(),
+                    ran: false,
+                    passed: false,
+                    lkgr_sha: "",
+                    tier2_runs: 0,
+                    culprit_bundle_id: "",
+                    culprit_commit_sha: "",
+                    action: "skipped_unconfigured",
+                    receipt_diverged: false,
+                    dry_run_revertable: false,
+                    failure_log_tail: uncfg_reason.clone(),
+                })
+            }
+        }
+        return vein_core.TrainTickResponse {
+            domains: domain_results,
+            recoveries: recovery_results,
+            incidents_synced: 0,
+            doomed_promoted: false,
+        }
+    }
+
+    // Step 0 (Reverse Bridge): Poll Doomed update server for open live crash rollback incidents
+    // ONLY when not in strict shadow_mode (shadow_mode never auto-reverts trunk).
+    let incidents_synced = if rt.shadow_mode { 0u64 } else { sync_doomed_open_incidents(rt)? }
     let any_lkgr_advanced = false
     let any_failed = false
+    let dev_sha = eng_git_optional(["rev-parse", "--verify", "refs/heads/${rt.config.trunk}"], rt.origin_bare)?
 
     for i in 0..rt.config.domains.len() {
         let dom = rt.config.domains[i]
+        if !vein_core.is_domain_configured(false, dom.tier2_checks) {
+            let _ = try {
+                save_domain_check_state(DomainCheckState {
+                    repo: rt.config.repo.clone(),
+                    domain: dom.name.clone(),
+                    last_checked_sha: dev_sha.clone(),
+                    checks_digest: "",
+                    status: "unconfigured",
+                    last_action: "skipped_unconfigured",
+                    failing_bundle_id: "",
+                    failing_commit_sha: "",
+                    failing_check_name: "",
+                    dry_run_revertable: false,
+                    failure_log_tail: "no tier2_checks configured for domain",
+                })?
+            } catch { _ => () }
+            domain_results.push(vein_core.TrainTickDomainResult {
+                repo: rt.config.repo.clone(),
+                domain: dom.name.clone(),
+                ran: false,
+                passed: false,
+                lkgr_sha: "",
+                tier2_runs: 0,
+                culprit_bundle_id: "",
+                culprit_commit_sha: "",
+                action: "skipped_unconfigured",
+                receipt_diverged: false,
+                dry_run_revertable: false,
+                failure_log_tail: "no tier2_checks configured for domain",
+            })
+            continue
+        }
+
         let pending = try { list_pending_repo_domain_bundles(rt.config.repo, dom.name)? } catch {
             e => fail EngineError.StoreFailed { detail: std.text.show(e) }
         }
         let cur_lkgr = try { get_repo_domain_lkgr(rt.config.repo, dom.name)? } catch {
             e => fail EngineError.StoreFailed { detail: std.text.show(e) }
         }
-        if pending.is_empty() && !cur_lkgr.is_empty() {
+        let checks_digest = eng_hash(std.json.encode(dom.tier2_checks))
+        let prev_state = try { load_domain_check_state(rt.config.repo, dom.name)? } catch { _ => .None }
+
+        let shadow_cached = if rt.shadow_mode {
+            match prev_state {
+                .Some(ps) => !dev_sha.is_empty()
+                    && ps.last_checked_sha == dev_sha
+                    && ps.checks_digest == checks_digest
+                    && (ps.status == "verified" || ps.status == "failing"),
+                .None => false,
+            }
+        } else {
+            false
+        }
+
+        if shadow_cached {
+            let .Some(ps) = prev_state else { continue }
             domain_results.push(vein_core.TrainTickDomainResult {
+                repo: rt.config.repo.clone(),
+                domain: dom.name.clone(),
+                ran: false,
+                passed: ps.status == "verified",
+                lkgr_sha: cur_lkgr,
+                tier2_runs: 0,
+                culprit_bundle_id: ps.failing_bundle_id.clone(),
+                culprit_commit_sha: ps.failing_commit_sha.clone(),
+                action: if ps.status == "verified" { "idle" } else { ps.last_action.clone() },
+                receipt_diverged: false,
+                dry_run_revertable: ps.dry_run_revertable,
+                failure_log_tail: ps.failure_log_tail.clone(),
+            })
+        } else if !rt.shadow_mode && pending.is_empty() && !cur_lkgr.is_empty() {
+            domain_results.push(vein_core.TrainTickDomainResult {
+                repo: rt.config.repo.clone(),
                 domain: dom.name.clone(),
                 ran: false,
                 passed: true,
                 lkgr_sha: cur_lkgr,
                 tier2_runs: 0,
                 culprit_bundle_id: "",
+                culprit_commit_sha: "",
                 action: "idle",
                 receipt_diverged: false,
+                dry_run_revertable: false,
+                failure_log_tail: "",
             })
         } else {
-            let out = run_tier2_batch(rt.origin_bare, rt.scratch_dir, rt.config, dom.name, rt.central_runner_id)?
+            let out = run_tier2_batch_mode(
+                rt.origin_bare,
+                rt.scratch_dir,
+                rt.config,
+                dom.name,
+                rt.central_runner_id,
+                rt.shadow_mode,
+            )?
             if out.passed {
                 any_lkgr_advanced = true
             } else {
                 any_failed = true
             }
             domain_results.push(vein_core.TrainTickDomainResult {
+                repo: rt.config.repo.clone(),
                 domain: out.domain.clone(),
                 ran: true,
                 passed: out.passed,
                 lkgr_sha: out.lkgr_sha.clone(),
                 tier2_runs: out.tier2_runs_executed,
                 culprit_bundle_id: out.culprit_bundle_id.clone(),
+                culprit_commit_sha: out.culprit_commit_sha.clone(),
                 action: out.extraction_action.clone(),
                 receipt_diverged: out.receipt_diverged,
+                dry_run_revertable: out.dry_run_revertable,
+                failure_log_tail: out.failure_log_tail.clone(),
             })
         }
     }
 
-    if !rt.quarantine_agent.is_empty() {
+    if !rt.shadow_mode && !rt.quarantine_agent.is_empty() {
         let q_bundles = try { list_quarantine_bundles()? } catch {
             e => fail EngineError.StoreFailed { detail: std.text.show(e) }
         }
@@ -1539,36 +1986,46 @@ pub fn run_train_tick(
                     detail: rec.detail.clone(),
                 })
                 if rec.final_state == vein_core.BundleState.ReQueued {
-                    let post = run_tier2_batch(rt.origin_bare, rt.scratch_dir, rt.config, qb.domain, rt.central_runner_id)?
+                    let post = run_tier2_batch_mode(
+                        rt.origin_bare,
+                        rt.scratch_dir,
+                        rt.config,
+                        qb.domain,
+                        rt.central_runner_id,
+                        false,
+                    )?
                     if post.passed {
                         any_lkgr_advanced = true
                     } else {
                         any_failed = true
                     }
                     domain_results.push(vein_core.TrainTickDomainResult {
+                        repo: rt.config.repo.clone(),
                         domain: post.domain.clone(),
                         ran: true,
                         passed: post.passed,
                         lkgr_sha: post.lkgr_sha.clone(),
                         tier2_runs: post.tier2_runs_executed,
                         culprit_bundle_id: post.culprit_bundle_id.clone(),
+                        culprit_commit_sha: post.culprit_commit_sha.clone(),
                         action: post.extraction_action.clone(),
                         receipt_diverged: post.receipt_diverged,
+                        dry_run_revertable: post.dry_run_revertable,
+                        failure_log_tail: post.failure_log_tail.clone(),
                     })
                 }
             }
         }
     }
 
-    // Step 2b (Bidirectional GitHub Outbound Push): Push updated refs/lkgr/* and any revert(quarantine) back to GitHub!
-    if !rt.upstream_remote.trim().is_empty() || !rt.upstream_url.trim().is_empty() {
+    // Step 2b (Bidirectional GitHub Outbound Push): ONLY when NOT in strict shadow_mode!
+    if !rt.shadow_mode && (!rt.upstream_remote.trim().is_empty() || !rt.upstream_url.trim().is_empty()) {
         let _ = sync_repo_bidirectional(rt)?
     }
 
-    // Step 3 (Forward Bridge): When central Tier-2 promoted LKGR cleanly with no failures or synced incidents,
-    // promote Doomed's canary -> lkgr channel automatically; if Doomed returns 409 (quarantined), re-sync incidents!
+    // Step 3 (Forward Bridge): ONLY when NOT in strict shadow_mode!
     let doomed_promoted = false
-    if any_lkgr_advanced && !any_failed && incidents_synced == 0 && !rt.doomed_updates_url.trim().is_empty() {
+    if !rt.shadow_mode && any_lkgr_advanced && !any_failed && incidents_synced == 0 && !rt.doomed_updates_url.trim().is_empty() {
         doomed_promoted = promote_doomed_lkgr(rt)?
         if !doomed_promoted {
             incidents_synced += sync_doomed_open_incidents(rt)?

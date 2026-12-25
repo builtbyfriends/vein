@@ -167,6 +167,9 @@ pub struct TrainConfig {
     pub batch_max_commits: u64,
     pub irreversible_paths: Vec<str>,
     pub domains: Vec<DomainConfig>,
+    pub shadow_mode: bool = false,
+    pub unconfigured: bool = false,
+    pub unconfigured_reason: str = "",
 }
 
 @derive(Eq, Show, std.Json)
@@ -209,14 +212,18 @@ pub struct QuarantineHandoff {
 
 @derive(Eq, Show, std.Json)
 pub struct TrainTickDomainResult {
+    pub repo: str = "",
     pub domain: str,
     pub ran: bool,
     pub passed: bool,
     pub lkgr_sha: str,
     pub tier2_runs: u64,
     pub culprit_bundle_id: str,
+    pub culprit_commit_sha: str = "",
     pub action: str,
     pub receipt_diverged: bool,
+    pub dry_run_revertable: bool = false,
+    pub failure_log_tail: str = "",
 }
 
 @derive(Eq, Show, std.Json)
@@ -270,6 +277,13 @@ pub struct DomainStatus {
     pub quarantined_count: u64,
     pub fix_forward_count: u64,
     pub needs_hil_count: u64,
+    pub status: str = "idle",
+    pub last_action: str = "",
+    pub failing_bundle_id: str = "",
+    pub failing_commit_sha: str = "",
+    pub failing_check_name: str = "",
+    pub dry_run_revertable: bool = false,
+    pub failure_log_tail: str = "",
 }
 
 @derive(Eq, Show, std.Json)
@@ -287,6 +301,9 @@ pub struct RepoConfigEntry {
     pub upstream_remote: str = "origin",
     pub config_path: str = "",
     pub is_private: bool = false,
+    pub shadow_mode: bool = false,
+    pub unconfigured: bool = false,
+    pub unconfigured_reason: str = "",
     pub doomed_updates_url: str = "",
     pub doomed_publish_token: str = "",
     pub quarantine_agent: str = "",
@@ -320,6 +337,9 @@ pub struct RepoStatusSummary {
     pub repo: str,
     pub trunk: str,
     pub is_private: bool,
+    pub shadow_mode: bool = false,
+    pub check_status: str = "configured",
+    pub check_status_reason: str = "",
     pub upstream_sha: str,
     pub local_sha: str,
     pub upstream_synced: bool,
