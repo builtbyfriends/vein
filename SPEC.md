@@ -149,7 +149,7 @@ PendingAdmission
 * `vein repos` / `vein sync [--repo OWNER/REPO]` — List the repos of a server, and sync them with GitHub now.
 * `vein guide [topic]` — Manuals for all of these, also as `--json`.
 
-The control plane is a binary of its own: `vein-server [--port 7420] [--db vein.sqlite]`. With `--repos-config FILE` it governs many repos, and its sync with GitHub also writes to their trunks.
+The control plane is a binary of its own: `vein-server [--port 7420] [--db vein.sqlite]`. With `--repos-config FILE` it governs many repos, and its sync with GitHub also writes to their trunks. With `--shadow-mode`, or `shadow_mode` for one repo, it only reads from GitHub and runs the checks.
 
 ---
 
