@@ -76,6 +76,18 @@ pub service VeinApi {
     @http.post(path: "/releases/link")
     @http.body(req)
     fn link_release(req: vein_core.ReleaseLinkRequest) -> vein_core.ReleaseLinkResponse fails { ApiError }
+
+    @http.get(path: "/repos")
+    fn list_repos() -> Vec<vein_core.RepoStatusSummary> fails { ApiError }
+
+    @http.post(path: "/repos/sync")
+    @http.body(req)
+    fn sync_repos(req: vein_core.RepoSyncRequest) -> Vec<vein_core.GitHubSyncResult> fails { ApiError }
+
+    @http.post(path: "/webhooks/github")
+    @http.headers(signature: "X-Hub-Signature-256", event: "X-GitHub-Event")
+    @http.raw_body(raw)
+    fn github_webhook(signature: Option<str>, event: Option<str>, raw: Vec<u8>) -> vein_core.GitHubWebhookResponse fails { ApiError }
 }
 
 priv fn db_err(e: sql.Error) -> ApiError {
@@ -345,6 +357,18 @@ pub layer VeinLive: VeinApi needs { sql.Db } {
             bundle_id: req.bundle_id.clone(),
         }
     }
+
+    fn list_repos() -> Vec<vein_core.RepoStatusSummary> fails { ApiError } {
+        []
+    }
+
+    fn sync_repos(_req: vein_core.RepoSyncRequest) -> Vec<vein_core.GitHubSyncResult> fails { ApiError } {
+        []
+    }
+
+    fn github_webhook(_signature: Option<str>, _event: Option<str>, _raw: Vec<u8>) -> vein_core.GitHubWebhookResponse fails { ApiError } {
+        fail ApiError.BadRequest { detail: "webhooks unavailable in ledger-only mode" }
+    }
 }
 
 /// Live Git + OpenSSH + Tier-2 + Quarantine HTTP API layer wired directly to `engine.blood`.
@@ -441,6 +465,31 @@ pub layer VeinEngineLive(rt: ServerRuntime): VeinApi needs { sql.Db, std.sys.Pro
         }
     }
 
+    fn list_repos() -> Vec<vein_core.RepoStatusSummary> fails { ApiError } {
+        [build_repo_summary(rt)?]
+    }
+
+    fn sync_repos(_req: vein_core.RepoSyncRequest) -> Vec<vein_core.GitHubSyncResult> fails { ApiError } {
+        let r = try { sync_repo_bidirectional(rt)? } catch { e => fail engine_err(e) }
+        [r]
+    }
+
+    fn github_webhook(signature: Option<str>, event: Option<str>, raw: Vec<u8>) -> vein_core.GitHubWebhookResponse fails { ApiError } {
+        let valid = try { verify_github_webhook_sig(rt.github_app_helper, signature, raw.clone())? } catch { e => fail engine_err(e) }
+        if !valid {
+            fail ApiError.Forbidden { detail: "invalid or missing X-Hub-Signature-256 webhook signature" }
+        }
+        let ev = (event ?? "push").clone()
+        let s = try { sync_repo_bidirectional(rt)? } catch { e => fail engine_err(e) }
+        vein_core.GitHubWebhookResponse {
+            accepted: true,
+            repo: rt.config.repo.clone(),
+            event: ev,
+            action: s.action,
+            ingested_count: s.ingested_count,
+        }
+    }
+
     fn transition_quarantine(id: str, req: vein_core.TransitionRequest) -> vein_core.ChangeBundle fails { ApiError } {
         let maybe_b = try { load_bundle(id)? } catch { e => fail db_err(e) }
         let .Some(b) = maybe_b else { fail ApiError.NotFound { detail: "bundle not found: $id" } }
@@ -466,5 +515,308 @@ pub layer VeinEngineLive(rt: ServerRuntime): VeinApi needs { sql.Db, std.sys.Pro
         }
         try { save_bundle(updated)? } catch { e => fail db_err(e) }
         updated
+    }
+}
+
+priv fn build_repo_summary(
+    rt: ServerRuntime,
+) -> vein_core.RepoStatusSummary needs { sql.Db, std.sys.Process } fails { ApiError } {
+    let domains = try { build_repo_domain_statuses(rt.config.repo, rt.config)? } catch { e => fail db_err(e) }
+    let local_sha = try { eng_git_optional(["rev-parse", "--verify", "refs/heads/${rt.config.trunk}"], rt.origin_bare)? } catch { _ => "" }
+    let sync_opt = try { load_repo_sync_state(rt.config.repo)? } catch { _ => .None }
+    let (up_sha, synced, last_err) = match sync_opt {
+        .Some((u, _, s, err)) => (u, s, err),
+        .None => ("", false, ""),
+    }
+    vein_core.RepoStatusSummary {
+        repo: rt.config.repo.clone(),
+        trunk: rt.config.trunk.clone(),
+        is_private: rt.is_private,
+        upstream_sha: up_sha,
+        local_sha,
+        upstream_synced: synced,
+        last_sync_error: last_err,
+        domains,
+    }
+}
+
+priv fn find_repo_runtime(multi: MultiRepoRuntime, repo_name: str) -> Option<ServerRuntime> {
+    let needle = repo_name.trim()
+    for i in 0..multi.repos.len() {
+        if multi.repos[i].config.repo == needle {
+            return .Some(multi.repos[i].clone())
+        }
+    }
+    if needle.is_empty() && multi.repos.len() == 1 {
+        return .Some(multi.repos[0].clone())
+    }
+    .None
+}
+
+/// Multi-repo live HTTP API layer governing any number of public & private repositories under one server.
+pub layer VeinMultiRepoLive(multi: MultiRepoRuntime): VeinApi needs { sql.Db, std.sys.Process, std.sys.Fs } {
+    fn health() -> HealthResponse {
+        HealthResponse { status: "ok", engine: "vein-multi-repo-live" }
+    }
+
+    fn status() -> vein_core.TrainStatus fails { ApiError } {
+        try { build_train_status()? } catch { e => fail db_err(e) }
+    }
+
+    fn land(req: vein_core.LandRequest) -> vein_core.LandResponse fails { ApiError } {
+        let .Some(rt) = find_repo_runtime(multi, req.bundle.repo) else {
+            fail ApiError.NotFound { detail: "unregistered repository: ${req.bundle.repo}" }
+        }
+        try { land_git_bundle_to_remote(rt, req)? } catch { e => fail engine_err(e) }
+    }
+
+    fn get_bundle(id: str) -> vein_core.BundleDetail fails { ApiError } {
+        let maybe_b = try { load_bundle(id)? } catch { e => fail db_err(e) }
+        let .Some(b) = maybe_b else { fail ApiError.NotFound { detail: "bundle not found: $id" } }
+        let receipts = try { load_receipts(id)? } catch { e => fail db_err(e) }
+        vein_core.BundleDetail { bundle: b, receipts }
+    }
+
+    fn submit_receipt(receipt: vein_core.CheckReceipt) -> ReceiptAck fails { ApiError } {
+        let maybe_b = try { load_bundle(receipt.bundle_id)? } catch { e => fail db_err(e) }
+        match maybe_b {
+            .Some(b) => {
+                match find_repo_runtime(multi, b.repo) {
+                    .Some(rt) => {
+                        if !rt.allowed_signers.is_empty() {
+                            let valid = try { verify_ssh_receipt(receipt, rt.allowed_signers)? } catch { e => fail engine_err(e) }
+                            if !valid {
+                                fail ApiError.Forbidden { detail: "invalid SSH signature on receipt ${receipt.id}" }
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        try { save_receipt(receipt)? } catch { e => fail db_err(e) }
+        ReceiptAck { accepted: true, receipt_id: receipt.id.clone() }
+    }
+
+    fn record_batch(req: vein_core.BatchVerifyRequest) -> vein_core.BatchVerifyResponse fails { ApiError } {
+        if req.central_receipt.trust_tier != vein_core.TrustTier.CentralTrusted {
+            fail ApiError.Forbidden { detail: "only CentralTrusted receipts may adjudicate Tier-2 batches or advance lkgr" }
+        }
+        try { save_receipt(req.central_receipt)? } catch { e => fail db_err(e) }
+        if req.passed {
+            let new_lkgr = try { mark_domain_verified(req.domain, req.up_to_bundle_id)? } catch { e => fail db_err(e) }
+            if new_lkgr.is_empty() {
+                fail ApiError.NotFound { detail: "target bundle not found: ${req.up_to_bundle_id}" }
+            }
+            return vein_core.BatchVerifyResponse {
+                domain: req.domain.clone(),
+                lkgr_sha: new_lkgr,
+                action: "lkgr_advanced",
+                affected_bundle_id: req.up_to_bundle_id.clone(),
+                receipt_diverged: false,
+            }
+        }
+        let maybe_c = try { load_bundle(req.culprit_bundle_id)? } catch { e => fail db_err(e) }
+        let .Some(c) = maybe_c else { fail ApiError.NotFound { detail: "culprit bundle not found: ${req.culprit_bundle_id}" } }
+        let .Some(rt) = find_repo_runtime(multi, c.repo) else { fail ApiError.NotFound { detail: "unregistered repo: ${c.repo}" } }
+        let ext = try { extract_culprit(rt.origin_bare, rt.scratch_dir, rt.config, req.culprit_bundle_id, req.central_receipt)? } catch {
+            e => fail engine_err(e)
+        }
+        let cur_lkgr = try { get_repo_domain_lkgr(c.repo, req.domain)? } catch { e => fail db_err(e) }
+        vein_core.BatchVerifyResponse {
+            domain: req.domain.clone(),
+            lkgr_sha: cur_lkgr,
+            action: ext.reason,
+            affected_bundle_id: ext.bundle_id,
+            receipt_diverged: true,
+        }
+    }
+
+    fn tick() -> vein_core.TrainTickResponse fails { ApiError } {
+        let all_domains: Vec<vein_core.TrainTickDomainResult> = []
+        let all_recoveries: Vec<vein_core.TrainTickRecoveryResult> = []
+        let total_incidents: u64 = 0
+        let any_promoted = false
+        for i in 0..multi.repos.len() {
+            let rep = try { run_train_tick(multi.repos[i])? } catch { e => fail engine_err(e) }
+            for j in 0..rep.domains.len() {
+                all_domains.push(rep.domains[j].clone())
+            }
+            for j in 0..rep.recoveries.len() {
+                all_recoveries.push(rep.recoveries[j].clone())
+            }
+            total_incidents += rep.incidents_synced
+            if rep.doomed_promoted { any_promoted = true }
+        }
+        vein_core.TrainTickResponse {
+            domains: all_domains,
+            recoveries: all_recoveries,
+            incidents_synced: total_incidents,
+            doomed_promoted: any_promoted,
+        }
+    }
+
+    fn list_quarantine() -> Vec<vein_core.ChangeBundle> fails { ApiError } {
+        try { list_quarantine_bundles()? } catch { e => fail db_err(e) }
+    }
+
+    fn get_handoff(id: str) -> vein_core.QuarantineHandoff fails { ApiError } {
+        let maybe_b = try { load_bundle(id)? } catch { e => fail db_err(e) }
+        let .Some(b) = maybe_b else { fail ApiError.NotFound { detail: "bundle not found: $id" } }
+        let .Some(rt) = find_repo_runtime(multi, b.repo) else { fail ApiError.NotFound { detail: "unregistered repo: ${b.repo}" } }
+        try { prepare_quarantine_handoff(rt.origin_bare, rt.scratch_dir, id)? } catch { e => fail engine_err(e) }
+    }
+
+    fn ingest_doomed_incident(req: vein_core.DoomedIncidentIngestRequest) -> vein_core.IncidentIngestResponse fails { ApiError } {
+        let maybe_b = try { load_bundle(req.bundle_id)? } catch { e => fail db_err(e) }
+        let .Some(b) = maybe_b else { fail ApiError.NotFound { detail: "bundle not found: ${req.bundle_id}" } }
+        let .Some(rt) = find_repo_runtime(multi, b.repo) else { fail ApiError.NotFound { detail: "unregistered repo: ${b.repo}" } }
+        try { ingest_doomed_incident_live(rt, req)? } catch { e => fail engine_err(e) }
+    }
+
+    fn link_release(req: vein_core.ReleaseLinkRequest) -> vein_core.ReleaseLinkResponse fails { ApiError } {
+        if req.app.trim().is_empty() || req.version <= 0 || req.bundle_id.trim().is_empty() {
+            fail ApiError.BadRequest { detail: "link_release requires app, positive version, and bundle_id" }
+        }
+        try { save_release_bundle(req.app, req.version, req.bundle_id)? } catch { e => fail db_err(e) }
+        vein_core.ReleaseLinkResponse { linked: true, app: req.app.clone(), version: req.version, bundle_id: req.bundle_id.clone() }
+    }
+
+    fn list_repos() -> Vec<vein_core.RepoStatusSummary> fails { ApiError } {
+        let out: Vec<vein_core.RepoStatusSummary> = []
+        for i in 0..multi.repos.len() {
+            out.push(build_repo_summary(multi.repos[i])?)
+        }
+        out
+    }
+
+    fn sync_repos(req: vein_core.RepoSyncRequest) -> Vec<vein_core.GitHubSyncResult> fails { ApiError } {
+        if !req.repo.trim().is_empty() {
+            let .Some(rt) = find_repo_runtime(multi, req.repo) else {
+                fail ApiError.NotFound { detail: "unregistered repository: ${req.repo}" }
+            }
+            let r = try { sync_repo_bidirectional(rt)? } catch { e => fail engine_err(e) }
+            return [r]
+        }
+        let out: Vec<vein_core.GitHubSyncResult> = []
+        for i in 0..multi.repos.len() {
+            let r = try { sync_repo_bidirectional(multi.repos[i])? } catch { e => fail engine_err(e) }
+            out.push(r)
+        }
+        out
+    }
+
+    fn github_webhook(signature: Option<str>, event: Option<str>, raw: Vec<u8>) -> vein_core.GitHubWebhookResponse fails { ApiError } {
+        let valid = try { verify_github_webhook_sig(multi.github_app_helper, signature, raw.clone())? } catch { e => fail engine_err(e) }
+        if !valid {
+            fail ApiError.Forbidden { detail: "invalid or missing X-Hub-Signature-256 webhook signature" }
+        }
+        let ev = (event ?? "push").clone()
+        let repo_name = parse_github_webhook_repo(raw)
+        let .Some(rt) = find_repo_runtime(multi, repo_name) else {
+            return vein_core.GitHubWebhookResponse {
+                accepted: true,
+                repo: repo_name,
+                event: ev,
+                action: "ignored_unregistered_repo",
+                ingested_count: 0,
+            }
+        }
+        let s = try { sync_repo_bidirectional(rt)? } catch { e => fail engine_err(e) }
+        vein_core.GitHubWebhookResponse {
+            accepted: true,
+            repo: rt.config.repo.clone(),
+            event: ev,
+            action: s.action,
+            ingested_count: s.ingested_count,
+        }
+    }
+
+    fn transition_quarantine(id: str, req: vein_core.TransitionRequest) -> vein_core.ChangeBundle fails { ApiError } {
+        let maybe_b = try { load_bundle(id)? } catch { e => fail db_err(e) }
+        let .Some(b) = maybe_b else { fail ApiError.NotFound { detail: "bundle not found: $id" } }
+        let next = vein_core.apply_quarantine_action(b.state, b.fix_attempts, b.max_fix_attempts, req.action)
+        let .Some((next_state, next_attempts)) = next else {
+            fail ApiError.Conflict { detail: "illegal quarantine transition from ${vein_core.bundle_state_to_str(b.state)}" }
+        }
+        let updated = vein_core.ChangeBundle {
+            id: b.id.clone(),
+            repo: b.repo.clone(),
+            domain: b.domain.clone(),
+            commit_sha: b.commit_sha.clone(),
+            parent_sha: b.parent_sha.clone(),
+            tree_sha: b.tree_sha.clone(),
+            test_suite_sha: b.test_suite_sha.clone(),
+            irreversible: b.irreversible,
+            entangled: b.entangled,
+            fix_attempts: next_attempts,
+            max_fix_attempts: b.max_fix_attempts,
+            receipt_diverged: b.receipt_diverged,
+            context: b.context.clone(),
+            state: next_state,
+        }
+        try { save_bundle(updated)? } catch { e => fail db_err(e) }
+        updated
+    }
+}
+
+priv fn extract_bearer_token(header_val: str) -> str {
+    let trimmed = header_val.trim()
+    if trimmed.starts_with("Bearer ") || trimmed.starts_with("bearer ") {
+        return trimmed[7..trimmed.len()].trim()
+    }
+    ""
+}
+
+/// Private-repo auth middleware backed by the Build With Friends GitHub App (`github-app.ts verify-user-token`).
+/// Leaves `/health` and HMAC-verified `/webhooks/github` reachable while protecting private repo state & diffs.
+pub layer VeinAuthGate(multi: MultiRepoRuntime): http.App needs { http.App, std.sys.Process, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !multi.require_auth {
+            return http.App.handle(mut req)
+        }
+        if req.pattern == "/health" || req.pattern == "/webhooks/github" {
+            return http.App.handle(mut req)
+        }
+        let auth_hdr = req.header("authorization")
+        let .Some(raw_hdr) = auth_hdr else {
+            return http.Response {
+                status: 401u16,
+                content_type: "application/json",
+                headers: "WWW-Authenticate: Bearer realm=\"vein\"\r\n",
+                body: http.Body.Text("{\"error\":\"authorization_required\",\"message\":\"Provide Authorization: Bearer <github-token>\"}"),
+            }
+        }
+        let tok = extract_bearer_token(raw_hdr)
+        if tok.is_empty() {
+            return http.Response {
+                status: 401u16,
+                content_type: "application/json",
+                headers: "WWW-Authenticate: Bearer realm=\"vein\"\r\n",
+                body: http.Body.Text("{\"error\":\"invalid_authorization_header\",\"message\":\"Expected Authorization: Bearer <token>\"}"),
+            }
+        }
+        if !multi.static_token.trim().is_empty() && tok == multi.static_token.trim() {
+            return http.App.handle(mut req)
+        }
+        if !multi.github_app_helper.trim().is_empty() {
+            let vfy = try { eng_run(multi.github_app_helper.clone(), ["verify-user-token", tok], "")? } catch {
+                _ => ProcOut { exit_code: 1, elapsed_ms: 0, stdout: "", stderr: "" }
+            }
+            if vfy.exit_code == 0 {
+                return http.App.handle(mut req)
+            }
+        }
+        http.Response {
+            status: 403u16,
+            content_type: "application/json",
+            headers: "",
+            body: http.Body.Text("{\"error\":\"forbidden\",\"message\":\"Bearer token is not authorized for private Vein repos\"}"),
+        }
     }
 }

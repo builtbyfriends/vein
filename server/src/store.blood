@@ -66,6 +66,15 @@ priv struct IdRow {
     id: str,
 }
 
+@derive(sql.Row)
+priv struct RepoSyncRow {
+    repo: str,
+    upstream_sha: str,
+    local_sha: str,
+    synced: i64,
+    last_error: str,
+}
+
 priv fn row_to_bundle(r: BundleRow) -> vein_core.ChangeBundle {
     let st = vein_core.bundle_state_from_str(r.state) ?? vein_core.BundleState.PendingAdmission
     vein_core.ChangeBundle {
@@ -177,6 +186,13 @@ CREATE TABLE IF NOT EXISTS ingested_incidents (
     incident_id TEXT PRIMARY KEY,
     bundle_id TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS repo_sync_state (
+    repo TEXT PRIMARY KEY,
+    upstream_sha TEXT NOT NULL,
+    local_sha TEXT NOT NULL,
+    synced INTEGER NOT NULL,
+    last_error TEXT NOT NULL
+);
 """)?
 }
 
@@ -270,6 +286,114 @@ pub fn mark_incident_ingested(incident_id: str, bundle_id: str) needs { sql.Db }
 INSERT OR REPLACE INTO ingested_incidents (incident_id, bundle_id)
 VALUES ($incident_id, $bundle_id)
 """.exec()?
+}
+
+pub fn save_repo_sync_state(
+    repo: str,
+    upstream_sha: str,
+    local_sha: str,
+    synced: bool,
+    last_error: str,
+) needs { sql.Db } fails { sql.Error } {
+    let s_i: i64 = if synced { 1 } else { 0 }
+    let _ = sql"""
+INSERT OR REPLACE INTO repo_sync_state (repo, upstream_sha, local_sha, synced, last_error)
+VALUES ($repo, $upstream_sha, $local_sha, $s_i, $last_error)
+""".exec()?
+}
+
+pub fn load_repo_sync_state(repo: str) -> Option<(str, str, bool, str)> needs { sql.Db } fails { sql.Error } {
+    let row = sql"""
+SELECT repo, upstream_sha, local_sha, synced, last_error
+FROM repo_sync_state WHERE repo = $repo
+""".query_opt<RepoSyncRow>()?
+    match row {
+        .Some(r) => .Some((r.upstream_sha.clone(), r.local_sha.clone(), r.synced != 0, r.last_error.clone())),
+        .None => .None,
+    }
+}
+
+pub fn list_pending_repo_domain_bundles(repo: str, domain: str) -> Vec<vein_core.ChangeBundle> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+SELECT id, repo, domain, commit_sha, parent_sha, tree_sha, test_suite_sha,
+       irreversible, entangled, fix_attempts, max_fix_attempts, receipt_diverged,
+       ctx_source, ctx_thread_id, ctx_intent, ctx_transcript_digest, ctx_transcript_preview,
+       ctx_author, ctx_agent, state
+FROM bundles
+WHERE repo = $repo AND domain = $domain AND state IN ('admitted', 're_queued', 'fix_forward')
+ORDER BY seq ASC
+""".query_as<BundleRow>()?
+    let out: Vec<vein_core.ChangeBundle> = []
+    for i in 0..rows.len() {
+        out.push(row_to_bundle(rows[i]))
+    }
+    out
+}
+
+pub fn find_bundle_by_commit_sha(repo: str, commit_sha: str) -> Option<vein_core.ChangeBundle> needs { sql.Db } fails { sql.Error } {
+    let row = sql"""
+SELECT id, repo, domain, commit_sha, parent_sha, tree_sha, test_suite_sha,
+       irreversible, entangled, fix_attempts, max_fix_attempts, receipt_diverged,
+       ctx_source, ctx_thread_id, ctx_intent, ctx_transcript_digest, ctx_transcript_preview,
+       ctx_author, ctx_agent, state
+FROM bundles WHERE repo = $repo AND commit_sha = $commit_sha
+ORDER BY seq DESC LIMIT 1
+""".query_opt<BundleRow>()?
+    match row {
+        .Some(r) => .Some(row_to_bundle(r)),
+        .None => .None,
+    }
+}
+
+pub fn update_bundle_commit_sha(
+    bundle_id: str,
+    new_commit_sha: str,
+    new_parent_sha: str,
+    new_tree_sha: str,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+UPDATE bundles SET commit_sha = $new_commit_sha, parent_sha = $new_parent_sha, tree_sha = $new_tree_sha
+WHERE id = $bundle_id
+""".exec()?
+}
+
+pub fn set_repo_domain_lkgr(repo: str, domain: str, sha: str) needs { sql.Db } fails { sql.Error } {
+    let key = "$repo::$domain"
+    let _ = sql"INSERT OR REPLACE INTO domain_lkgr (domain, lkgr_sha) VALUES ($key, $sha)".exec()?
+    let _ = sql"INSERT OR REPLACE INTO domain_lkgr (domain, lkgr_sha) VALUES ($domain, $sha)".exec()?
+}
+
+pub fn get_repo_domain_lkgr(repo: str, domain: str) -> str needs { sql.Db } fails { sql.Error } {
+    let key = "$repo::$domain"
+    let row = sql"SELECT domain, lkgr_sha FROM domain_lkgr WHERE domain = $key".query_opt<DomainLkgrRow>()?
+    match row {
+        .Some(r) => r.lkgr_sha.clone(),
+        .None => get_domain_lkgr(domain)?,
+    }
+}
+
+pub fn build_repo_domain_statuses(
+    repo: str,
+    cfg: vein_core.TrainConfig,
+) -> Vec<vein_core.DomainStatus> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<vein_core.DomainStatus> = []
+    for i in 0..cfg.domains.len() {
+        let d = cfg.domains[i].name
+        let lkgr = get_repo_domain_lkgr(repo, d)?
+        let pending = sql"SELECT count(*) FROM bundles WHERE repo = $repo AND domain = $d AND state IN ('admitted', 're_queued')".scalar<i64>()?
+        let quar = sql"SELECT count(*) FROM bundles WHERE repo = $repo AND domain = $d AND state IN ('quarantined', 'fixing')".scalar<i64>()?
+        let ff = sql"SELECT count(*) FROM bundles WHERE repo = $repo AND domain = $d AND state = 'fix_forward'".scalar<i64>()?
+        let hil = sql"SELECT count(*) FROM bundles WHERE repo = $repo AND domain = $d AND state = 'needs_hil'".scalar<i64>()?
+        out.push(vein_core.DomainStatus {
+            domain: d.clone(),
+            lkgr_sha: lkgr,
+            pending_count: pending.to_u64(),
+            quarantined_count: quar.to_u64(),
+            fix_forward_count: ff.to_u64(),
+            needs_hil_count: hil.to_u64(),
+        })
+    }
+    out
 }
 
 pub fn load_bundle(id: str) -> Option<vein_core.ChangeBundle> needs { sql.Db } fails { sql.Error } {
