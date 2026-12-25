@@ -8,9 +8,9 @@ See [`SPEC.md`](SPEC.md) for the full architecture, formal invariants, HTTP prot
 
 * [`core/`](core/) (`vein_core`) — Zero-capability (`caps: []`) domain types (`ChangeBundle`, `CheckReceipt`, `TrainConfig`), pure admission/divergence/extraction policy, and an exhaustive **`pkg/verify` formal model** proving all 6 safety invariants across every reachable state.
 * [`server/`](server/) (`vein_server`) — `@derive(http.Api)` control plane backed by Blood's native **`bsqlite`** (`sql.sqlite`), testable in-memory with `http.Call.Loopback` + `sql.sqlite.Memory`.
-* [`cli/`](cli/) (`vein_cli`) — Edge CLI shim (`check`, `land`, `status`, `tick`, `incident`, `release`, `quarantine`, `hil`, and the self-teaching `guide`) that snapshots Git + `test_suite_sha`, captures Layer-0 conversation context, runs required Tier-1 checks on local/agent compute, signs receipts (OpenSSH `ssh-keygen -Y sign` or dev tag), and submits to the control plane.
+* [`cli/`](cli/) (`vein_cli`) — Edge CLI shim (`check`, `land`, `status`, `tick`, `incident`, `release`, `repos`, `sync`, `quarantine`, `hil`, and the self-teaching `guide`) that snapshots Git + `test_suite_sha`, captures Layer-0 conversation context, runs required Tier-1 checks on local/agent compute, signs receipts (OpenSSH `ssh-keygen -Y sign` or dev tag), and submits to the control plane.
 * [`app/`](app/) — The place where people and agents use Vein: a Doomed app with an inbox of decisions, and the hub in front of each repo's `vein-server`. Written in TypeScript.
-* [`harness/`](harness/) (`vein_harness`) — End-to-end Git + OpenSSH acceptance suite (`S1`–`S21`), outcome verifiers, and the `vein-sim` burst simulator & real Git history replayer (`SIM1`–`SIM2`).
+* [`harness/`](harness/) (`vein_harness`) — End-to-end Git + OpenSSH acceptance suite (`S1`–`S26`), outcome verifiers, and the `vein-sim` burst simulator & real Git history replayer (`SIM1`–`SIM2`).
 * [`examples/bwf.train.json`](examples/bwf.train.json) — Concrete two-domain (`services` + `desktop`) config tuned to BWF's measured commit throughput.
 
 ## Quickstart
@@ -19,7 +19,7 @@ Requires **Blood `v0.0.19`** (`export PATH="$HOME/.blood/bin:$PATH"`):
 
 ```sh
 # Run all unit tests, exhaustive pkg/verify model checks, loopback HTTP+SQLite tests,
-# end-to-end acceptance specs (S1-S21), and simulator checks (SIM1-SIM2)
+# end-to-end acceptance specs (S1-S26), and simulator checks (SIM1-SIM2)
 blood test
 
 # Typecheck workspace
