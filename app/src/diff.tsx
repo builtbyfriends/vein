@@ -81,7 +81,7 @@ export const Diff = feature("diff", {
             <Scroll label="Changed files" height="fill" width="fill" gap="none" onScroll={onScroll(tops)}>
               <Stack gap="md" minHeight={y + 40}>
                 {cards.map(({ file, props }) => <FileCard key={cardId(file.path)} {...props} />)}
-                {cards.length === 0 && <Text color="muted">{change.diff ? "No files to show" : "The hub has no diff for this change."}</Text>}
+                {cards.length === 0 && <Text color="muted">{change.diff ? "No files to show" : change.unread ? "Opening…" : "The hub has no diff for this change."}</Text>}
               </Stack>
             </Scroll>
           </Stack>

@@ -24,7 +24,7 @@ export function historyItems(db: Db, { state, actions }: Routing): MenuItem[] {
     const title = db.tasks.get(path.replace("/tasks/", ""))?.title;
     return title && `Task: ${title}`;
   };
-  const nameOf = (path: string) => db.changes.get(openChange(path)?.id ?? "")?.title ?? taskNamed(path) ?? { "/": "Inbox", "/tasks": "Tasks", "/changes": "Reviews", "/agents": "Agents" }[path] ?? path.replace("/code/", "");
+  const nameOf = (path: string) => db.changes.get(openChange(path)?.id ?? "")?.title ?? taskNamed(path) ?? { "/": "Timeline", "/inbox": "Inbox", "/tasks": "Tasks", "/agents": "Agents" }[path] ?? path.replace("/code/", "");
   // The tabs of a change are one page here.
   const pageOf = (path: string) => openChange(path)?.id ?? path;
   return seen
@@ -33,10 +33,8 @@ export function historyItems(db: Db, { state, actions }: Routing): MenuItem[] {
     .map((path) => ({ id: path, icon: openChange(path) ? "change" : "page", label: clipped(nameOf(path), 38), onSelect: () => actions.push({ path }) }));
 }
 
-export function repoItems(db: Db, { state, actions }: Reviewing): MenuItem[] {
-  const item = (repo: string, label: string): MenuItem => ({ id: repo || "all", icon: "folder", label, checked: state.repo === repo, onSelect: () => actions.pickRepo({ repo }) });
-  return grouped([item("", "All repositories")], db.repos.all().map(({ id }) => item(id, id)));
-}
+export const repoItems = (db: Db, { actions }: Reviewing, shown: string): MenuItem[] =>
+  db.repos.all().map(({ id }) => ({ id, icon: "folder", label: id, checked: id === shown, onSelect: () => actions.pickRepo({ repo: id }) }));
 
 /** The tasks that a change can belong to. */
 export function taskItems(change: Change, db: Db, { actions }: Reviewing): MenuItem[] {
@@ -92,7 +90,7 @@ export function changeItems(change: Change, db: Db, review: Reviewing, router: R
       { id: "task", icon: "board", label: taskId ? "Open the task" : "Create a task", onSelect: taskId ? go(`/tasks/${taskId}`) : () => actions.makeTask({ changeId: id }) },
       approval && { id: "merge", icon: "change", label: "Squash & merge", onSelect: () => actions.answer({ decisionId: approval.id, choice: 0 }) },
       parked && { id: "back", icon: "change", label: "Send back to be fixed", onSelect: () => actions.unpark({ id, drop: false }) },
-      stuck && { id: "inbox", icon: "inbox", label: "Answer in the inbox", onSelect: go("/") },
+      stuck && { id: "inbox", icon: "inbox", label: "Answer in the inbox", onSelect: go("/inbox") },
     ],
     copyItems(change, db, review),
     [{ id: "star", icon: "star", label: state.stars.includes(id) ? "Remove from favorites" : "Favorite", onSelect: () => actions.star({ id }) }],

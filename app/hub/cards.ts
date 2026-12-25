@@ -23,7 +23,10 @@ const need = <T>(row: T | undefined, what: string): T => {
   if (!row) throw new Refused(404, `There is no ${what}`);
   return row;
 };
-const changeOf = (hub: Hub, id: string) => need(hub.row("changes", id), `change ${id}`);
+function changeOf(hub: Hub, id: string) {
+  hub.codeIsRead(id);
+  return need(hub.row("changes", id), `change ${id}`);
+}
 const open = (hub: Hub, path: string, label = "Open in Vein"): Act => ({ label, does: "open", what: `${hub.config.url}${path}` });
 const say = (label: string, what: string, main = false): Act => ({ label, does: "say", what, main });
 
@@ -83,7 +86,7 @@ function files(change: Change): Block {
   return { kind: "files", change: change.id, items: all.slice(0, MAX_FILES).map(({ path, added, removed, isNew, isGone }) => ({ path, added, removed, isNew, isGone })), more: Math.max(0, change.files - Math.min(all.length, MAX_FILES)) };
 }
 
-const decide = (hub: Hub): Block => ({ kind: "acts", items: [{ ...open(hub, "/", "Decide in Vein"), main: true }] });
+const decide = (hub: Hub): Block => ({ kind: "acts", items: [{ ...open(hub, "/inbox", "Decide in Vein"), main: true }] });
 
 /**
  * A card can't answer for the person: whatever it sends has the agent's key, and the agent has that too.
@@ -98,7 +101,7 @@ function question(hub: Hub, { id, kind, question, context, options, recommended,
     answer: status === "answered" ? line(answer, note !== answer && note) : status === "withdrawn" ? "No longer open" : "",
     options: options.map(({ label, consequence }) => ({ label, consequence, act: isOpen && kind === "question" ? say(label, `My answer to “${question}” (${id}): ${label}`) : undefined })),
   };
-  return isOpen ? kind === "question" ? [block, { kind: "acts", items: [open(hub, "/", "Answer in Vein")] }] : [decide(hub), block] : [block];
+  return isOpen ? kind === "question" ? [block, { kind: "acts", items: [open(hub, "/inbox", "Answer in Vein")] }] : [decide(hub), block] : [block];
 }
 
 const filled = (block: Block) => !(block.kind === "rows" || block.kind === "files") || block.items.length > 0;
@@ -125,7 +128,7 @@ export function questionCard(hub: Hub, id: string): Card {
     title: `A question from ${decision.agent || "Vein"}`,
     detail: decision.repo,
     look: isOpen ? { label: "Needs you", tone: "warning", shape: "alert" } : decision.status === "answered" ? good("Answered") : { label: "Closed", tone: "muted", shape: "off" },
-    link: hub.config.url,
+    link: `${hub.config.url}/inbox`,
     blocks: question(hub, decision),
     again: { name: "show_question", arguments: { question: id } },
     live: isOpen,
@@ -143,12 +146,12 @@ export function workCard(hub: Hub, repo?: string): Card {
     rows("Needs you", questions.map((one) => questionRow(hub, one))),
     rows("In progress", moving.map((one) => changeRow(hub, one))),
     rows("Tasks", tasks.map((one) => taskRow(hub, one))),
-    rows("Landed", changes.filter(({ state }) => state === "verified").slice(0, 5).map((one) => changeRow(hub, one))),
+    rows("Landed", changes.filter(({ state }) => state === "verified" || state === "merged").slice(0, 5).map((one) => changeRow(hub, one))),
   ].filter(filled);
   return {
     title: repo ? `Work in ${repo}` : "Work in every repo",
     detail: line(count(questions.length, "decision"), count(moving.length, "open change"), count(tasks.length, "task")),
-    link: `${hub.config.url}/changes`,
+    link: hub.config.url,
     blocks: blocks.length > 0 ? blocks : [{ kind: "text", text: "Nothing is going on here." }],
     again: { name: "show_work", arguments: repo ? { repo } : {} },
     live: true,

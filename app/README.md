@@ -6,6 +6,7 @@ A place for repositories where agents do the work, and a person only comes in wh
 | --- | --- |
 | Pull requests | Changes go straight to trunk, and Vein takes out the ones that break it |
 | Reviews | Read any change: its overview, a guide by the agent that made it, the diff, and a chat with the agent. A change only waits for you if it can't be undone, if agents couldn't fix it, or if they ask you |
+| The network graph | The first screen: what waits for you, and everything that started, was pushed and got to trunk, as lines that leave trunk and come back. It reads Git too, so it also has what didn't land through Vein |
 | Issues | Tasks, which one agent at a time claims |
 | Notifications | The inbox |
 

@@ -1,5 +1,5 @@
 // The frame of a change: where it is, its three pages, and what someone can do with it.
-import { Banner, Icon, Menu, Press, Stack, Text, feature } from "doomed";
+import { Banner, Icon, Menu, Press, Stack, Text, feature, text } from "doomed";
 import { Talk } from "./agent";
 import { ChangeIcon, Count, MenuTool, Pill, Tool } from "./components/bits";
 import { Column, Nothing, Page } from "./components/frame";
@@ -16,8 +16,20 @@ import { sync } from "./sync";
 export const Change = feature("change", {
   sync,
   uses: { Router, Review },
-  state: {},
+  state: { asked: text() },
   actions: {},
+  timers: {
+    /** The hub reads the code of a change from Git once someone opens it. */
+    read: {
+      every: (_s, db) => (db?.changes.all().some(({ unread }) => unread) ? 250 : null),
+      run: (s, { db, mutate, uses }) => {
+        const id = openChange(uses.Router.state.path)?.id ?? "";
+        if (s.asked === id) return;
+        s.asked = id;
+        if (db.changes.get(id)?.unread) mutate.openChange({ id });
+      },
+    },
+  },
   view: (_s, _a, db, { Router, Review }) => {
     const { state: s, actions: a } = Review;
     const { id, tab } = openChange(Router.state.path) ?? { id: "", tab: "Overview" as const };
@@ -58,7 +70,7 @@ export const Change = feature("change", {
               items={copyItems(change, db, Review)}
               trigger={<Stack direction="row" gap="sm" align="center"><Icon name="change" color="muted" /><Text size="xs" mono color="muted" truncate>{`${change.repo}#${change.commitSha.slice(0, 7)}`}</Text></Stack>}
             />
-            <Tool label={s.side ? "Full width" : "Show the list"} icon="expand" onPress={() => a.flip({ what: "side" })} />
+            <Tool label={s.side ? "Only show lines" : "Show names"} icon="expand" onPress={() => a.flip({ what: "side" })} />
           </Stack>
         </Stack>
         <Stack direction="row" align="center" spread padding={{ x: "sm", y: "none" }}>
@@ -68,7 +80,7 @@ export const Change = feature("change", {
           <Stack direction="row" gap="sm" align="center">
             {parked && <Pill label="Drop it" onPress={() => a.unpark({ id, drop: true })} />}
             {parked && <Pill label="Send back to be fixed" main onPress={() => a.unpark({ id, drop: false })} />}
-            {stuck && <Pill label="Answer in the inbox" main onPress={go("/")} />}
+            {stuck && <Pill label="Answer in the inbox" main onPress={go("/inbox")} />}
             {approval && <Pill label="Squash & merge" icon="change" main onPress={() => a.answer({ decisionId: approval.id, choice: 0 })} />}
             {!approval && !parked && !stuck && <Text size="sm" color="muted" truncate>{changeLook[change.state].label}</Text>}
             <Pill label="Agent" icon="pointer" on={s.agent} onPress={() => a.flip({ what: "agent" })} />

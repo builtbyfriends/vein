@@ -39,6 +39,12 @@ export function fileAt(repo: string, sha: string, path: string): { content: stri
   return { content: textOf(run.stdout, MAX_FILE_BYTES), note };
 }
 
+/** The same as `git`, for a sync mutator, which can't wait. Empty when it fails. */
+export function gitNow(repo: string, args: string[]): string {
+  const run = Bun.spawnSync(["git", ...args], { cwd: repo, env, stdout: "pipe", stderr: "ignore", maxBuffer: 50_000_000 });
+  return run.success ? run.stdout.toString() : "";
+}
+
 export interface Landing {
   bundleId: string;
   sha: string;

@@ -1,6 +1,7 @@
 // bun run demo: a hub with a made-up company, its agents, and questions for you. Only the change that waits for a review is real.
 import { operations } from "../hub/operations";
 import { startHub } from "../hub/server";
+import { pushBranches } from "./branches";
 import { landHead } from "./land";
 import { edit, seedRepo } from "./seed";
 import { applyReview, readReview } from "./review";
@@ -62,7 +63,7 @@ function pass(minutes: number) {
   const by = minutes * 60_000;
   hub.write((tx) => {
     for (const { id, at } of tx.events.all()) tx.events.patch(id, { at: at - by });
-    for (const { id, landedAt } of tx.changes.all()) tx.changes.patch(id, { landedAt: landedAt - by });
+    for (const { id, landedAt, startedAt } of tx.changes.all()) tx.changes.patch(id, { landedAt: landedAt - by, startedAt: startedAt && startedAt - by });
     for (const { id, createdAt, updatedAt } of tx.tasks.all()) tx.tasks.patch(id, { createdAt: createdAt - by, updatedAt: updatedAt - by });
     for (const { id, at } of tx.commits.all()) tx.commits.patch(id, { at: at - by });
     for (const { id, at } of tx.findings.all()) tx.findings.patch(id, { at: at - by });
@@ -111,8 +112,10 @@ for (const { path, start, end, priority, title, body, resolved } of review.findi
   const { finding } = await call("dev", "report_finding", { change, path, start, line: end, priority, title, body });
   if (resolved) hub.write((tx) => tx.findings.patch(finding, { resolved }));
 }
-pass(4);
 await land("dev", "courier", edits.locker, { intent: "Offer parcel lockers", domain: "courier" });
+await settle();
+pass(16);
+await pushBranches(join(dir, "branches"), repos.find(({ name }) => name === "shop")!.git);
 await mirror.readAll();
 
 console.log(`\nVein is at ${url}. The change in vein is real, and the rest is made up.\nSign in with ${hub.keys.personKey}\n\nCoding tools connect as ada to ${url}/mcp, with the bearer token ${keys.ada}`);

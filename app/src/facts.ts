@@ -20,7 +20,7 @@ export function factsOf(change: Change, db: Db) {
     findings: findings.length === 0 ? quiet("Not yet") : left > 0 ? { label: `${left} open`, tone: "warning", shape: "alert" } satisfies Look : good("No findings"),
     person: change.state === "proposed" ? quiet("Waits for you") : change.state === "approved" ? good("You approved") : change.irreversible ? good("Approved") : quiet("Not needed"),
     checks,
-    checked: checks.length === 0 ? quiet("After merging") : failing.length > 0 ? bad(`${failing.length} failed`) : good("Passed"),
+    checked: checks.length === 0 ? quiet(change.state === "merged" ? "None" : "After merging") : failing.length > 0 ? bad(`${failing.length} failed`) : good("Passed"),
     branch: change.diverged ? { label: "Behind", tone: "warning", shape: "ring" } satisfies Look : good("Up to date"),
     /** The question that merges it, for changes that wait for a person. */
     approval: canAct ? approval : undefined,

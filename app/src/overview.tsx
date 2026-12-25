@@ -62,7 +62,7 @@ export const Overview = feature("overview", {
           <Surface color="surface" border="none" radius="none" padding={{ x: hasChat ? "sm" : "lg", y: 18 }} width="fill" maxWidth={1222}>
             <Stack direction="row" gap={hasChat ? "lg" : 50}>
               <Stack width="fill" gap="md" label="Description">
-                <Title title={change.title} agent={change.agent} trunk={db.repos.get(change.repo)?.trunk ?? "main"} from={change.commitSha.slice(0, 7)} />
+                <Title title={change.title} agent={change.agent} trunk={db.repos.get(change.repo)?.trunk ?? "main"} from={change.branch || change.commitSha.slice(0, 7)} />
                 <Surface color="surface" radius="md" padding="sm" label="Task">
                   <Stack direction="row" gap="sm" align="center">
                     <Stack width="fill">

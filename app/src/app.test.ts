@@ -2,6 +2,7 @@ import { test } from "doomed/test";
 import { openChange, write } from "../test/person";
 
 test("answering a question with an option takes it out of the inbox", (t) => {
+  t.click("Inbox");
   t.sees("3 decisions for you");
   t.click("On top");
   t.sees("2 decisions for you");
@@ -10,6 +11,7 @@ test("answering a question with an option takes it out of the inbox", (t) => {
 });
 
 test("a question takes an answer in your own words", (t) => {
+  t.click("Inbox");
   write(t, "Your own answer", "At the bottom");
   t.click("Send");
   t.sees("2 decisions for you");
@@ -18,6 +20,7 @@ test("a question takes an answer in your own words", (t) => {
 });
 
 test("an answer that the hub refuses comes back, and says why", (t) => {
+  t.click("Inbox");
   t.rejectNext("answer", "conflict", "This was already answered or withdrawn.");
   t.click("What should happen with “Add tax to the total”?");
   t.click("Drop it");
@@ -27,6 +30,7 @@ test("an answer that the hub refuses comes back, and says why", (t) => {
 });
 
 test("a question leads to the change that it is about", (t) => {
+  t.click("Inbox");
   t.click("What should happen with “Add tax to the total”?");
   t.sees("export const rate = 0.2;", "Diff");
   t.click("Open the change");
@@ -169,10 +173,10 @@ test("a card that someone opened closes when all is marked as reviewed", (t) => 
 test("recent pages go back past the tabs of a change", (t) => {
   t.click("Agents");
   t.click("Tasks");
-  t.click("Reviews");
   for (const title of ["Delete old orders", "Change the font", "Add tax to the total"]) {
-    for (const press of ["Reviews", title, "Guide", "Diff"]) t.click(press);
+    openChange(t, title);
+    for (const page of ["Guide", "Diff"]) t.click(page);
   }
   t.click("Recent pages");
-  for (const page of ["Inbox", "Agents", "Delete old orders"]) t.sees(page, "Recent pages");
+  for (const page of ["Timeline", "Agents", "Delete old orders"]) t.sees(page, "Recent pages");
 });

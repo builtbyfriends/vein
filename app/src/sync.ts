@@ -138,6 +138,8 @@ export const sync = defineSync({
         tx.files.put({ id, repo, path, sha: "", content: "", note: "Opening…" });
       },
     },
+    /** Only the hub can read the code of a change that is just in Git. */
+    openChange: { input: { id: text() }, run: () => {} },
     revokeAgent: {
       input: { name: text() },
       run: (tx, { name }, { now, actor }) => {

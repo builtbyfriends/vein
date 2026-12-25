@@ -1,26 +1,26 @@
-// The strip at the top, the icons at the left, the page inside them, and signing in.
+// The strip at the top, the page under it with a narrow timeline when it is about one change, and signing in.
 import { Canvas, Icon, Input, Press, Stack, Surface, Text, feature, matchPath, secret } from "doomed";
 import { Agents } from "./agents";
 import { Change } from "./change";
-import { Changes } from "./changes";
 import { Code } from "./code";
 import { ChangeIcon, MenuTool, Tool } from "./components/bits";
 import { Logo } from "./components/marks";
-import { Nothing } from "./components/frame";
 import { sectionOf } from "./components/words";
+import { Home } from "./home";
 import { Inbox } from "./inbox";
 import { historyItems } from "./menus";
 import { openChange, Review } from "./review";
 import { Router } from "./router";
 import { sync } from "./sync";
+import { Trail } from "./trail";
 import { Task } from "./task";
 import { Tasks } from "./tasks";
 
 const PAGES = [
-  { pattern: "/", view: () => <Inbox /> },
+  { pattern: "/", view: () => <Home /> },
+  { pattern: "/inbox", view: () => <Inbox /> },
   { pattern: "/tasks", view: () => <Tasks /> },
   { pattern: "/tasks/:id", view: () => <Task /> },
-  { pattern: "/changes", view: () => <Surface color="surface" border="none" padding="md"><Nothing title="Pick a change" detail="Agents send these. The ones that can't be undone wait for you." /></Surface> },
   { pattern: "/changes/:id", view: () => <Change /> },
   { pattern: "/changes/:id/guide", view: () => <Change /> },
   { pattern: "/changes/:id/diff", view: () => <Change /> },
@@ -85,9 +85,9 @@ export const Shell = feature("shell", {
 
     const { path, history, index } = Router.state;
     const go = (to: string) => () => Router.actions.push({ path: to });
-    const reviewing = path === "/changes" || !!openChange(path);
     const here = openChange(path)?.id;
-    const listed = reviewing && Review.state.side;
+    /** Pages about one thing, which has its own place among the lines. */
+    const isAside = !!here || !!matchPath("/tasks/:id", path);
     const waiting = db.decisions.by("byStatus", "open");
     const page = PAGES.find(({ pattern }) => matchPath(pattern, path));
     // The changes that someone looked at, and then the ones that they should.
@@ -96,12 +96,12 @@ export const Shell = feature("shell", {
       .filter(({ id, state }) => id === here || !["Merged", "Closed"].includes(sectionOf[state]))
       .filter(({ id }, index, all) => id === here || index >= all.length - MOST_TABS);
     const firstRepo = db.repos.all()[0]?.id;
-    const rail = (to: string, label: string, icon: string, dot = false) => {
-      const on = to === "/" ? path === "/" : path.startsWith(to.startsWith("/code/") ? "/code/" : to);
+    const place = (to: string, label: string, icon: string, dot = false) => {
+      const on = path.startsWith(to.startsWith("/code/") ? "/code/" : to);
       return (
         <Stack key={to}>
           <Press label={label} variant="ghost" compact selected={on} onPress={go(to)}>
-            <Stack direction="row" gap="none" align="center" minHeight={22}>
+            <Stack direction="row" gap="none" align="center" minHeight={18}>
               <Icon name={icon} color={on ? "text" : "muted"} />
               {dot && <Canvas plain label="Something waits for you" width={4} height={16} shapes={[{ circle: true, x: 2, y: 3, radius: 2, color: "accent" }]} />}
             </Stack>
@@ -111,14 +111,12 @@ export const Shell = feature("shell", {
     };
     return (
       <Stack height="fill" gap="none">
-        <Stack direction="row" gap="none" align="center" label="Open changes" minHeight={34} padding={{ x: "sm", y: "none" }}>
-          <Stack direction="row" gap="none" width="fill" maxWidth={listed ? 349 : 142} align="center" spread>
-            <Tool label={Review.state.side ? "Hide the list" : "Show the list"} icon="sidebar" onPress={() => Review.actions.flip({ what: "side" })} />
-            <Stack direction="row" gap="none" align="center">
-              <MenuTool id="menu-history" label="Recent pages" icon="history" items={historyItems(db, Router)} />
-              <Tool label="Back" icon="previous" color="text" off={index === 0} onPress={() => Router.actions.back({})} />
-              <Tool label="Forward" icon="next" color="text" off={index === history.length - 1} onPress={() => Router.actions.forward({})} />
-            </Stack>
+        <Stack direction="row" gap="sm" align="center" label="Open changes" minHeight={38} padding={{ x: "sm", y: "none" }}>
+          <Stack direction="row" gap="none" align="center">
+            <Stack><Press label="Timeline" variant="ghost" compact onPress={go("/")}><Logo /></Press></Stack>
+            <MenuTool id="menu-history" label="Recent pages" icon="history" items={historyItems(db, Router)} />
+            <Tool label="Back" icon="previous" color="text" off={index === 0} onPress={() => Router.actions.back({})} />
+            <Tool label="Forward" icon="next" color="text" off={index === history.length - 1} onPress={() => Router.actions.forward({})} />
           </Stack>
           <Stack direction="row" gap="xs" align="center" width="fill" end={db.sync.status === "offline" && <Text size="sm" color="warning" role="status" truncate>Offline. Your answers go out later.</Text>}>
             {tabs.map((change) => (
@@ -131,21 +129,17 @@ export const Shell = feature("shell", {
                 </Press>
               </Stack>
             ))}
-            <Tool label="Open another change" icon="plus" onPress={go("/changes")} />
+          </Stack>
+          <Stack direction="row" gap="xs" align="center" label="Places">
+            {place("/inbox", "Inbox", "inbox", waiting.length > 0)}
+            {place("/tasks", "Tasks", "board")}
+            {place("/agents", "Agents", "pointer")}
+            {firstRepo && place(`/code/${Review.state.repo || firstRepo}`, "Code", "folder")}
+            <Tool label="Sign out" icon="leave" onPress={() => a.signOut({})} />
           </Stack>
         </Stack>
-        <Stack direction="row" gap="xs" height="fill" padding="sm">
-          <Stack width="fill" maxWidth={39} height="fill" align="center" gap={12} padding={{ x: "none", y: "sm" }} label="Sidebar" end={<Tool label="Sign out" icon="leave" onPress={() => a.signOut({})} />}>
-            <Logo />
-            <Stack gap={6}>
-              {rail("/", "Inbox", "inbox", waiting.length > 0)}
-              {rail("/tasks", "Tasks", "board")}
-              {rail("/agents", "Agents", "pointer")}
-              {rail("/changes", "Reviews", "change", waiting.some(({ changeId }) => changeId))}
-              {firstRepo && rail(`/code/${firstRepo}`, "Code", "folder")}
-            </Stack>
-          </Stack>
-          {listed && <Changes />}
+        <Stack direction="row" gap="sm" height="fill" padding={{ x: "sm", bottom: "sm" }}>
+          {isAside && <Trail />}
           <Surface width="fill" height="fill" padding="none" radius="md" label="Page">
             <Stack height="fill" gap="none">{page ? page.view() : <Text>There is nothing at this address.</Text>}</Stack>
           </Surface>

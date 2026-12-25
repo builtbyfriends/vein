@@ -124,7 +124,7 @@ function approval(hub: Hub, caller: Caller, repo: RepoConfig, body: any, irrever
       tx.changes.put({
         id, repo: repo.name, domain: String(body.bundle.domain ?? ""), title: title || "No description", body: details, state: "proposed", agent: caller.name,
         author: String(context.author ?? ""), taskId, commitSha: String(body.bundle.commit_sha ?? ""), irreversible: true, entangled: false, diverged: false,
-        attempts: 0, maxAttempts: 0, landedAt: Date.now(), ...patch, transcript: String(body.full_transcript || context.transcript_preview || "").slice(0, 40_000),
+        attempts: 0, maxAttempts: 0, landedAt: Date.now(), branch: "", startedAt: commits[0]?.at ?? 0, unread: false, ...patch, transcript: String(body.full_transcript || context.transcript_preview || "").slice(0, 40_000),
       });
       commits.forEach((commit, order) => tx.commits.put({ id: `${id}:${order}`, changeId: id, order, ...commit }));
       hub.ask(

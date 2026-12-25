@@ -64,7 +64,7 @@ export const Task = feature("task", {
             </Stack>
             {asking && (
               <Surface color="warning" border="none" label="Waiting for you">
-                <Stack direction="row" align="center" start={<Text size="sm">This task waits for your answer.</Text>} end={<Press label="Answer in the inbox" color="accent" compact onPress={go("/")} />} />
+                <Stack direction="row" align="center" start={<Text size="sm">This task waits for your answer.</Text>} end={<Press label="Answer in the inbox" color="accent" compact onPress={go("/inbox")} />} />
               </Surface>
             )}
             {changes.length > 0 && (

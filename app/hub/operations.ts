@@ -211,6 +211,7 @@ export const operations: Record<string, Operation> = {
   ),
 
   get_change: operation("A change with its diff, its checks, and the conversation that it came from.", { change: id("The change's id") }, (hub, _agent, { change: changeId }) => {
+    hub.codeIsRead(changeId);
     const found = need(hub.row("changes", changeId), `change ${changeId}`);
     return {
       ...changeFor(found),
